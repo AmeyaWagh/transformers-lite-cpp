@@ -1,11 +1,17 @@
+#include <map>
+#include <memory>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <transformers-lite/core/ops.hpp>
+#include <transformers-lite/core/state_dict.hpp>
 #include <transformers-lite/core/tensor.hpp>
+#include <transformers-lite/layers/transformer.hpp>
 
 namespace py = pybind11;
 using namespace transformers_lite;
@@ -13,6 +19,8 @@ using namespace transformers_lite;
 namespace {
 
 using FloatTensor = Tensor<CPU, float>;
+
+// ── Tensor conversion ─────────────────────────────────────────────────────────
 
 /** @brief Copy a float32 array of any memory layout into a tensor that owns its data. */
 FloatTensor tensorFromArray(const py::array &array) {
@@ -41,10 +49,328 @@ py::array_t<float> arrayView(const py::object &owner) {
     return py::array_t<float>(tensor.shape().shapeVec(), tensor.data(), owner);
 }
 
+// ── Validation ────────────────────────────────────────────────────────────────
+// The library only checks shapes with assert(), if at all, so everything reachable from Python is checked here.
+
+std::string str(const Shape &shape) {
+    std::ostringstream out;
+    out << shape;
+    return out.str();
+}
+
+void require(bool condition, const std::string &message) {
+    if (!condition) {
+        throw py::value_error(message);
+    }
+}
+
+void requireShape(const std::string &name, const FloatTensor &tensor, const Shape &expected) {
+    require(tensor.shape() == expected, name + " must have shape " + str(expected) + ", got " + str(tensor.shape()));
+}
+
+void requireRank(const std::string &name, const FloatTensor &tensor, size_t rank) {
+    require(tensor.shape().numDims() == rank, name + " must be " + std::to_string(rank) + "-dimensional, got shape " + str(tensor.shape()));
+}
+
+void requireIndex(const std::string &name, int index, size_t size) {
+    if (index < 0 || static_cast<size_t>(index) >= size) {
+        throw py::index_error(name + " " + std::to_string(index) + " is out of range [0, " + std::to_string(size) + ")");
+    }
+}
+
+void requireHeads(int dim, int nHeads, int nKvHeads) {
+    require(nHeads > 0 && nKvHeads > 0, "n_heads and n_kv_heads must be positive");
+    require(dim % nHeads == 0, "dim must be divisible by n_heads");
+    require(nHeads % nKvHeads == 0, "n_heads must be divisible by n_kv_heads");
+    require((dim / nHeads) % 2 == 0, "head size (dim / n_heads) must be even for RoPE");
+}
+
+// ── Ops ───────────────────────────────────────────────────────────────────────
+
+/** @brief Evaluate a lazy expression now: it only holds views, so it must not outlive its operands. */
+template <typename Expr> FloatTensor evaluate(const Expr &expr) {
+    FloatTensor out(expr.outputShape());
+    out = expr;
+    return out;
+}
+
+template <typename Op> auto elementwise(Op operation) {
+    return [operation](const FloatTensor &lhs, const FloatTensor &rhs) {
+        require(lhs.shape() == rhs.shape(), "shapes must match (no broadcasting), got " + str(lhs.shape()) + " and " + str(rhs.shape()));
+        return evaluate(operation(lhs, rhs));
+    };
+}
+
+FloatTensor pyMatmul(const FloatTensor &x, const FloatTensor &weight) {
+    requireRank("x", x, 1);
+    requireRank("weight", weight, 2);
+    require(weight.shape()[1] == x.size(), "weight " + str(weight.shape()) + " and x " + str(x.shape()) + " are incompatible");
+    return evaluate(matmul(x, weight));
+}
+
+FloatTensor pyRmsnorm(const FloatTensor &x, const FloatTensor &weight) {
+    requireRank("x", x, 1);
+    requireShape("weight", weight, x.shape());
+    return evaluate(rmsnorm(x, weight));
+}
+
+FloatTensor pySoftmax(const FloatTensor &x) {
+    requireRank("x", x, 1);
+    FloatTensor out(x);
+    Ops<CPU, float>::softmax(out.data(), out.size());
+    return out;
+}
+
+py::tuple pyRope(const FloatTensor &query, const FloatTensor &key, int pos, int headSize) {
+    requireRank("query", query, 1);
+    requireRank("key", key, 1);
+    require(pos >= 0, "pos must not be negative");
+    require(headSize > 0 && headSize % 2 == 0, "head_size must be positive and even");
+    const auto head_size = static_cast<size_t>(headSize);
+    require(query.size() % head_size == 0 && key.size() % head_size == 0, "query and key sizes must be multiples of head_size");
+    require(key.size() <= query.size(), "key must not be larger than query");
+    FloatTensor key_out(key); // the library rotates the key in place
+    FloatTensor query_out = evaluate(rope(query, key_out, pos, head_size));
+    return py::make_tuple(std::move(query_out), std::move(key_out));
+}
+
+FloatTensor pyAttention(const FloatTensor &query, const FloatTensor &keyCache, const FloatTensor &valCache, int pos, int nHeads, int nKvHeads) {
+    requireRank("query", query, 1);
+    requireHeads(static_cast<int>(query.size()), nHeads, nKvHeads);
+    requireRank("key_cache", keyCache, 2);
+    const auto n_heads = static_cast<size_t>(nHeads);
+    const auto kv_heads = static_cast<size_t>(nKvHeads);
+    const size_t head_size = query.size() / n_heads;
+    const size_t kv_dim = kv_heads * head_size;
+    const size_t seq_len = keyCache.shape()[0];
+    requireShape("key_cache", keyCache, Shape(seq_len, kv_dim));
+    requireShape("value_cache", valCache, Shape(seq_len, kv_dim));
+    requireIndex("pos", pos, seq_len);
+    FloatTensor scratch(Shape(n_heads, seq_len));
+    return evaluate(scaledDotProductAttention(query, keyCache, valCache, scratch, pos, n_heads, kv_heads, head_size, kv_dim, seq_len));
+}
+
+// ── Weights ───────────────────────────────────────────────────────────────────
+
+/** @brief Owns copies of a Python state dict's weights. Layers only borrow, so each layer wrapper stores one of these. */
+class Weights {
+ public:
+    explicit Weights(const py::dict &stateDict) {
+        for (const auto &[key, value] : stateDict) {
+            const auto name = key.cast<std::string>();
+            // Goes through __array__, so NumPy arrays and CPU torch tensors both work.
+            const auto array = py::array::ensure(value);
+            if (!array) {
+                throw py::type_error("weight '" + name + "' cannot be converted to an array");
+            }
+            m_tensors.emplace(name, tensorFromArray(array));
+        }
+    }
+
+    [[nodiscard]] const FloatTensor &at(const std::string &name) const {
+        const auto found = m_tensors.find(name);
+        if (found == m_tensors.end()) {
+            throw py::key_error("missing weight '" + name + "'");
+        }
+        return found->second;
+    }
+
+    /** @brief Size of one dimension of a weight matrix, used to infer layer dimensions. */
+    [[nodiscard]] size_t matrixDim(const std::string &name, size_t axis) const {
+        requireRank(name, at(name), 2);
+        return at(name).shape()[axis];
+    }
+
+    /** @brief Require exactly these weights with these shapes. */
+    void check(const std::map<std::string, Shape> &expected) const {
+        for (const auto &[name, shape] : expected) {
+            requireShape(name, at(name), shape);
+        }
+        for (const auto &[name, tensor] : m_tensors) {
+            require(expected.contains(name), "unexpected weight '" + name + "'");
+        }
+    }
+
+    [[nodiscard]] StateDict<float> views() const {
+        StateDict<float> result;
+        for (const auto &[name, tensor] : m_tensors) {
+            result[name] = tensor;
+        }
+        return result;
+    }
+
+ private:
+    std::map<std::string, FloatTensor> m_tensors;
+};
+
+std::map<std::string, Shape> blockShapes(const std::string &prefix, size_t dim, size_t kvDim, size_t hiddenDim) {
+    return {
+        {prefix + "attention.wq.weight", Shape(dim, dim)},
+        {prefix + "attention.wk.weight", Shape(kvDim, dim)},
+        {prefix + "attention.wv.weight", Shape(kvDim, dim)},
+        {prefix + "attention.wo.weight", Shape(dim, dim)},
+        {prefix + "attention_norm.weight", Shape(dim)},
+        {prefix + "ffn_norm.weight", Shape(dim)},
+        {prefix + "feedforward.w1.weight", Shape(hiddenDim, dim)},
+        {prefix + "feedforward.w2.weight", Shape(dim, hiddenDim)},
+        {prefix + "feedforward.w3.weight", Shape(hiddenDim, dim)},
+    };
+}
+
+/** @brief Requires positions to be filled in order: skipping ahead would attend to uninitialized cache entries. */
+class CachePosition {
+ public:
+    explicit CachePosition(int seqLen) : m_seq_len(seqLen) { require(seqLen > 0, "seq_len must be positive"); }
+
+    void advanceTo(int pos) {
+        requireIndex("pos", pos, static_cast<size_t>(m_seq_len));
+        require(pos <= m_filled, "pos " + std::to_string(pos) + " skips ahead; the next unfilled position is " + std::to_string(m_filled));
+        m_filled = pos + 1;
+    }
+
+ private:
+    int m_seq_len;
+    int m_filled = 0;
+};
+
+// ── Layers ────────────────────────────────────────────────────────────────────
+// forward() copies its result because the library reuses the output buffer on the next call.
+
+class PyLinear {
+ public:
+    explicit PyLinear(const py::dict &stateDict) : m_weights(stateDict), m_in_dim(m_weights.matrixDim("weight", 1)) {
+        m_weights.check({{"weight", Shape(m_weights.matrixDim("weight", 0), m_in_dim)}});
+        m_layer.initializeLayer(m_weights.views());
+    }
+
+    FloatTensor forward(const FloatTensor &x) {
+        requireShape("x", x, Shape(m_in_dim));
+        return {m_layer.forward(x)};
+    }
+
+ private:
+    Weights m_weights;
+    size_t m_in_dim;
+    Linear<CPU, float> m_layer;
+};
+
+class PyFeedForward {
+ public:
+    explicit PyFeedForward(const py::dict &stateDict)
+        : m_weights(stateDict), m_hidden_dim(m_weights.matrixDim("w1.weight", 0)), m_dim(m_weights.matrixDim("w1.weight", 1)), m_layer(m_dim, m_hidden_dim) {
+        m_weights.check({{"w1.weight", Shape(m_hidden_dim, m_dim)}, {"w2.weight", Shape(m_dim, m_hidden_dim)}, {"w3.weight", Shape(m_hidden_dim, m_dim)}});
+        m_layer.initializeLayer(m_weights.views());
+    }
+
+    FloatTensor forward(const FloatTensor &x) {
+        requireShape("x", x, Shape(m_dim));
+        return {m_layer.forward(x)};
+    }
+
+ private:
+    Weights m_weights;
+    size_t m_hidden_dim;
+    size_t m_dim;
+    FeedForward<CPU, float> m_layer;
+};
+
+/** @brief Key/value width per position, after validating the head configuration. */
+size_t checkedKvDim(size_t dim, int nHeads, int nKvHeads) {
+    requireHeads(static_cast<int>(dim), nHeads, nKvHeads);
+    return dim / static_cast<size_t>(nHeads) * static_cast<size_t>(nKvHeads);
+}
+
+class PyAttention {
+ public:
+    PyAttention(const py::dict &stateDict, int nHeads, int nKvHeads, int seqLen)
+        : m_weights(stateDict), m_position(seqLen), m_dim(m_weights.matrixDim("wq.weight", 1)), m_kv_dim(checkedKvDim(m_dim, nHeads, nKvHeads)),
+          m_layer(m_kv_dim, m_dim, static_cast<size_t>(nHeads), static_cast<size_t>(nKvHeads), static_cast<size_t>(seqLen)) {
+        m_weights.check({{"wq.weight", Shape(m_dim, m_dim)}, {"wk.weight", Shape(m_kv_dim, m_dim)}, {"wv.weight", Shape(m_kv_dim, m_dim)}});
+        m_layer.initializeLayer(m_weights.views());
+    }
+
+    FloatTensor forward(const FloatTensor &x, int pos) {
+        requireShape("x", x, Shape(m_dim));
+        m_position.advanceTo(pos);
+        return {m_layer.forward(x, pos)};
+    }
+
+ private:
+    Weights m_weights;
+    CachePosition m_position;
+    size_t m_dim;
+    size_t m_kv_dim;
+    Attention<CPU, float> m_layer;
+};
+
+class PyTransformerBlock {
+ public:
+    PyTransformerBlock(const py::dict &stateDict, int nHeads, int nKvHeads, int seqLen)
+        : m_weights(stateDict), m_position(seqLen), m_dim(m_weights.matrixDim("attention.wq.weight", 1)), m_kv_dim(checkedKvDim(m_dim, nHeads, nKvHeads)),
+          m_hidden_dim(m_weights.matrixDim("feedforward.w1.weight", 0)),
+          m_layer(m_kv_dim, m_dim, static_cast<size_t>(nHeads), static_cast<size_t>(nKvHeads), static_cast<size_t>(seqLen), m_hidden_dim) {
+        m_weights.check(blockShapes("", m_dim, m_kv_dim, m_hidden_dim));
+        m_layer.initializeLayer(m_weights.views());
+    }
+
+    FloatTensor forward(const FloatTensor &x, int pos) {
+        requireShape("x", x, Shape(m_dim));
+        m_position.advanceTo(pos);
+        return {m_layer.forward(x, pos)};
+    }
+
+ private:
+    Weights m_weights;
+    CachePosition m_position;
+    size_t m_dim;
+    size_t m_kv_dim;
+    size_t m_hidden_dim;
+    TransformerBlock<CPU, float> m_layer;
+};
+
+class PyTransformer {
+ public:
+    PyTransformer(TransformerConfig config, const py::dict &stateDict) : m_config(config), m_weights(stateDict), m_position(config.seq_len) {
+        const auto dim = static_cast<size_t>(config.dim);
+        const auto vocab_size = static_cast<size_t>(config.vocab_size);
+        const size_t kv_dim = checkedKvDim(dim, config.n_heads, config.n_kv_heads);
+        std::map<std::string, Shape> expected{
+            {"token_embedding_table.weight", Shape(vocab_size, dim)}, {"rms_final.weight", Shape(dim)}, {"output.weight", Shape(vocab_size, dim)}};
+        for (int i = 0; i < config.n_layers; ++i) {
+            expected.merge(blockShapes("layers." + std::to_string(i) + ".", dim, kv_dim, static_cast<size_t>(config.hidden_dim)));
+        }
+        m_weights.check(expected);
+        m_model = std::make_unique<Transformer<CPU, float>>(m_config, m_weights.views());
+    }
+
+    FloatTensor forward(int token, int pos) {
+        requireIndex("token", token, static_cast<size_t>(m_config.vocab_size));
+        m_position.advanceTo(pos);
+        return {m_model->forward(token, pos)};
+    }
+
+    [[nodiscard]] TransformerConfig config() const { return m_config; }
+
+ private:
+    TransformerConfig m_config;
+    Weights m_weights;
+    CachePosition m_position;
+    std::unique_ptr<Transformer<CPU, float>> m_model; // built only after the weights are validated
+};
+
+TransformerConfig makeConfig(int dim, int hiddenDim, int nLayers, int nHeads, int nKvHeads, int vocabSize, int seqLen) {
+    for (const int value : {dim, hiddenDim, nLayers, nHeads, nKvHeads, vocabSize, seqLen}) {
+        require(value > 0, "all TransformerConfig values must be positive");
+    }
+    requireHeads(dim, nHeads, nKvHeads);
+    return {dim, hiddenDim, nLayers, nHeads, nKvHeads, vocabSize, seqLen};
+}
+
 } // namespace
 
 PYBIND11_MODULE(transformers_lite, m) {
     m.doc() = "Python bindings for transformers-lite, intended for testing against NumPy and PyTorch.";
+    m.attr("has_avx512") = kCPUAccelerator == CPUAccelerator::AVX512;
 
     py::class_<FloatTensor>(m, "Tensor", "A float32 CPU tensor that owns its data.")
         .def(py::init(&tensorFromArray), py::arg("array"), "Copy a float32 NumPy array.")
@@ -54,9 +380,45 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def("numpy", &arrayView, "Return a writable array that shares this tensor's memory.")
         .def(
             "copy", [](const FloatTensor &self) { return FloatTensor(self); }, "Return an independent copy.")
-        .def("__repr__", [](const FloatTensor &self) {
-            std::ostringstream out;
-            out << "Tensor(shape=" << self.shape() << ", dtype=float32)";
-            return out.str();
-        });
+        .def("__add__", elementwise([](const auto &lhs, const auto &rhs) { return lhs + rhs; }), py::is_operator())
+        .def("__sub__", elementwise([](const auto &lhs, const auto &rhs) { return lhs - rhs; }), py::is_operator())
+        .def("__mul__", elementwise([](const auto &lhs, const auto &rhs) { return lhs * rhs; }), py::is_operator())
+        .def("__truediv__", elementwise([](const auto &lhs, const auto &rhs) { return lhs / rhs; }), py::is_operator())
+        .def("__repr__", [](const FloatTensor &self) { return "Tensor(shape=" + str(self.shape()) + ", dtype=float32)"; });
+
+    m.def("matmul", &pyMatmul, py::arg("x"), py::arg("weight"), "weight (m, n) times x (n,).");
+    m.def("rmsnorm", &pyRmsnorm, py::arg("x"), py::arg("weight"), "RMS normalization with eps=1e-5.");
+    m.def("silu", [](const FloatTensor &x) { return evaluate(silu(x)); }, py::arg("x"));
+    m.def("softmax", &pySoftmax, py::arg("x"));
+    m.def("rope", &pyRope, py::arg("query"), py::arg("key"), py::arg("pos"), py::arg("head_size"), "Return rotated copies of (query, key).");
+    m.def("scaled_dot_product_attention", &pyAttention, py::arg("query"), py::arg("key_cache"), py::arg("value_cache"), py::arg("pos"), py::arg("n_heads"),
+          py::arg("n_kv_heads"), "Attend from one query to cache rows 0..pos; caches are (seq_len, kv_dim).");
+
+    py::class_<PyLinear>(m, "Linear").def(py::init<const py::dict &>(), py::arg("state_dict")).def("forward", &PyLinear::forward, py::arg("x"));
+
+    py::class_<PyFeedForward>(m, "FeedForward").def(py::init<const py::dict &>(), py::arg("state_dict")).def("forward", &PyFeedForward::forward, py::arg("x"));
+
+    py::class_<PyAttention>(m, "Attention", "Attention without the output projection, which TransformerBlock applies.")
+        .def(py::init<const py::dict &, int, int, int>(), py::arg("state_dict"), py::arg("n_heads"), py::arg("n_kv_heads"), py::arg("seq_len"))
+        .def("forward", &PyAttention::forward, py::arg("x"), py::arg("pos"));
+
+    py::class_<PyTransformerBlock>(m, "TransformerBlock")
+        .def(py::init<const py::dict &, int, int, int>(), py::arg("state_dict"), py::arg("n_heads"), py::arg("n_kv_heads"), py::arg("seq_len"))
+        .def("forward", &PyTransformerBlock::forward, py::arg("x"), py::arg("pos"));
+
+    py::class_<TransformerConfig>(m, "TransformerConfig")
+        .def(py::init(&makeConfig), py::kw_only(), py::arg("dim"), py::arg("hidden_dim"), py::arg("n_layers"), py::arg("n_heads"), py::arg("n_kv_heads"),
+             py::arg("vocab_size"), py::arg("seq_len"))
+        .def_readonly("dim", &TransformerConfig::dim)
+        .def_readonly("hidden_dim", &TransformerConfig::hidden_dim)
+        .def_readonly("n_layers", &TransformerConfig::n_layers)
+        .def_readonly("n_heads", &TransformerConfig::n_heads)
+        .def_readonly("n_kv_heads", &TransformerConfig::n_kv_heads)
+        .def_readonly("vocab_size", &TransformerConfig::vocab_size)
+        .def_readonly("seq_len", &TransformerConfig::seq_len);
+
+    py::class_<PyTransformer>(m, "Transformer")
+        .def(py::init<TransformerConfig, const py::dict &>(), py::arg("config"), py::arg("state_dict"))
+        .def_property_readonly("config", &PyTransformer::config)
+        .def("forward", &PyTransformer::forward, py::arg("token"), py::arg("pos"), "Return the logits (vocab_size,) for one token.");
 }

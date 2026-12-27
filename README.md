@@ -45,7 +45,12 @@ import transformers_lite as tl
 
 t = tl.Tensor(np.ones((2, 3), dtype=np.float32))  # copies the input
 t.numpy()                                          # view sharing the tensor's memory
+
+layer = tl.Linear({"weight": np.ones((4, 3), dtype=np.float32)})  # state dict of NumPy arrays or CPU torch tensors
+layer.forward(tl.Tensor(np.ones(3, dtype=np.float32)))
 ```
+
+The module also exposes the ops, `FeedForward`, `Attention`, `TransformerBlock` and `Transformer`. See `python/tests` for comparisons against PyTorch, and add `-DENABLE_AVX512=ON` to test the AVX-512 kernels.
 
 ## Usage
 

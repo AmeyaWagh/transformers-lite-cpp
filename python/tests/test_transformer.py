@@ -1,0 +1,81 @@
+import pytest
+
+torch = pytest.importorskip("torch")
+
+import reference
+import transformers_lite as tl
+from helpers import HEAD_CONFIGS, assert_close, randomize, weights_of
+
+VOCAB_SIZE, SEQ_LEN = 50, 40
+
+
+def make_config(dim=16, n_heads=2, n_kv_heads=1):
+    return dict(
+        dim=dim, hidden_dim=2 * dim + 5, n_layers=3, n_heads=n_heads, n_kv_heads=n_kv_heads, vocab_size=VOCAB_SIZE, seq_len=SEQ_LEN
+    )
+
+
+def make_model(**kwargs):
+    config = make_config(**kwargs)
+    model = randomize(reference.Transformer(**config))
+    return tl.Transformer(tl.TransformerConfig(**config), weights_of(model)), model.double()
+
+
+def random_tokens(seed=0):
+    return torch.randint(VOCAB_SIZE, (SEQ_LEN,), generator=torch.Generator().manual_seed(seed))
+
+
+def check_sequence(actual, model, tokens):
+    expected = model(tokens)
+    for pos, token in enumerate(tokens.tolist()):
+        assert_close(actual.forward(token, pos), expected[pos], atol=1e-4)
+
+
+@pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
+def test_logits(dim, n_heads, n_kv_heads):
+    actual, model = make_model(dim=dim, n_heads=n_heads, n_kv_heads=n_kv_heads)
+    check_sequence(actual, model, random_tokens())
+
+
+def test_restarting_at_position_zero():
+    actual, model = make_model()
+    check_sequence(actual, model, random_tokens(seed=1))
+    check_sequence(actual, model, random_tokens(seed=2))
+
+
+def test_out_of_range():
+    actual, _ = make_model()
+    for token, pos in [(-1, 0), (VOCAB_SIZE, 0), (0, -1), (0, SEQ_LEN)]:
+        with pytest.raises(IndexError):
+            actual.forward(token, pos)
+
+
+def test_skipping_positions():
+    actual, _ = make_model()
+    actual.forward(0, 0)
+    with pytest.raises(ValueError, match="skips"):
+        actual.forward(0, 2)
+
+
+@pytest.mark.parametrize("change", [{"dim": 0}, {"n_heads": 3}, {"n_kv_heads": 3}, {"dim": 6}, {"seq_len": -1}])
+def test_invalid_config(change):
+    with pytest.raises(ValueError):
+        tl.TransformerConfig(**{**make_config(), **change})
+
+
+def test_invalid_state_dict():
+    config = make_config()
+    weights = weights_of(reference.Transformer(**config))
+    name = "layers.1.attention.wk.weight"
+
+    def build(changed):
+        return tl.Transformer(tl.TransformerConfig(**config), changed)
+
+    with pytest.raises(KeyError, match=name):
+        build({k: v for k, v in weights.items() if k != name})
+    with pytest.raises(ValueError, match=name):
+        build({**weights, name: weights[name].T})
+    with pytest.raises(ValueError, match="extra"):
+        build({**weights, "extra": weights[name]})
+    with pytest.raises(TypeError, match="float32"):
+        build({**weights, name: weights[name].double()})
