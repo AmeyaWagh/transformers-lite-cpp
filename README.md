@@ -1,5 +1,7 @@
 # transformers-lite
 
+[![CI](https://github.com/AmeyaWagh/transformers-lite-cpp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AmeyaWagh/transformers-lite-cpp/actions/workflows/ci.yml?query=branch%3Amain)
+
 Transformer inference in C++. A header-only library providing tensor operations and transformer building blocks.
 
 The library has **zero external dependencies** — it relies only on the C++ standard library. OpenMP `#pragma` directives are used in a few hot loops for optional parallelism but are silently ignored by compilers without OpenMP support.

@@ -16,10 +16,10 @@ namespace transformers_lite {
  * @tparam Alloc memory allocator for the buffer
  */
 template <template <class> class COMPUTE, class T>
-requires ComputeBackend<COMPUTE<T>, T>
+    requires ComputeBackend<COMPUTE<T>, T>
 class Memory {
  public:
-    using allocator_type = COMPUTE<T>::allocator_type;               // allocator type
+    using allocator_type = typename COMPUTE<T>::allocator_type;      // allocator type
     using value_type = T;                                            // datatype
     using reference = value_type &;                                  // reference type
     using const_reference = const value_type &;                      // const reference type

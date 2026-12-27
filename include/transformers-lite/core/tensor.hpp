@@ -515,7 +515,7 @@ concept TensorExpr = requires(const E &expr, TensorView<T> &out) {
 template <template <class> class COMPUTE, class T> class Tensor : public TensorView<T> {
  public:
     using super = TensorView<T>;
-    using value_type = super::value_type;                            ///< datatype
+    using value_type = typename super::value_type;                   ///< datatype
     using reference = value_type &;                                  ///< reference type
     using const_reference = const value_type &;                      ///< const reference type
     using pointer = value_type *;                                    ///< pointer type
@@ -572,7 +572,8 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
      * @param expr expression with outputShape() and evalInto(Tensor<COMPUTE,T>&)
      */
     template <typename E>
-    requires TensorExpr<E, COMPUTE, T> Tensor &operator=(const E &expr) {
+        requires TensorExpr<E, COMPUTE, T>
+    Tensor &operator=(const E &expr) {
         if (this->shape() != expr.outputShape()) {
             reShape(expr.outputShape());
         }
