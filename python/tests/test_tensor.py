@@ -15,6 +15,7 @@ def test_round_trip(shape):
     assert tensor.shape == shape
     assert tensor.ndim == len(shape)
     assert tensor.size == expected.size
+    assert tensor.numel() == expected.size
     assert tensor.numpy().dtype == np.float32
     np.testing.assert_array_equal(tensor.numpy(), expected)
 
@@ -44,9 +45,10 @@ def test_numpy_view_keeps_tensor_alive():
     np.testing.assert_array_equal(view, np.arange(10_000, dtype=np.float32))
 
 
-def test_copy_is_independent():
+@pytest.mark.parametrize("method", ["copy", "clone"])
+def test_copy_is_independent(method):
     tensor = tl.Tensor(np.zeros(3, dtype=np.float32))
-    copy = tensor.copy()
+    copy = getattr(tensor, method)()
     tensor.numpy()[0] = 1
     np.testing.assert_array_equal(copy.numpy(), [0, 0, 0])
 

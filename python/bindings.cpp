@@ -108,7 +108,7 @@ FloatTensor pyMatmul(const FloatTensor &x, const FloatTensor &weight) {
     return evaluate(matmul(x, weight));
 }
 
-FloatTensor pyRmsnorm(const FloatTensor &x, const FloatTensor &weight) {
+FloatTensor pyRmsNorm(const FloatTensor &x, const FloatTensor &weight) {
     requireRank("x", x, 1);
     requireShape("weight", weight, x.shape());
     return evaluate(rmsnorm(x, weight));
@@ -380,6 +380,10 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def("numpy", &arrayView, "Return a writable array that shares this tensor's memory.")
         .def(
             "copy", [](const FloatTensor &self) { return FloatTensor(self); }, "Return an independent copy.")
+        .def(
+            "clone", [](const FloatTensor &self) { return FloatTensor(self); }, "Return an independent copy; same as copy(), named as in PyTorch.")
+        .def(
+            "numel", [](const FloatTensor &self) { return self.numElements(); }, "Return the number of elements; same as size, named as in PyTorch.")
         .def("__add__", elementwise([](const auto &lhs, const auto &rhs) { return lhs + rhs; }), py::is_operator())
         .def("__sub__", elementwise([](const auto &lhs, const auto &rhs) { return lhs - rhs; }), py::is_operator())
         .def("__mul__", elementwise([](const auto &lhs, const auto &rhs) { return lhs * rhs; }), py::is_operator())
@@ -387,7 +391,7 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def("__repr__", [](const FloatTensor &self) { return "Tensor(shape=" + str(self.shape()) + ", dtype=float32)"; });
 
     m.def("matmul", &pyMatmul, py::arg("x"), py::arg("weight"), "weight (m, n) times x (n,).");
-    m.def("rmsnorm", &pyRmsnorm, py::arg("x"), py::arg("weight"), "RMS normalization with eps=1e-5.");
+    m.def("rms_norm", &pyRmsNorm, py::arg("x"), py::arg("weight"), "RMS normalization with eps=1e-5.");
     m.def("silu", [](const FloatTensor &x) { return evaluate(silu(x)); }, py::arg("x"));
     m.def("softmax", &pySoftmax, py::arg("x"));
     m.def("rope", &pyRope, py::arg("query"), py::arg("key"), py::arg("pos"), py::arg("head_size"), "Return rotated copies of (query, key).");

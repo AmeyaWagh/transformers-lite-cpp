@@ -35,10 +35,10 @@ def test_matmul(m, n):
 
 @pytest.mark.parametrize("n", SIZES)
 @pytest.mark.parametrize("scale", [1e-3, 1.0, 100.0])  # 1e-3 makes eps dominate
-def test_rmsnorm(n, scale):
+def test_rms_norm(n, scale):
     x, w = randn(n, seed=1) * scale, randn(n, seed=2)
     expected = F.rms_norm(x.double(), (n,), w.double(), eps=EPS)
-    assert_close(tl.rmsnorm(to_tl(x), to_tl(w)), expected, atol=1e-6, rtol=1e-5)
+    assert_close(tl.rms_norm(to_tl(x), to_tl(w)), expected, atol=1e-6, rtol=1e-5)
 
 
 @pytest.mark.parametrize("shape", [(), (1,), (16,), (33,), (4, 5)])
@@ -99,7 +99,7 @@ def test_scaled_dot_product_attention(dim, n_heads, n_kv_heads, pos):
         lambda: to_tl(randn(4)) * to_tl(randn(2, 2)),
         lambda: tl.matmul(to_tl(randn(3)), to_tl(randn(3, 4))),
         lambda: tl.matmul(to_tl(randn(3, 3)), to_tl(randn(3, 3))),
-        lambda: tl.rmsnorm(to_tl(randn(3)), to_tl(randn(4))),
+        lambda: tl.rms_norm(to_tl(randn(3)), to_tl(randn(4))),
         lambda: tl.softmax(to_tl(randn(2, 2))),
         lambda: tl.rope(to_tl(randn(6)), to_tl(randn(6)), 0, 3),
         lambda: tl.rope(to_tl(randn(8)), to_tl(randn(8)), -1, 4),
