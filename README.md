@@ -28,6 +28,25 @@ cmake --build build
 cd build && ctest --output-on-failure
 ```
 
+## Python bindings (optional)
+
+The bindings exist to test the library against NumPy and PyTorch. They are off by default, so the library itself stays dependency-free. Turning them on fetches [pybind11](https://github.com/pybind/pybind11) and needs the Python development headers; the tests need `numpy` and `pytest`, and use `torch` if it is installed.
+
+```bash
+cmake -S . -B build-python -DBUILD_PYTHON=ON -DENABLE_ASAN=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-python
+ctest --test-dir build-python --output-on-failure
+```
+
+```python
+# PYTHONPATH=build-python/python
+import numpy as np
+import transformers_lite as tl
+
+t = tl.Tensor(np.ones((2, 3), dtype=np.float32))  # copies the input
+t.numpy()                                          # view sharing the tensor's memory
+```
+
 ## Usage
 
 The library is header-only. Link against the `transformers_lite` CMake target:
