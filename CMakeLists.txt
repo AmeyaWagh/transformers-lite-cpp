@@ -49,6 +49,15 @@ endif()
 if(ENABLE_ASAN)
     add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address)
+    if(ENABLE_AVX512 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        # With ASan, GCC copies structs through 64-byte stack slots that it only aligns to 32 bytes, which crashes.
+        # Limit the struct copies to 32 bytes. The AVX-512 intrinsics are unaffected.
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-mmove-max=256 -mstore-max=256" HAS_MOVE_MAX)
+        if(HAS_MOVE_MAX)
+            add_compile_options(-mmove-max=256 -mstore-max=256)
+        endif()
+    endif()
 endif()
 
 if(BUILD_TESTS)

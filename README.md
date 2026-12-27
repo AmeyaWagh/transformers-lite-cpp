@@ -112,6 +112,22 @@ int main() {
 }
 ```
 
+### Views
+
+`slice`, `transpose` and `narrow` return views that share the tensor's memory:
+
+```cpp
+std::vector<float> values{1, 2, 3, 4, 5, 6};
+Tensor<CPU, float> m(Shape(2, 3), values);
+
+Tensor<CPU, float> t(m.transpose(0, 1));    // (3, 2), borrows m's memory
+Tensor<CPU, float> c(m.narrow(1, 1, 2));    // columns 1 and 2
+Tensor<CPU, float> sum;
+sum = c.contiguous() + c.contiguous();      // ops need contiguous tensors
+```
+
+Ops throw `std::invalid_argument` when given a view that isn't contiguous. Tensors have at most 8 dimensions.
+
 ### Running several sequences
 
 `Transformer::forward(token, pos)` keeps the key/value cache for one sequence inside the model. To run several sequences with the same weights, give each its own cache:
@@ -166,6 +182,8 @@ auto clamp(const Tensor<COMPUTE, T>& x, T low, T high) -> ClampExpr<COMPUTE, T> 
 
 } // namespace transformers_lite
 ```
+
+If your op reads `x.data()` directly, call `requireContiguous("clamp", x)` first, as the built-in ops do. `x[i]` works for any view.
 
 Usage:
 

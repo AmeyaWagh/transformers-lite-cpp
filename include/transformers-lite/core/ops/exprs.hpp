@@ -139,20 +139,24 @@ template <template <class> class COMPUTE, typename T> struct ScaledDotProductAtt
 
 template <template <class> class COMPUTE, typename T>
 [[nodiscard]] auto matmul(const Tensor<COMPUTE, T> &x, const Tensor<COMPUTE, T> &weights) -> MatMulExpr<COMPUTE, T> {
+    requireContiguous("matmul", x, weights);
     return {TensorView<T>{x}, TensorView<T>{weights}};
 }
 
 template <template <class> class COMPUTE, typename T>
 [[nodiscard]] auto rmsNorm(const Tensor<COMPUTE, T> &x, const Tensor<COMPUTE, T> &weight) -> RMSNormExpr<COMPUTE, T> {
+    requireContiguous("rmsNorm", x, weight);
     return {TensorView<T>{x}, TensorView<T>{weight}};
 }
 
 template <template <class> class COMPUTE, typename T> [[nodiscard]] auto silu(const Tensor<COMPUTE, T> &x) -> SiluExpr<COMPUTE, T> {
+    requireContiguous("silu", x);
     return {TensorView<T>{x}};
 }
 
 template <template <class> class COMPUTE, typename T>
 [[nodiscard]] auto rope(const Tensor<COMPUTE, T> &query, Tensor<COMPUTE, T> &keys, int pos, size_t headSize) -> RopeExpr<COMPUTE, T> {
+    requireContiguous("rope", query, keys);
     return {TensorView<T>{query}, TensorView<T>{keys}, pos, headSize};
 }
 
@@ -160,6 +164,7 @@ template <template <class> class COMPUTE, typename T>
 [[nodiscard]] auto scaledDotProductAttention(const Tensor<COMPUTE, T> &query, const Tensor<COMPUTE, T> &keyCache, const Tensor<COMPUTE, T> &valCache,
                                              Tensor<COMPUTE, T> &attBuf, int pos, size_t nHeads, size_t kvHeads, size_t headSize, size_t kvDim,
                                              size_t seqLen) -> ScaledDotProductAttentionExpr<COMPUTE, T> {
+    requireContiguous("scaledDotProductAttention", query, keyCache, valCache, attBuf);
     return {TensorView<T>{query}, TensorView<T>{keyCache}, TensorView<T>{valCache}, TensorView<T>{attBuf}, pos, nHeads, kvHeads, headSize, kvDim, seqLen};
 }
 
@@ -167,21 +172,25 @@ template <template <class> class COMPUTE, typename T>
 
 template <template <class> class COMPUTE, typename T>
 [[nodiscard]] auto operator+(const Tensor<COMPUTE, T> &lhs, const Tensor<COMPUTE, T> &rhs) -> ElemwiseAddExpr<COMPUTE, T> {
+    requireContiguous("elementwise op", lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
 
 template <template <class> class COMPUTE, typename T>
 [[nodiscard]] auto operator-(const Tensor<COMPUTE, T> &lhs, const Tensor<COMPUTE, T> &rhs) -> ElemwiseSubExpr<COMPUTE, T> {
+    requireContiguous("elementwise op", lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
 
 template <template <class> class COMPUTE, typename T>
 [[nodiscard]] auto operator*(const Tensor<COMPUTE, T> &lhs, const Tensor<COMPUTE, T> &rhs) -> ElemwiseMulExpr<COMPUTE, T> {
+    requireContiguous("elementwise op", lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
 
 template <template <class> class COMPUTE, typename T>
 [[nodiscard]] auto operator/(const Tensor<COMPUTE, T> &lhs, const Tensor<COMPUTE, T> &rhs) -> ElemwiseDivExpr<COMPUTE, T> {
+    requireContiguous("elementwise op", lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
 
