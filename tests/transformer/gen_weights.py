@@ -52,7 +52,7 @@ wcls                  = randf(VOCAB_SIZE, DIM)
 # ── Reference implementation (mirrors C++ exactly, float32 throughout) ────────
 
 def rmsnorm(x: np.ndarray, weight: np.ndarray) -> np.ndarray:
-    """C++ rmsnorm: out = weight * x / sqrt(mean(x^2) + 1e-5)"""
+    """C++ rmsNorm: out = weight * x / sqrt(mean(x^2) + 1e-5)"""
     ss = np.float32(np.sum(x * x, dtype=np.float32)) / np.float32(len(x))
     ss = ss + np.float32(1e-5)
     ss = np.float32(1.0) / np.sqrt(ss)

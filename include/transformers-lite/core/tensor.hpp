@@ -564,7 +564,7 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
     /**
      * @brief Evaluate a lazy expression into this tensor.
      *
-     * Allocates (or re-allocates) only when the output shape changes; subsequent
+     * Allocates (or re-allocates) only when the tensor has no data or the output shape changes; subsequent
      * calls with the same shape are allocation-free — just computation.
      * COMPUTE is checked at the call site via the requires clause, so the
      * right backend kernel is always selected.
@@ -574,7 +574,8 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
     template <typename E>
         requires TensorExpr<E, COMPUTE, T>
     Tensor &operator=(const E &expr) {
-        if (this->shape() != expr.outputShape()) {
+        // An empty tensor already has a scalar's shape, so also check that there is memory to write to.
+        if (this->data() == nullptr || this->shape() != expr.outputShape()) {
             reShape(expr.outputShape());
         }
         expr.evalInto(*this);
@@ -583,19 +584,25 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
     /**
      * @brief Copy construct a Tensor, deep-copying the data.
      *
+     * The copy always owns its buffer, even when `other` borrows from a TensorView.
+     *
      * @param other tensor to copy from
      */
-    Tensor(const Tensor &other) : TensorView<T>(nullptr, other.shape()), m_memory(other.m_memory) { this->setData(m_memory.data()); }
+    Tensor(const Tensor &other) : TensorView<T>(nullptr, other.shape()), m_memory(other.data() != nullptr ? other.size() : 0) {
+        if (other.data() != nullptr) {
+            m_memory.copyFrom(other.data(), other.size());
+            this->setData(m_memory.data());
+        }
+    }
 
     /**
      * @brief Move construct a Tensor, transferring ownership of the buffer.
      *
+     * If `other` borrows from a TensorView, the new Tensor borrows the same data.
+     *
      * @param other tensor to move from
      */
-    Tensor(Tensor &&other) noexcept : TensorView<T>(nullptr, other.shape()), m_memory(std::move(other.m_memory)) {
-        this->setData(m_memory.data());
-        other.setData(nullptr);
-    }
+    Tensor(Tensor &&other) noexcept : TensorView<T>(other.data(), other.shape()), m_memory(std::move(other.m_memory)) { other.setData(nullptr); }
 
     /**
      * @brief Construct a Tensor by copying data from a raw pointer.

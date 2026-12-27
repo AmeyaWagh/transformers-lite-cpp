@@ -81,3 +81,30 @@ jobs:
             exit 0
           fi
           ctest --test-dir build --output-on-failure --no-tests=error
+
+  python:
+    name: Python bindings vs PyTorch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # uv's own Python builds include the headers needed to compile the bindings.
+      UV_PYTHON: "3.12"
+      UV_MANAGED_PYTHON: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      # --locked fails if uv.lock is out of date with pyproject.toml.
+      - name: Build and install
+        run: uv sync --locked
+
+      - name: Test
+        run: uv run --locked pytest
+
+      - name: Build wheel
+        run: uv build
+
+      - name: Test wheel in a clean environment
+        run: >
+          uv run --isolated --no-project --with dist/*.whl
+          python -c "import numpy as np, transformers_lite as tl; assert tl.Tensor(np.ones(3, np.float32)).shape == (3,)"

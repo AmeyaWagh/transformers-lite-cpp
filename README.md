@@ -28,6 +28,59 @@ cmake --build build
 cd build && ctest --output-on-failure
 ```
 
+`test_transformer` is skipped unless Python 3 with `numpy` is available.
+
+## CMake options
+
+| Option | Default | Description |
+|---|---|---|
+| `BUILD_TESTS` | `OFF` | Build the C++ tests (fetches GoogleTest) |
+| `BUILD_PYTHON` | `OFF` | Build the Python bindings (fetches pybind11); requires `ENABLE_ASAN=OFF` |
+| `ENABLE_ASAN` | `ON` | Build this project's targets with AddressSanitizer |
+| `ENABLE_AVX512` | `OFF` | Use the AVX-512 kernels; the CPU must support AVX-512F |
+| `ENABLE_CUDA` | `OFF` | CUDA backend, not implemented yet |
+
+## Python bindings (optional)
+
+The bindings exist to test the library against NumPy and PyTorch. They are off by default, so the library itself stays dependency-free. Turning them on fetches [pybind11](https://github.com/pybind/pybind11) and needs the Python development headers; the tests need `numpy` and `pytest`, and use `torch` if it is installed.
+
+The easiest way to build and test them is with [uv](https://docs.astral.sh/uv/), which creates `.venv`, installs the package and its test dependencies (including CPU-only PyTorch), and rebuilds when a C++ file changes:
+
+```bash
+uv sync           # create .venv and install everything
+uv run pytest     # rebuild if needed, then run the tests
+uv build          # write a wheel and source archive to dist/
+```
+
+The wheel only works with the Python version and platform it was built on, and links against the system's OpenMP runtime, so it isn't suitable for PyPI as is.
+
+To test the AVX-512 kernels, pass the option to `uv run` itself, since a plain `uv run` rebuilds without it:
+
+```bash
+uv run -C cmake.define.ENABLE_AVX512=ON pytest
+```
+
+Or use CMake directly, with a Python that has the test dependencies installed:
+
+```bash
+cmake -S . -B build-python -DBUILD_PYTHON=ON -DENABLE_ASAN=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-python
+ctest --test-dir build-python --output-on-failure
+```
+
+```python
+import numpy as np
+import transformers_lite as tl
+
+t = tl.Tensor(np.ones((2, 3), dtype=np.float32))  # copies the input
+t.numpy()                                          # view sharing the tensor's memory
+
+layer = tl.Linear({"weight": np.ones((4, 3), dtype=np.float32)})  # state dict of NumPy arrays or CPU torch tensors
+layer.forward(tl.Tensor(np.ones(3, dtype=np.float32)))
+```
+
+The module also exposes the ops, `FeedForward`, `Attention`, `TransformerBlock` and `Transformer`. See `python/tests` for comparisons against PyTorch.
+
 ## Usage
 
 The library is header-only. Link against the `transformers_lite` CMake target:
@@ -40,17 +93,22 @@ target_link_libraries(your_target PRIVATE transformers_lite)
 Then include the headers you need:
 
 ```cpp
-#include <transformers-lite/tensor.hpp>
-#include <transformers-lite/ops.hpp>
+#include <iostream>
 
-using namespace transformers;
+#include <transformers-lite/core/ops.hpp>
+#include <transformers-lite/core/tensor.hpp>
+
+using namespace transformers_lite;
 
 int main() {
-    Tensor<CPU, float> x(Shape(4));
+    Tensor<CPU, float> x(Shape(2));
     x(0) = 1.0f;
     x(1) = 2.0f;
-    x(2) = 3.0f;
-    x(3) = 4.0f;
+
+    Tensor<CPU, float> y;
+    y = x + x; // evaluated on assignment
+
+    std::cout << y(0) << " " << y(1) << "\n"; // 2 4
 }
 ```
 
@@ -99,7 +157,8 @@ auto clamp(const Tensor<COMPUTE, T>& x, T low, T high) -> ClampExpr<COMPUTE, T> 
 Usage:
 
 ```cpp
-Tensor<CPU, float> x(Shape(4), {-2.f, 0.5f, 1.5f, 3.f});
+std::vector<float> values{-2.f, 0.5f, 1.5f, 3.f};
+Tensor<CPU, float> x(Shape(4), values);
 Tensor<CPU, float> y;
 y = clamp(x, 0.f, 1.f); // y == [0, 0.5, 1, 1]
 ```

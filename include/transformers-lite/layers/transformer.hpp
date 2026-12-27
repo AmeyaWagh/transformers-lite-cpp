@@ -126,13 +126,13 @@ template <template <class> class COMPUTE, class T> class TransformerBlock : publ
      */
     Tensor<COMPUTE, value_type> &forward(const Tensor<COMPUTE, value_type> &x, int pos) {
         // attention branch
-        m_xh = rmsnorm(x, m_w_rms_att);
+        m_xh = rmsNorm(x, m_w_rms_att);
         auto &attn = m_attention.forward(m_xh, pos);
         m_xh2 = matmul(attn, m_wo);
         m_x = x + m_xh2;
 
         // FFN branch
-        m_xh = rmsnorm(m_x, m_w_rms_ffn);
+        m_xh = rmsNorm(m_x, m_w_rms_ffn);
         auto &ffn = m_feedforward.forward(m_xh);
         m_x = m_x + ffn;
 
@@ -230,7 +230,7 @@ template <template <class> class COMPUTE, class T> class Transformer {
             x = &layer.forward(*x, pos);
         }
 
-        m_x_norm = rmsnorm(*x, m_rms_final);
+        m_x_norm = rmsNorm(*x, m_rms_final);
         return m_linear.forward(m_x_norm);
     }
 

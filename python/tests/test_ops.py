@@ -1,0 +1,120 @@
+import operator
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+from torch.nn import functional as F
+
+import transformers_lite as tl
+from helpers import HEAD_CONFIGS, assert_close, randn, to_tl
+from reference import EPS, apply_rope
+
+SIZES = [1, 2, 15, 16, 17, 31, 32, 33, 100]
+
+
+@pytest.mark.parametrize("op", [operator.add, operator.sub, operator.mul, operator.truediv])
+@pytest.mark.parametrize("shape", [(), (1,), (15,), (16,), (17,), (3, 11)])
+def test_elementwise(op, shape):
+    a, b = randn(*shape, seed=1), randn(*shape, seed=2)
+    assert_close(op(to_tl(a), to_tl(b)), op(a, b), atol=0, rtol=1e-6)
+
+
+def test_result_does_not_depend_on_operand_lifetime():
+    a, b = randn(1000, seed=1), randn(1000, seed=2)
+    result = to_tl(a) + to_tl(b)
+    assert_close(result, a + b, atol=0)
+
+
+@pytest.mark.parametrize("n", SIZES)
+@pytest.mark.parametrize("m", [1, 7, 40])
+def test_matmul(m, n):
+    x, w = randn(n, seed=1), randn(m, n, seed=2)
+    assert_close(tl.matmul(to_tl(x), to_tl(w)), w.double() @ x.double(), atol=1e-5)
+
+
+@pytest.mark.parametrize("n", SIZES)
+@pytest.mark.parametrize("scale", [1e-3, 1.0, 100.0])  # 1e-3 makes eps dominate
+def test_rms_norm(n, scale):
+    x, w = randn(n, seed=1) * scale, randn(n, seed=2)
+    expected = F.rms_norm(x.double(), (n,), w.double(), eps=EPS)
+    assert_close(tl.rms_norm(to_tl(x), to_tl(w)), expected, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("shape", [(), (1,), (16,), (33,), (4, 5)])
+def test_silu(shape):
+    x = randn(*shape) * 5
+    assert_close(tl.silu(to_tl(x)), F.silu(x.double()), atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("n", SIZES)
+@pytest.mark.parametrize("shift", [0.0, 500.0, -500.0])  # overflows or underflows a naive exp
+def test_softmax(n, shift):
+    x = randn(n) * 3 + shift
+    result = tl.softmax(to_tl(x))
+    assert_close(result, F.softmax(x.double(), 0), atol=1e-6)
+    np.testing.assert_allclose(result.numpy().sum(), 1, rtol=1e-6)
+
+
+@pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
+@pytest.mark.parametrize("pos", [0, 1, 7, 100])
+def test_rope(dim, n_heads, n_kv_heads, pos):
+    head_size = dim // n_heads
+    q, k = randn(dim, seed=1), randn(n_kv_heads * head_size, seed=2)
+    q_out, k_out = tl.rope(to_tl(q), to_tl(k), pos, head_size)
+    position = torch.tensor([pos])
+    for actual, source in [(q_out, q), (k_out, k)]:
+        expected = apply_rope(source.double().view(-1, 1, head_size), position).flatten()
+        assert_close(actual, expected, atol=2e-5)  # float32 angles lose precision as pos grows
+
+
+def test_rope_leaves_inputs_unchanged():
+    q, k = randn(8, seed=1), randn(8, seed=2)
+    tl_q, tl_k = to_tl(q), to_tl(k)
+    tl.rope(tl_q, tl_k, 3, 4)
+    assert_close(tl_q, q, atol=0)
+    assert_close(tl_k, k, atol=0)
+
+
+@pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
+@pytest.mark.parametrize("pos", [0, 1, 14, 15, 16, 39])
+def test_scaled_dot_product_attention(dim, n_heads, n_kv_heads, pos):
+    head_size, seq_len = dim // n_heads, 40
+    q = randn(dim, seed=1)
+    keys, values = (randn(seq_len, n_kv_heads * head_size, seed=s) for s in (2, 3))
+    result = tl.scaled_dot_product_attention(to_tl(q), to_tl(keys), to_tl(values), pos, n_heads, n_kv_heads)
+
+    def split(cache):
+        heads = cache[: pos + 1].double().view(pos + 1, n_kv_heads, head_size).transpose(0, 1)
+        return heads.repeat_interleave(n_heads // n_kv_heads, 0)
+
+    expected = F.scaled_dot_product_attention(q.double().view(n_heads, 1, head_size), split(keys), split(values))
+    assert_close(result, expected.flatten(), atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: to_tl(randn(3)) + to_tl(randn(4)),
+        lambda: to_tl(randn(4)) * to_tl(randn(2, 2)),
+        lambda: tl.matmul(to_tl(randn(3)), to_tl(randn(3, 4))),
+        lambda: tl.matmul(to_tl(randn(3, 3)), to_tl(randn(3, 3))),
+        lambda: tl.rms_norm(to_tl(randn(3)), to_tl(randn(4))),
+        lambda: tl.softmax(to_tl(randn(2, 2))),
+        lambda: tl.rope(to_tl(randn(6)), to_tl(randn(6)), 0, 3),
+        lambda: tl.rope(to_tl(randn(8)), to_tl(randn(8)), -1, 4),
+        lambda: tl.rope(to_tl(randn(4)), to_tl(randn(8)), 0, 4),
+        lambda: tl.scaled_dot_product_attention(to_tl(randn(8)), to_tl(randn(5, 8)), to_tl(randn(4, 8)), 0, 2, 2),
+        lambda: tl.scaled_dot_product_attention(to_tl(randn(8)), to_tl(randn(5, 8)), to_tl(randn(5, 8)), 0, 0, 0),
+    ],
+)
+def test_invalid_arguments(call):
+    with pytest.raises(ValueError):
+        call()
+
+
+def test_attention_position_out_of_range():
+    cache = to_tl(randn(5, 8))
+    for pos in (-1, 5):
+        with pytest.raises(IndexError):
+            tl.scaled_dot_product_attention(to_tl(randn(8)), cache, cache, pos, 2, 2)
