@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <utility>
+#include <vector>
+
 #include <transformers-lite/core/ops.hpp>
 #include <transformers-lite/core/tensor.hpp>
 
@@ -82,4 +85,81 @@ TEST(OpsTest, Matmul) {
 
     EXPECT_FLOAT_EQ(xout(0), 6.0f);
     EXPECT_FLOAT_EQ(xout(1), 15.0f);
+}
+
+// ── Copy / move ───────────────────────────────────────────────────────────────
+
+TEST(TensorCopyMoveTest, CopyOfOwningTensorIsIndependent) {
+    std::vector<float> values{1.0f, 2.0f, 3.0f};
+    Tensor<CPU, float> src(Shape(3), values);
+    Tensor<CPU, float> copy(src);
+
+    ASSERT_NE(copy.data(), nullptr);
+    EXPECT_NE(copy.data(), src.data());
+    src(0) = 9.0f;
+    EXPECT_FLOAT_EQ(copy(0), 1.0f);
+    EXPECT_FLOAT_EQ(copy(2), 3.0f);
+}
+
+TEST(TensorCopyMoveTest, CopyOfBorrowedTensorOwnsItsData) {
+    std::vector<float> buffer{1.0f, 2.0f, 3.0f, 4.0f};
+    Tensor<CPU, float> borrowed(TensorView<float>(buffer.data(), Shape(2, 2)));
+    Tensor<CPU, float> copy(borrowed);
+
+    ASSERT_NE(copy.data(), nullptr);
+    EXPECT_NE(copy.data(), buffer.data());
+    EXPECT_EQ(copy.shape(), Shape(2, 2));
+    buffer[3] = 9.0f;
+    EXPECT_FLOAT_EQ(copy(1, 1), 4.0f);
+}
+
+TEST(TensorCopyMoveTest, CopyOfReboundTensorUsesViewedData) {
+    std::vector<float> buffer{1.0f, 2.0f, 3.0f};
+    Tensor<CPU, float> tensor(Shape(2)); // owns a smaller, unrelated buffer
+    tensor = TensorView<float>(buffer.data(), Shape(3));
+    Tensor<CPU, float> copy(tensor);
+
+    ASSERT_NE(copy.data(), nullptr);
+    ASSERT_EQ(copy.size(), 3);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_FLOAT_EQ(copy.data()[i], buffer[i]);
+    }
+}
+
+TEST(TensorCopyMoveTest, MoveOfOwningTensorTransfersBuffer) {
+    std::vector<float> values{1.0f, 2.0f, 3.0f};
+    Tensor<CPU, float> src(Shape(3), values);
+    const float *data = src.data();
+    Tensor<CPU, float> moved(std::move(src));
+
+    EXPECT_EQ(moved.data(), data);
+    EXPECT_FLOAT_EQ(moved(2), 3.0f);
+    EXPECT_EQ(src.data(), nullptr);
+}
+
+TEST(TensorCopyMoveTest, MoveOfBorrowedTensorKeepsBorrowing) {
+    std::vector<float> buffer{1.0f, 2.0f, 3.0f};
+    Tensor<CPU, float> borrowed(TensorView<float>(buffer.data(), Shape(3)));
+    Tensor<CPU, float> moved(std::move(borrowed));
+
+    EXPECT_EQ(moved.data(), buffer.data());
+    EXPECT_EQ(moved.shape(), Shape(3));
+}
+
+TEST(TensorCopyMoveTest, MoveOfReboundTensorKeepsBorrowing) {
+    std::vector<float> buffer{1.0f, 2.0f, 3.0f};
+    Tensor<CPU, float> tensor(Shape(2));
+    tensor = TensorView<float>(buffer.data(), Shape(3));
+    Tensor<CPU, float> moved(std::move(tensor));
+
+    EXPECT_EQ(moved.data(), buffer.data());
+}
+
+TEST(TensorCopyMoveTest, EmptyTensorStaysEmpty) {
+    Tensor<CPU, float> empty;
+    Tensor<CPU, float> copy(empty);
+    Tensor<CPU, float> moved(std::move(empty));
+
+    EXPECT_EQ(copy.data(), nullptr);
+    EXPECT_EQ(moved.data(), nullptr);
 }

@@ -583,19 +583,25 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
     /**
      * @brief Copy construct a Tensor, deep-copying the data.
      *
+     * The copy always owns its buffer, even when `other` borrows from a TensorView.
+     *
      * @param other tensor to copy from
      */
-    Tensor(const Tensor &other) : TensorView<T>(nullptr, other.shape()), m_memory(other.m_memory) { this->setData(m_memory.data()); }
+    Tensor(const Tensor &other) : TensorView<T>(nullptr, other.shape()), m_memory(other.data() != nullptr ? other.size() : 0) {
+        if (other.data() != nullptr) {
+            m_memory.copyFrom(other.data(), other.size());
+            this->setData(m_memory.data());
+        }
+    }
 
     /**
      * @brief Move construct a Tensor, transferring ownership of the buffer.
      *
+     * If `other` borrows from a TensorView, the new Tensor borrows the same data.
+     *
      * @param other tensor to move from
      */
-    Tensor(Tensor &&other) noexcept : TensorView<T>(nullptr, other.shape()), m_memory(std::move(other.m_memory)) {
-        this->setData(m_memory.data());
-        other.setData(nullptr);
-    }
+    Tensor(Tensor &&other) noexcept : TensorView<T>(other.data(), other.shape()), m_memory(std::move(other.m_memory)) { other.setData(nullptr); }
 
     /**
      * @brief Construct a Tensor by copying data from a raw pointer.
