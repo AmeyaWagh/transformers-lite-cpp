@@ -564,7 +564,7 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
     /**
      * @brief Evaluate a lazy expression into this tensor.
      *
-     * Allocates (or re-allocates) only when the output shape changes; subsequent
+     * Allocates (or re-allocates) only when the tensor has no data or the output shape changes; subsequent
      * calls with the same shape are allocation-free — just computation.
      * COMPUTE is checked at the call site via the requires clause, so the
      * right backend kernel is always selected.
@@ -574,7 +574,8 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
     template <typename E>
         requires TensorExpr<E, COMPUTE, T>
     Tensor &operator=(const E &expr) {
-        if (this->shape() != expr.outputShape()) {
+        // An empty tensor already has a scalar's shape, so also check that there is memory to write to.
+        if (this->data() == nullptr || this->shape() != expr.outputShape()) {
             reShape(expr.outputShape());
         }
         expr.evalInto(*this);

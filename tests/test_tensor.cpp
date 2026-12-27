@@ -163,3 +163,28 @@ TEST(TensorCopyMoveTest, EmptyTensorStaysEmpty) {
     EXPECT_EQ(copy.data(), nullptr);
     EXPECT_EQ(moved.data(), nullptr);
 }
+
+// ── Expression assignment ─────────────────────────────────────────────────────
+
+TEST(TensorExprTest, ScalarResultIntoEmptyTensor) {
+    Tensor<CPU, float> x(2.0f);
+    Tensor<CPU, float> out; // has a scalar's shape but no memory
+
+    out = x + x;
+
+    ASSERT_NE(out.data(), nullptr);
+    EXPECT_TRUE(out.shape().isScalar());
+    EXPECT_FLOAT_EQ(out.item(), 4.0f);
+}
+
+TEST(TensorExprTest, ResultIntoMovedFromTensor) {
+    std::vector<float> values{1.0f, 2.0f, 3.0f};
+    Tensor<CPU, float> x(Shape(3), values);
+    Tensor<CPU, float> out(Shape(3));
+    Tensor<CPU, float> moved(std::move(out));
+
+    out = x + x; // same shape as before the move, but the buffer is gone
+
+    ASSERT_NE(out.data(), nullptr);
+    EXPECT_FLOAT_EQ(out(2), 6.0f);
+}
