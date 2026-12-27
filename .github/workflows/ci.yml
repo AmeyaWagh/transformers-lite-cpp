@@ -85,31 +85,26 @@ jobs:
   python:
     name: Python bindings vs PyTorch
     runs-on: ubuntu-24.04
-    container: ubuntu:24.04
     timeout-minutes: 20
+    env:
+      # uv's own Python builds include the headers needed to compile the bindings.
+      UV_PYTHON: "3.12"
+      UV_MANAGED_PYTHON: "1"
     steps:
       - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v10.4.2
 
-      - name: Install dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates cmake g++ git make python3-dev python3-venv
-          python3 -m venv /opt/venv
-          /opt/venv/bin/pip install numpy pytest
-          /opt/venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
-
-      - name: Configure
-        run: >
-          cmake -S . -B build
-          -DCMAKE_BUILD_TYPE=Release
-          -DBUILD_PYTHON=ON
-          -DENABLE_ASAN=OFF
-          -DPython_EXECUTABLE=/opt/venv/bin/python
-
-      - name: Build
-        run: cmake --build build --parallel 4
+      # --locked fails if uv.lock is out of date with pyproject.toml.
+      - name: Build and install
+        run: uv sync --locked
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure --no-tests=error
+        run: uv run --locked pytest
+
+      - name: Build wheel
+        run: uv build
+
+      - name: Test wheel in a clean environment
+        run: >
+          uv run --isolated --no-project --with dist/*.whl
+          python -c "import numpy as np, transformers_lite as tl; assert tl.Tensor(np.ones(3, np.float32)).shape == (3,)"
