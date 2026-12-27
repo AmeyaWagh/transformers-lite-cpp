@@ -15,6 +15,11 @@ pybind11_add_module(transformers_lite_python bindings.cpp)
 set_target_properties(transformers_lite_python PROPERTIES OUTPUT_NAME transformers_lite)
 target_link_libraries(transformers_lite_python PRIVATE transformers_lite)
 
+# Only used when building the Python package (see pyproject.toml).
+if(SKBUILD)
+    install(TARGETS transformers_lite_python LIBRARY DESTINATION .)
+endif()
+
 add_test(NAME test_python
     COMMAND ${Python_EXECUTABLE} -m pytest -p no:cacheprovider ${CMAKE_CURRENT_SOURCE_DIR}/tests
 )

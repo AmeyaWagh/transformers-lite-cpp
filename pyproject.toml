@@ -1,0 +1,57 @@
+# Packages the optional Python bindings. The C++ library itself needs none of this.
+[build-system]
+requires = ["scikit-build-core>=0.11"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "transformers-lite"
+dynamic = ["version"]
+description = "Python bindings for transformers-lite, a header-only C++ transformer inference library"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[dependency-groups]
+dev = ["pytest", "torch"]
+
+[tool.scikit-build]
+minimum-version = "0.11"
+build-dir = "build-uv/{wheel_tag}"
+cmake.build-type = "Release"
+wheel.packages = []
+sdist.exclude = [".github", ".githooks", "docs"]
+
+[tool.scikit-build.cmake.define]
+BUILD_PYTHON = "ON"
+ENABLE_ASAN = "OFF"
+ENABLE_AVX512 = "OFF"
+
+# CMakeLists.txt is the single source of the version number.
+[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "CMakeLists.txt"
+regex = 'project\(transformers-lite\s+VERSION\s+(?P<value>[0-9.]+)'
+
+[tool.uv]
+# Rebuild the bindings on `uv sync` and `uv run` when any C++ or CMake file changes.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "CMakeLists.txt" },
+    { file = "python/CMakeLists.txt" },
+    { file = "python/**/*.cpp" },
+    { file = "include/**/*.hpp" },
+]
+
+# The tests only need the CPU build of PyTorch, which is far smaller than the default one.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
