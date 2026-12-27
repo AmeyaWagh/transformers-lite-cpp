@@ -158,8 +158,8 @@ template <template <class> class COMPUTE, typename T>
 
 template <template <class> class COMPUTE, typename T>
 [[nodiscard]] auto scaledDotProductAttention(const Tensor<COMPUTE, T> &query, const Tensor<COMPUTE, T> &keyCache, const Tensor<COMPUTE, T> &valCache,
-                                             Tensor<COMPUTE, T> &attBuf, int pos, size_t nHeads, size_t kvHeads, size_t headSize, size_t kvDim, size_t seqLen)
-    -> ScaledDotProductAttentionExpr<COMPUTE, T> {
+                                             Tensor<COMPUTE, T> &attBuf, int pos, size_t nHeads, size_t kvHeads, size_t headSize, size_t kvDim,
+                                             size_t seqLen) -> ScaledDotProductAttentionExpr<COMPUTE, T> {
     return {TensorView<T>{query}, TensorView<T>{keyCache}, TensorView<T>{valCache}, TensorView<T>{attBuf}, pos, nHeads, kvHeads, headSize, kvDim, seqLen};
 }
 

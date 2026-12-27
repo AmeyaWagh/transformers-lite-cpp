@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  format:
+    name: clang-format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install clang-format
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-format-18
+      - name: Check formatting
+        run: git ls-files '*.hpp' '*.cpp' | xargs clang-format-18 --style=file --dry-run --Werror
+
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest supported compilers (see README) and the distro defaults.
+          # Clang 14 cannot parse libstdc++ 13 headers, so it runs on 22.04.
+          # Its ASan runtime crashes randomly on kernels with 32-bit mmap ASLR, so ASan is off.
+          - { name: GCC 11, image: 'ubuntu:24.04', cc: gcc-11, cxx: g++-11, packages: g++-11, build_type: Release, asan: "ON", avx512: "OFF" }
+          - { name: GCC 13, image: 'ubuntu:24.04', cc: gcc-13, cxx: g++-13, packages: g++-13, build_type: Release, asan: "ON", avx512: "OFF" }
+          - { name: Clang 14, image: 'ubuntu:22.04', cc: clang-14, cxx: clang++-14, packages: clang-14 libomp-14-dev, build_type: Release, asan: "OFF", avx512: "OFF" }
+          - { name: Clang 18, image: 'ubuntu:24.04', cc: clang-18, cxx: clang++-18, packages: clang-18 libclang-rt-18-dev libomp-18-dev, build_type: Release, asan: "ON", avx512: "OFF" }
+          - { name: GCC 13 (Debug), image: 'ubuntu:24.04', cc: gcc-13, cxx: g++-13, packages: g++-13, build_type: Debug, asan: "ON", avx512: "OFF" }
+          - { name: GCC 13 (no ASan), image: 'ubuntu:24.04', cc: gcc-13, cxx: g++-13, packages: g++-13, build_type: Release, asan: "OFF", avx512: "OFF" }
+          - { name: GCC 13 (AVX-512), image: 'ubuntu:24.04', cc: gcc-13, cxx: g++-13, packages: g++-13, build_type: Release, asan: "ON", avx512: "ON" }
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates cmake git make python3-numpy ${{ matrix.packages }}
+
+      # Use the system Python, which is the one python3-numpy is installed for.
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_C_COMPILER=${{ matrix.cc }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DBUILD_TESTS=ON
+          -DENABLE_ASAN=${{ matrix.asan }}
+          -DENABLE_AVX512=${{ matrix.avx512 }}
+          -DPython3_EXECUTABLE=/usr/bin/python3
+
+      - name: Build
+        run: cmake --build build --parallel 4
+
+      # CMake silently drops test_transformer when numpy is missing.
+      - name: Check that test_transformer is registered
+        run: ctest --test-dir build -N | grep -w test_transformer
+
+      # Not every hosted runner CPU has AVX-512; there the job only checks compilation.
+      - name: Test
+        run: |
+          if [ "${{ matrix.avx512 }}" = "ON" ] && ! grep -qw avx512f /proc/cpuinfo; then
+            echo "::warning::Runner has no AVX-512 support; tests were built but not run"
+            exit 0
+          fi
+          ctest --test-dir build --output-on-failure --no-tests=error
