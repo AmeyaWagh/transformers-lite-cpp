@@ -98,3 +98,26 @@ TEST_F(TransformerFixture, MatchesPythonReference) {
 
     std::fclose(f);
 }
+
+TEST_F(TransformerFixture, InterleavedSequencesMatchSeparateRuns) {
+    const std::vector<int> tokensA{0, 3, 7, 1, 9};
+    const std::vector<int> tokensB{5, 5, 2, 11, 4};
+    const auto toVector = [](const Tensor<CPU, float> &t) { return std::vector<float>(t.data(), t.data() + t.size()); };
+
+    // Expected: each sequence alone in its own model, using the built-in cache.
+    std::vector<std::vector<float>> expectedA, expectedB;
+    Transformer<CPU, float> modelA(config, weights);
+    Transformer<CPU, float> modelB(config, weights);
+    for (int pos = 0; pos < 5; ++pos) {
+        expectedA.push_back(toVector(modelA.forward(tokensA[pos], pos)));
+        expectedB.push_back(toVector(modelB.forward(tokensB[pos], pos)));
+    }
+
+    Transformer<CPU, float> model(config, weights);
+    auto cacheA = model.makeCache();
+    auto cacheB = model.makeCache();
+    for (int pos = 0; pos < 5; ++pos) {
+        EXPECT_EQ(toVector(model.forward(tokensA[pos], pos, cacheA)), expectedA[pos]) << "sequence A, pos=" << pos;
+        EXPECT_EQ(toVector(model.forward(tokensB[pos], pos, cacheB)), expectedB[pos]) << "sequence B, pos=" << pos;
+    }
+}

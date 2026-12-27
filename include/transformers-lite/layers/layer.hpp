@@ -50,7 +50,7 @@ concept AnyLayer = requires {
  *
  * Usage examples:
  *   LayerWith<Linear<CPU,float>, const Tensor<CPU,float>&, Tensor<CPU,float>&>
- *   LayerWith<TransformerBlock<CPU,float>, Tensor<CPU,float>&, int>
+ *   LayerWith<TransformerBlock<CPU,float>, Tensor<CPU,float>&, KVCache<CPU,float>&, int>
  */
 template <typename L, typename... Args>
 concept LayerWith = AnyLayer<L> && requires(L &l, Args... args) {

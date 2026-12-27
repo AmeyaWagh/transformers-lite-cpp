@@ -1,14 +1,19 @@
 #pragma once
+#include <cassert>
 
 #include "../core/ops.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"
+#include "kv_cache.hpp"
 #include "layer.hpp"
 
 namespace transformers_lite {
 
 /**
- * @brief Multi-head attention layer with KV cache and RoPE positional encoding.
+ * @brief Multi-head attention layer with RoPE positional encoding.
+ *
+ * Holds no sequence state: the caller passes the KVCache to forward(). The layer does reuse internal
+ * working buffers, so one instance must not be used from several threads at once.
  *
  * @tparam COMPUTE compute backend
  * @tparam T datatype
@@ -31,8 +36,8 @@ template <template <class> class COMPUTE, class T> class Attention : public Laye
      * @param seqLen maximum sequence length
      */
     explicit Attention(size_t kvDim, size_t dim, size_t nHeads, size_t kvHeads, size_t seqLen)
-        : m_key_cache(Shape(seqLen * kvDim)), m_value_cache(Shape(seqLen * kvDim)), m_q(Shape(dim)), m_att(Shape(nHeads, seqLen)), m_out(Shape(dim)),
-          m_kv_dim(kvDim), m_dim(dim), m_n_heads(nHeads), m_kv_heads(kvHeads), m_head_size(dim / nHeads), m_seq_len(seqLen) {}
+        : m_q(Shape(dim)), m_att(Shape(nHeads, seqLen)), m_out(Shape(dim)), m_kv_dim(kvDim), m_dim(dim), m_n_heads(nHeads), m_kv_heads(kvHeads),
+          m_head_size(dim / nHeads), m_seq_len(seqLen) {}
 
     /**
      * @brief Bind weight views from a state dict.
@@ -54,12 +59,17 @@ template <template <class> class COMPUTE, class T> class Attention : public Laye
      * with cached keys/values.
      *
      * @param input input tensor (dim,)
+     * @param cache keys/values of this sequence; row pos is written, rows 0..pos-1 must already be filled
      * @param pos current sequence position
      * @return reference to the layer-owned output buffer (dim,)
      */
-    Tensor<COMPUTE, value_type> &forward(const Tensor<COMPUTE, value_type> &input, int pos) {
-        Tensor<COMPUTE, value_type> keyCur(m_key_cache.view(Shape(m_seq_len, m_kv_dim)).slice(pos));
-        Tensor<COMPUTE, value_type> valCur(m_value_cache.view(Shape(m_seq_len, m_kv_dim)).slice(pos));
+    Tensor<COMPUTE, value_type> &forward(const Tensor<COMPUTE, value_type> &input, KVCache<COMPUTE, value_type> &cache, int pos) {
+        assert(cache.keys.shape() == Shape(m_seq_len, m_kv_dim));
+        assert(cache.values.shape() == Shape(m_seq_len, m_kv_dim));
+        assert(pos >= 0 && static_cast<size_t>(pos) < m_seq_len);
+
+        Tensor<COMPUTE, value_type> keyCur(cache.keys.slice(pos));
+        Tensor<COMPUTE, value_type> valCur(cache.values.slice(pos));
 
         m_q = matmul(input, m_wq);
         keyCur = matmul(input, m_wk);
@@ -67,19 +77,17 @@ template <template <class> class COMPUTE, class T> class Attention : public Laye
 
         m_q = rope(m_q, keyCur, pos, m_head_size);
 
-        m_out = scaledDotProductAttention(m_q, m_key_cache, m_value_cache, m_att, pos, m_n_heads, m_kv_heads, m_head_size, m_kv_dim, m_seq_len);
+        m_out = scaledDotProductAttention(m_q, cache.keys, cache.values, m_att, pos, m_n_heads, m_kv_heads, m_head_size, m_kv_dim, m_seq_len);
         return m_out;
     }
 
  private:
-    Tensor<COMPUTE, value_type> m_wq;          // (dim, n_heads * head_size)
-    Tensor<COMPUTE, value_type> m_wk;          // (dim, kv_dim)
-    Tensor<COMPUTE, value_type> m_wv;          // (dim, kv_dim)
-    Tensor<COMPUTE, value_type> m_key_cache;   // (seq_len * kv_dim)
-    Tensor<COMPUTE, value_type> m_value_cache; // (seq_len * kv_dim)
-    Tensor<COMPUTE, value_type> m_q;           // (dim,)
-    Tensor<COMPUTE, value_type> m_att;         // (n_heads, seq_len)
-    Tensor<COMPUTE, value_type> m_out;         // (dim,) — pre-allocated at construction
+    Tensor<COMPUTE, value_type> m_wq;  // (dim, n_heads * head_size)
+    Tensor<COMPUTE, value_type> m_wk;  // (dim, kv_dim)
+    Tensor<COMPUTE, value_type> m_wv;  // (dim, kv_dim)
+    Tensor<COMPUTE, value_type> m_q;   // (dim,)
+    Tensor<COMPUTE, value_type> m_att; // (n_heads, seq_len)
+    Tensor<COMPUTE, value_type> m_out; // (dim,) — pre-allocated at construction
     size_t m_kv_dim;
     size_t m_dim;
     size_t m_n_heads;

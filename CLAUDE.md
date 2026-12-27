@@ -44,6 +44,7 @@ This is a **header-only C++20 library** (`namespace transformers_lite`) for tran
 | `tensor.hpp` | `Shape` (row-major strides, slice/offset), `TensorView<T>` (non-owning), `Tensor<COMPUTE,T>` (owns `Memory`) |
 | `ops.hpp` | Free functions operating on `TensorView<T>`: `matmul`, `rmsNorm`, `softmax`, `silu_inpl`, `add`, `hadamard_prod`, `dot_prod`, `argmax`, `setZero` |
 | `transformer.hpp` | `Attention`, `FeedForward`, `TransformerBlock`, `Linear`, `Transformer`; `TransformerConfig` and `TransformerWeights` structs |
+| `kv_cache.hpp` | `KVCache` — one sequence's keys and values for one attention layer |
 | `types.hpp` | `float32_t`, `float64_t` aliases |
 
 ### Key design patterns
@@ -51,7 +52,7 @@ This is a **header-only C++20 library** (`namespace transformers_lite`) for tran
 - **`Tensor<COMPUTE, T>` vs `TensorView<T>`**: `Tensor` owns memory (via `Memory<COMPUTE,T>`); `TensorView` is a non-owning pointer+shape pair. Ops take `TensorView&` so they work on slices of larger tensors without copies.
 - **Backend template parameter**: `COMPUTE` is a template-template parameter (`CPU`, `CUDA`, `AVX512`). Only `CPU` is implemented. All ops are currently CPU-only.
 - **`Shape` indexing**: `shape(i, j)` returns the flat memory offset for multi-dimensional access using pre-computed row-major strides. `shape.slice(i)` returns a lower-rank `Shape`; `shape.offset(i)` returns the byte offset for pointer arithmetic.
-- **KV cache in `Attention`**: Stored as flat `Tensor<COMPUTE,T>` of size `seq_len * kv_dim`, reshaped to `(seq_len, kv_dim)` on access. RoPE encoding is applied in-place after QKV projections.
+- **KV cache**: Layers hold no sequence state. The caller owns a `KVCache` (`keys` and `values`, each `(seq_len, kv_dim)`) and passes it to `Attention::forward` and `TransformerBlock::forward`, so one set of weights can serve several sequences. `Transformer::makeCache()` returns one per layer; `Transformer::forward(token, pos)` uses a cache owned by the model. Layers still reuse working buffers, so an instance is not thread-safe. RoPE is applied in place to the cached key row.
 - **`TransformerBlock` forward**: RMSNorm → Attention → output projection → residual add → RMSNorm → FFN (SwiGLU: `silu(w1(x)) * w3(x)`) → residual add.
 - **`Transformer::forward`**: Looks up token embedding, copies to device tensor, runs all `TransformerBlock` layers, applies final RMSNorm, runs `Linear` classifier, copies logits back to CPU.
 - OpenMP `#pragma omp parallel for` is used in `matmulCPU` and the multi-head attention loop; silently ignored without OpenMP support.

@@ -43,6 +43,40 @@ def test_restarting_at_position_zero():
     check_sequence(actual, model, random_tokens(seed=2))
 
 
+def test_interleaved_sequences():
+    """Two explicit caches and the model's own cache, all advancing through one model."""
+    actual, model = make_model()
+    sequences = [random_tokens(seed=s) for s in (1, 2, 3)]
+    caches = [actual.make_cache(), actual.make_cache(), None]
+    expected = [model(tokens) for tokens in sequences]
+    for pos in range(SEQ_LEN):
+        for tokens, cache, logits in zip(sequences, caches, expected):
+            assert_close(actual.forward(int(tokens[pos]), pos, cache), logits[pos], atol=1e-4)
+
+
+def test_branching_from_a_shared_prompt():
+    actual, model = make_model()
+    prompt, endings = random_tokens(seed=1)[:20], [random_tokens(seed=s)[:20] for s in (2, 3)]
+    cache = actual.make_cache()
+    for pos, token in enumerate(prompt.tolist()):
+        actual.forward(token, pos, cache)
+    branches = [cache.copy() for _ in endings]
+    assert [branch.length for branch in branches] == [20, 20]
+    expected = [model(torch.cat([prompt, ending])) for ending in endings]
+    for pos in range(20):
+        for ending, branch, logits in zip(endings, branches, expected):
+            assert_close(actual.forward(int(ending[pos]), 20 + pos, branch), logits[20 + pos], atol=1e-4)
+
+
+def test_cache_from_another_model():
+    actual, _ = make_model()
+    for other in [{"dim": 32}, {"n_layers": 2}, {"seq_len": 10}]:
+        config = {**make_config(), **other}
+        model = tl.Transformer(tl.TransformerConfig(**config), weights_of(reference.Transformer(**config)))
+        with pytest.raises(ValueError, match="cache"):
+            actual.forward(0, 0, model.make_cache())
+
+
 def test_out_of_range():
     actual, _ = make_model()
     for token, pos in [(-1, 0), (VOCAB_SIZE, 0), (0, -1), (0, SEQ_LEN)]:

@@ -112,6 +112,19 @@ int main() {
 }
 ```
 
+### Running several sequences
+
+`Transformer::forward(token, pos)` keeps the key/value cache for one sequence inside the model. To run several sequences with the same weights, give each its own cache:
+
+```cpp
+auto cacheA = model.makeCache();
+auto cacheB = model.makeCache();
+model.forward(tokenA, 0, cacheA);
+model.forward(tokenB, 0, cacheB);
+```
+
+Feed positions in order from 0. The returned logits are overwritten by the next `forward` call, and a model must not be used from several threads at once. `Attention` and `TransformerBlock` always take a `KVCache` argument.
+
 ## Adding custom ops
 
 Most custom ops only require a new **expression struct** — no changes to the library internals.

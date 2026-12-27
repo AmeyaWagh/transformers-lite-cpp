@@ -174,10 +174,11 @@ TEST(AttentionTest, ZeroWeightsGivesZeroOutput) {
     auto wk = zeros(Shape(KV_DIM, DIM));
     auto wv = zeros(Shape(KV_DIM, DIM));
     Attention<CPU, float> attn(KV_DIM, DIM, N_HEADS, N_KV_HEADS, SEQ_LEN);
+    KVCache<CPU, float> cache(SEQ_LEN, KV_DIM);
     attn.initializeLayer({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}});
 
     auto in = filled(Shape(DIM), 2.f);
-    auto &xb = attn.forward(in, 0);
+    auto &xb = attn.forward(in, cache, 0);
 
     for (size_t i = 0; i < DIM; ++i)
         EXPECT_FLOAT_EQ(xb.data()[i], 0.f);
@@ -188,10 +189,11 @@ TEST(AttentionTest, OutputShapePreserved) {
     auto wk = zeros(Shape(KV_DIM, DIM));
     auto wv = zeros(Shape(KV_DIM, DIM));
     Attention<CPU, float> attn(KV_DIM, DIM, N_HEADS, N_KV_HEADS, SEQ_LEN);
+    KVCache<CPU, float> cache(SEQ_LEN, KV_DIM);
     attn.initializeLayer({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}});
 
     auto in = filled(Shape(DIM), 1.f);
-    auto &xb = attn.forward(in, 0);
+    auto &xb = attn.forward(in, cache, 0);
 
     EXPECT_EQ(xb.size(), DIM);
 }
@@ -203,6 +205,7 @@ TEST(AttentionTest, IdentityValueWeightPassthroughAtPos0) {
     auto wk = zeros(Shape(KV_DIM, DIM));
     auto wv = eye(KV_DIM, DIM);
     Attention<CPU, float> attn(KV_DIM, DIM, N_HEADS, N_KV_HEADS, SEQ_LEN);
+    KVCache<CPU, float> cache(SEQ_LEN, KV_DIM);
     attn.initializeLayer({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}});
 
     auto in = zeros(Shape(DIM));
@@ -210,7 +213,7 @@ TEST(AttentionTest, IdentityValueWeightPassthroughAtPos0) {
     in.data()[1] = 2.f;
     in.data()[2] = 3.f;
     in.data()[3] = 4.f;
-    auto &xb = attn.forward(in, 0);
+    auto &xb = attn.forward(in, cache, 0);
 
     EXPECT_NEAR(xb.data()[0], 1.f, 1e-5f);
     EXPECT_NEAR(xb.data()[1], 2.f, 1e-5f);
@@ -226,16 +229,36 @@ TEST(AttentionTest, KVCacheAccumulation) {
     auto wk = zeros(Shape(KV_DIM, DIM));
     auto wv = eye(KV_DIM, DIM);
     Attention<CPU, float> attn(KV_DIM, DIM, N_HEADS, N_KV_HEADS, SEQ_LEN);
+    KVCache<CPU, float> cache(SEQ_LEN, KV_DIM);
     attn.initializeLayer({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}});
 
     auto in0 = filled(Shape(DIM), 2.f);
     auto in1 = filled(Shape(DIM), 4.f);
 
-    attn.forward(in0, 0);
-    auto &xb = attn.forward(in1, 1);
+    attn.forward(in0, cache, 0);
+    auto &xb = attn.forward(in1, cache, 1);
 
     for (size_t i = 0; i < DIM; ++i)
         EXPECT_NEAR(xb.data()[i], 3.f, 1e-5f);
+}
+
+TEST(AttentionTest, SequencesWithSeparateCachesDoNotInterfere) {
+    // Same setup as above: the output is the mean of the inputs seen so far in that cache
+    auto wq = zeros(Shape(DIM, DIM));
+    auto wk = zeros(Shape(KV_DIM, DIM));
+    auto wv = eye(KV_DIM, DIM);
+    Attention<CPU, float> attn(KV_DIM, DIM, N_HEADS, N_KV_HEADS, SEQ_LEN);
+    attn.initializeLayer({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}});
+    KVCache<CPU, float> cacheA(SEQ_LEN, KV_DIM);
+    KVCache<CPU, float> cacheB(SEQ_LEN, KV_DIM);
+
+    attn.forward(filled(Shape(DIM), 2.f), cacheA, 0);
+    attn.forward(filled(Shape(DIM), 10.f), cacheB, 0);
+    KVCache<CPU, float> branch(cacheA);
+
+    EXPECT_NEAR(attn.forward(filled(Shape(DIM), 4.f), cacheA, 1).data()[0], 3.f, 1e-5f);
+    EXPECT_NEAR(attn.forward(filled(Shape(DIM), 20.f), cacheB, 1).data()[0], 15.f, 1e-5f);
+    EXPECT_NEAR(attn.forward(filled(Shape(DIM), 6.f), branch, 1).data()[0], 4.f, 1e-5f);
 }
 
 // ── TransformerBlock ──────────────────────────────────────────────────────────
@@ -267,13 +290,14 @@ static auto makeZeroBlock() {
 TEST(TransformerBlockTest, ZeroWeightsPreservesInputViaResidual) {
     // rmsNorm(x, 0) = 0 → attn/FFN branches = 0 → residuals preserve x
     auto block = makeZeroBlock();
+    KVCache<CPU, float> cache(SEQ_LEN, KV_DIM);
 
     auto x = zeros(Shape(DIM));
     x.data()[0] = 1.f;
     x.data()[1] = 2.f;
     x.data()[2] = 3.f;
     x.data()[3] = 4.f;
-    auto &out = block.forward(x, 0);
+    auto &out = block.forward(x, cache, 0);
 
     EXPECT_FLOAT_EQ(out.data()[0], 1.f);
     EXPECT_FLOAT_EQ(out.data()[1], 2.f);
@@ -283,8 +307,9 @@ TEST(TransformerBlockTest, ZeroWeightsPreservesInputViaResidual) {
 
 TEST(TransformerBlockTest, MultiStepForwardDoesNotCrash) {
     auto block = makeZeroBlock();
+    KVCache<CPU, float> cache(SEQ_LEN, KV_DIM);
     auto x = filled(Shape(DIM), 1.f);
     for (int pos = 0; pos < static_cast<int>(SEQ_LEN) - 1; ++pos)
-        block.forward(x, pos);
+        block.forward(x, cache, pos);
     SUCCEED();
 }

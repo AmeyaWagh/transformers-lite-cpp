@@ -1,4 +1,5 @@
 #pragma once
+#include <cassert>
 #include <string>
 #include <vector>
 
@@ -7,6 +8,7 @@
 #include "../core/tensor.hpp"
 #include "attention.hpp"
 #include "feedforward.hpp"
+#include "kv_cache.hpp"
 #include "linear.hpp"
 
 namespace transformers_lite {
@@ -120,14 +122,15 @@ template <template <class> class COMPUTE, class T> class TransformerBlock : publ
      *
      * x is never modified. m_x is allocated on the first call and reused after.
      *
-     * @param x   input tensor (dim,)
-     * @param pos current sequence position
+     * @param x     input tensor (dim,)
+     * @param cache keys/values of this sequence for this block
+     * @param pos   current sequence position
      * @return reference to the layer-owned residual output buffer (dim,)
      */
-    Tensor<COMPUTE, value_type> &forward(const Tensor<COMPUTE, value_type> &x, int pos) {
+    Tensor<COMPUTE, value_type> &forward(const Tensor<COMPUTE, value_type> &x, KVCache<COMPUTE, value_type> &cache, int pos) {
         // attention branch
         m_xh = rmsNorm(x, m_w_rms_att);
-        auto &attn = m_attention.forward(m_xh, pos);
+        auto &attn = m_attention.forward(m_xh, cache, pos);
         m_xh2 = matmul(attn, m_wo);
         m_x = x + m_xh2;
 
@@ -161,6 +164,7 @@ template <template <class> class COMPUTE, class T> class Transformer {
     using ptr = std::unique_ptr<Transformer>;
     using value_type = T;
     using compute = COMPUTE<T>;
+    using cache_type = std::vector<KVCache<COMPUTE, value_type>>; ///< one KVCache per layer
 
     /**
      * @brief Construct from a flat PyTorch-style state dict.
@@ -186,7 +190,7 @@ template <template <class> class COMPUTE, class T> class Transformer {
      * @param stateDict flat map of weight name → tensor view
      */
     void initializeLayers(const StateDict<value_type> &stateDict) {
-        auto kv_dim = static_cast<size_t>((m_config.dim * m_config.n_kv_heads) / m_config.n_heads);
+        const size_t kv_dim = kvDim();
         auto dim = static_cast<size_t>(m_config.dim);
         auto n_heads = static_cast<size_t>(m_config.n_heads);
         auto hidden_dim = static_cast<size_t>(m_config.hidden_dim);
@@ -210,24 +214,56 @@ template <template <class> class COMPUTE, class T> class Transformer {
 
     ~Transformer() = default;
 
+    /** @brief Allocate an empty cache for one sequence, to pass to forward(). */
+    [[nodiscard]] auto makeCache() const -> cache_type {
+        cache_type caches;
+        caches.reserve(m_layers.size());
+        for (size_t l = 0; l < m_layers.size(); ++l) {
+            caches.emplace_back(static_cast<size_t>(m_config.seq_len), kvDim());
+        }
+        return caches;
+    }
+
     /**
-     * @brief Run the full transformer forward pass for one token.
+     * @brief Run the full transformer forward pass for one token, using a cache owned by this model.
      *
-     * No heap allocation after the first call. Returns a reference to the linear
-     * layer's output buffer; valid until the next forward() call.
+     * Convenient for a single sequence. The cache is allocated on the first call.
      *
      * @param token input token index
      * @param pos   current sequence position
      * @return reference to the logit tensor (vocab_size,)
      */
     Tensor<COMPUTE, value_type> &forward(int token, int pos) {
+        if (m_caches.empty()) {
+            m_caches = makeCache();
+        }
+        return forward(token, pos, m_caches);
+    }
+
+    /**
+     * @brief Run the full transformer forward pass for one token of the sequence held in caches.
+     *
+     * Several sequences can be interleaved by giving each its own caches. Working buffers are still
+     * shared, so one model must not be used from several threads at once.
+     *
+     * No heap allocation after the first call. Returns a reference to the linear
+     * layer's output buffer; valid until the next forward() call, whichever caches it uses.
+     *
+     * @param token  input token index
+     * @param pos    current sequence position
+     * @param caches this sequence's caches, from makeCache()
+     * @return reference to the logit tensor (vocab_size,)
+     */
+    Tensor<COMPUTE, value_type> &forward(int token, int pos, cache_type &caches) {
+        assert(caches.size() == m_layers.size());
+
         // Copy embedding row into a Tensor so downstream blocks have COMPUTE info.
         m_x_in.copyFrom(m_token_embedding.slice(token));
 
         // Each block reads its input and returns a ref to its own output buffer.
         Tensor<COMPUTE, value_type> *x = &m_x_in;
-        for (auto &layer : m_layers) {
-            x = &layer.forward(*x, pos);
+        for (size_t l = 0; l < m_layers.size(); ++l) {
+            x = &m_layers[l].forward(*x, caches[l], pos);
         }
 
         m_x_norm = rmsNorm(*x, m_rms_final);
@@ -238,6 +274,9 @@ template <template <class> class COMPUTE, class T> class Transformer {
     [[nodiscard]] auto getConfig() const -> const TransformerConfig & { return m_config; }
 
  private:
+    /** @brief Key/value cache dimension per position. */
+    [[nodiscard]] auto kvDim() const -> size_t { return static_cast<size_t>((m_config.dim * m_config.n_kv_heads) / m_config.n_heads); }
+
     TransformerConfig m_config;
     Tensor<COMPUTE, value_type> m_token_embedding; // borrows from embedding table
     Tensor<COMPUTE, value_type> m_rms_final;       // borrows from final RMSNorm weights
@@ -245,6 +284,7 @@ template <template <class> class COMPUTE, class T> class Transformer {
     Tensor<COMPUTE, value_type> m_x_in;   // (dim,) — token embedding working copy
     Tensor<COMPUTE, value_type> m_x_norm; // (dim,) — final RMSNorm output
     std::vector<TransformerBlock<COMPUTE, value_type>> m_layers;
+    cache_type m_caches; // used by forward(token, pos); empty until its first call
 };
 
 } // namespace transformers_lite
