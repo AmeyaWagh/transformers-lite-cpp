@@ -42,7 +42,7 @@ This is a **header-only C++20 library** (`namespace transformers_lite`) for tran
 |---|---|
 | `memory.hpp` | `Memory<COMPUTE, T>` — owns a heap buffer; `CPU<T>`, `CUDA<T>`, `AVX512<T>` backend tags |
 | `tensor.hpp` | `Shape` (row-major strides, slice/offset), `TensorView<T>` (non-owning), `Tensor<COMPUTE,T>` (owns `Memory`) |
-| `ops.hpp` | Free functions operating on `TensorView<T>`: `matmul`, `rmsnorm`, `softmax`, `silu_inpl`, `add`, `hadamard_prod`, `dot_prod`, `argmax`, `setZero` |
+| `ops.hpp` | Free functions operating on `TensorView<T>`: `matmul`, `rmsNorm`, `softmax`, `silu_inpl`, `add`, `hadamard_prod`, `dot_prod`, `argmax`, `setZero` |
 | `transformer.hpp` | `Attention`, `FeedForward`, `TransformerBlock`, `Linear`, `Transformer`; `TransformerConfig` and `TransformerWeights` structs |
 | `types.hpp` | `float32_t`, `float64_t` aliases |
 

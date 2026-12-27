@@ -111,7 +111,7 @@ FloatTensor pyMatmul(const FloatTensor &x, const FloatTensor &weight) {
 FloatTensor pyRmsNorm(const FloatTensor &x, const FloatTensor &weight) {
     requireRank("x", x, 1);
     requireShape("weight", weight, x.shape());
-    return evaluate(rmsnorm(x, weight));
+    return evaluate(rmsNorm(x, weight));
 }
 
 FloatTensor pySoftmax(const FloatTensor &x) {

@@ -143,7 +143,7 @@ template <template <class> class COMPUTE, typename T>
 }
 
 template <template <class> class COMPUTE, typename T>
-[[nodiscard]] auto rmsnorm(const Tensor<COMPUTE, T> &x, const Tensor<COMPUTE, T> &weight) -> RMSNormExpr<COMPUTE, T> {
+[[nodiscard]] auto rmsNorm(const Tensor<COMPUTE, T> &x, const Tensor<COMPUTE, T> &weight) -> RMSNormExpr<COMPUTE, T> {
     return {TensorView<T>{x}, TensorView<T>{weight}};
 }
 

@@ -265,7 +265,7 @@ static auto makeZeroBlock() {
 }
 
 TEST(TransformerBlockTest, ZeroWeightsPreservesInputViaResidual) {
-    // rmsnorm(x, 0) = 0 → attn/FFN branches = 0 → residuals preserve x
+    // rmsNorm(x, 0) = 0 → attn/FFN branches = 0 → residuals preserve x
     auto block = makeZeroBlock();
 
     auto x = zeros(Shape(DIM));
