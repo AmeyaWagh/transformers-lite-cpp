@@ -160,10 +160,10 @@ FloatTensor pyLinear(const FloatTensor &input, const FloatTensor &weight) {
     return evaluate(linear(input, weight));
 }
 
-FloatTensor pyRmsNorm(const FloatTensor &input, const FloatTensor &weight) {
+FloatTensor pyRmsNorm(const FloatTensor &input, const FloatTensor &weight, float eps) {
     requireRank("weight", weight, 1);
     requireLastDim("input", input, weight.size());
-    return evaluate(rmsNorm(input, weight));
+    return evaluate(rmsNorm(input, weight, eps));
 }
 
 FloatTensor pySoftmax(const FloatTensor &input) {
@@ -173,14 +173,15 @@ FloatTensor pySoftmax(const FloatTensor &input) {
     return out;
 }
 
-py::tuple pyRope(const FloatTensor &query, const FloatTensor &key, int pos, int headDim) {
+py::tuple pyRope(const FloatTensor &query, const FloatTensor &key, int pos, int headDim, const RopeConfig &config) {
     require(query.shape().numDims() > 0 && key.shape().numDims() > 0, "query and key must have at least one dimension");
     require(pos >= 0, "pos must not be negative");
     require(headDim > 0 && headDim % 2 == 0, "head_dim must be positive and even");
     const auto head_dim = static_cast<size_t>(headDim);
     require(rowSize(query.shape()) % head_dim == 0 && rowSize(key.shape()) % head_dim == 0, "query and key sizes must be multiples of head_dim");
     FloatTensor key_out(key); // the library rotates the key in place
-    FloatTensor query_out = evaluate(rope(query, key_out, pos, head_dim));
+    const FloatTensor frequencies = ropeFrequencies<CPU, float>(head_dim, config);
+    FloatTensor query_out = evaluate(rope(query, key_out, pos, frequencies));
     return py::make_tuple(std::move(query_out), std::move(key_out));
 }
 
@@ -300,7 +301,7 @@ class PyLinear {
 template <class DType>
 class PyRMSNorm {
  public:
-    explicit PyRMSNorm(int normalizedShape) : m_layer(positive("normalized_shape", normalizedShape)) {}
+    PyRMSNorm(int normalizedShape, float eps) : m_layer(positive("normalized_shape", normalizedShape), eps) {}
 
     FloatTensor forward(const FloatTensor &input) {
         requireLastDim("input", input, m_layer.normalizedShape());
@@ -360,8 +361,8 @@ size_t checkedKvDim(size_t embedDim, int numHeads, int numKvHeads) {
 template <class DType>
 class PyMultiheadAttention {
  public:
-    PyMultiheadAttention(int embedDim, int numHeads, std::optional<int> numKvHeads)
-        : m_layer(positive("embed_dim", embedDim), positive("num_heads", numHeads), positive("num_kv_heads", numKvHeads.value_or(numHeads))) {}
+    PyMultiheadAttention(int embedDim, int numHeads, std::optional<int> numKvHeads, const RopeConfig &rope)
+        : m_layer(positive("embed_dim", embedDim), positive("num_heads", numHeads), positive("num_kv_heads", numKvHeads.value_or(numHeads)), rope) {}
 
     FloatTensor forward(const FloatTensor &query, const FloatTensor &key, const FloatTensor &value, PyKVCache &cache, int pos) {
         const size_t count = cache.checkInput("query", query, m_layer.embedDim(), m_layer.kvDim());
@@ -378,8 +379,9 @@ class PyMultiheadAttention {
 template <class DType>
 class PyTransformerBlock {
  public:
-    PyTransformerBlock(int embedDim, int numHeads, int numKvHeads, int hiddenDim)
-        : m_layer(positive("embed_dim", embedDim), positive("num_heads", numHeads), positive("num_kv_heads", numKvHeads), positive("hidden_dim", hiddenDim)) {}
+    PyTransformerBlock(int embedDim, int numHeads, int numKvHeads, int hiddenDim, const RopeConfig &rope, float normEps)
+        : m_layer(positive("embed_dim", embedDim), positive("num_heads", numHeads), positive("num_kv_heads", numKvHeads), positive("hidden_dim", hiddenDim),
+                  rope, normEps) {}
 
     FloatTensor forward(const FloatTensor &input, PyKVCache &cache, int pos) {
         const size_t count = cache.checkInput("input", input, m_layer.embedDim(), m_layer.kvDim());
@@ -425,12 +427,15 @@ class PyTransformer {
     CachePosition m_position; // for the model's own cache
 };
 
-TransformerConfig makeConfig(int embedDim, int hiddenDim, int numLayers, int numHeads, int numKvHeads, int vocabSize, int seqLen) {
+TransformerConfig makeConfig(int embedDim, int hiddenDim, int numLayers, int numHeads, int numKvHeads, int vocabSize, int seqLen, const RopeConfig &rope,
+                             float normEps) {
     for (const int value : {embedDim, hiddenDim, numLayers, numHeads, numKvHeads, vocabSize, seqLen}) {
         require(value > 0, "all TransformerConfig values must be positive");
     }
     requireHeads(embedDim, numHeads, numKvHeads);
-    return {embedDim, hiddenDim, numLayers, numHeads, numKvHeads, vocabSize, seqLen};
+    require(normEps >= 0, "norm_eps must not be negative");
+    (void)ropeFrequencies<CPU, float>(2, rope); // checks the settings
+    return {embedDim, hiddenDim, numLayers, numHeads, numKvHeads, vocabSize, seqLen, rope, normEps};
 }
 
 /** @brief Add the classes for all layers with weights of one type to a module. */
@@ -443,8 +448,8 @@ void bindLayers(py::module_ &m) {
         .def("forward", &PyLinear<DType>::forward, py::arg("input"));
     bindModule<PyLinear<DType>>(linearClass);
 
-    py::class_<PyRMSNorm<DType>> pyRMSNorm(m, "RMSNorm", "RMS normalization of the last dimension with eps=1e-5.");
-    pyRMSNorm.def(py::init<int>(), py::arg("normalized_shape")).def("forward", &PyRMSNorm<DType>::forward, py::arg("input"));
+    py::class_<PyRMSNorm<DType>> pyRMSNorm(m, "RMSNorm", "RMS normalization of the last dimension.");
+    pyRMSNorm.def(py::init<int, float>(), py::arg("normalized_shape"), py::arg("eps") = 1e-5F).def("forward", &PyRMSNorm<DType>::forward, py::arg("input"));
     bindModule<PyRMSNorm<DType>>(pyRMSNorm);
 
     py::class_<PyEmbedding<DType>> pyEmbedding(m, "Embedding", "Lookup table with one vector per token.");
@@ -457,7 +462,9 @@ void bindLayers(py::module_ &m) {
     bindModule<PyFeedForward<DType>>(pyFeedForward);
 
     py::class_<PyMultiheadAttention<DType>> pyMultiheadAttention(m, "MultiheadAttention", "Multi-head self-attention with RoPE and a KV cache.");
-    pyMultiheadAttention.def(py::init<int, int, std::optional<int>>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads") = py::none())
+    pyMultiheadAttention
+        .def(py::init<int, int, std::optional<int>, const RopeConfig &>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads") = py::none(),
+             py::arg("rope") = RopeConfig{})
         .def_property_readonly("kv_dim", &PyMultiheadAttention<DType>::kvDim, "Key/value width, for creating a KVCache.")
         .def("forward", &PyMultiheadAttention<DType>::forward, py::arg("query"), py::arg("key"), py::arg("value"), py::arg("cache"), py::arg("pos"),
              "Causal attention for (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim) starting at position pos. For self-attention, pass the same "
@@ -465,7 +472,9 @@ void bindLayers(py::module_ &m) {
     bindModule<PyMultiheadAttention<DType>>(pyMultiheadAttention);
 
     py::class_<PyTransformerBlock<DType>> pyTransformerBlock(m, "TransformerBlock");
-    pyTransformerBlock.def(py::init<int, int, int, int>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads"), py::arg("hidden_dim"))
+    pyTransformerBlock
+        .def(py::init<int, int, int, int, const RopeConfig &, float>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads"),
+             py::arg("hidden_dim"), py::arg("rope") = RopeConfig{}, py::arg("norm_eps") = 1e-5F)
         .def_property_readonly("kv_dim", &PyTransformerBlock<DType>::kvDim, "Key/value width, for creating a KVCache.")
         .def("forward", &PyTransformerBlock<DType>::forward, py::arg("input"), py::arg("cache"), py::arg("pos"));
     bindModule<PyTransformerBlock<DType>>(pyTransformerBlock);
@@ -513,10 +522,29 @@ PYBIND11_MODULE(transformers_lite, m) {
 
     m.def("matmul", &pyMatmul, py::arg("input"), py::arg("other"), "Matrix product of input (..., n) and other (n, m), as torch.matmul.");
     m.def("linear", &pyLinear, py::arg("input"), py::arg("weight"), "input (..., in_features) @ weight.T, as F.linear without bias.");
-    m.def("rms_norm", &pyRmsNorm, py::arg("input"), py::arg("weight"), "RMS normalization of the last dimension with eps=1e-5.");
+    m.def("rms_norm", &pyRmsNorm, py::arg("input"), py::arg("weight"), py::arg("eps") = 1e-5F, "RMS normalization of the last dimension.");
     m.def("silu", [](const FloatTensor &input) { return evaluate(silu(input)); }, py::arg("input"));
     m.def("softmax", &pySoftmax, py::arg("input"));
-    m.def("rope", &pyRope, py::arg("query"), py::arg("key"), py::arg("pos"), py::arg("head_dim"),
+    // before the functions and layers that have a RopeConfig as default argument
+    py::class_<RopeScaling>(m, "RopeScaling", "Llama 3.1's change to the RoPE frequencies, \"rope_type\": \"llama3\" in Hugging Face configs.")
+        .def(py::init([](float factor, float lowFreqFactor, float highFreqFactor, float originalSeqLen) {
+                 return RopeScaling{factor, lowFreqFactor, highFreqFactor, originalSeqLen};
+             }),
+             py::kw_only(), py::arg("factor"), py::arg("low_freq_factor"), py::arg("high_freq_factor"), py::arg("original_seq_len"))
+        .def_readonly("factor", &RopeScaling::factor)
+        .def_readonly("low_freq_factor", &RopeScaling::low_freq_factor)
+        .def_readonly("high_freq_factor", &RopeScaling::high_freq_factor)
+        .def_readonly("original_seq_len", &RopeScaling::original_seq_len);
+    py::class_<RopeConfig>(m, "RopeConfig", "Settings of the rotary position embedding. The defaults are those of Llama 2.")
+        .def(py::init([](float theta, const std::optional<RopeScaling> &scaling) { return RopeConfig{theta, scaling}; }), py::kw_only(),
+             py::arg("theta") = 10000.0F, py::arg("scaling") = py::none())
+        .def_readonly("theta", &RopeConfig::theta)
+        .def_readonly("scaling", &RopeConfig::scaling)
+        .def("__repr__", [](const RopeConfig &self) {
+            return "RopeConfig(theta=" + std::to_string(self.theta) + (self.scaling ? ", scaling=RopeScaling(...)" : "") + ")";
+        });
+
+    m.def("rope", &pyRope, py::arg("query"), py::arg("key"), py::arg("pos"), py::arg("head_dim"), py::arg("config") = RopeConfig{},
           "Return rotated copies of (query, key), each (embed_dim,) or (..., seq, embed_dim) starting at position pos.");
     m.def("scaled_dot_product_attention", &pyAttention, py::arg("query"), py::arg("key"), py::arg("value"), py::kw_only(), py::arg("is_causal") = false,
           py::arg("enable_gqa") = false, "Attention over ([batch,] heads, seq, head_dim) tensors, as in PyTorch. Rows must be contiguous.");
@@ -541,14 +569,16 @@ PYBIND11_MODULE(transformers_lite, m) {
 
     py::class_<TransformerConfig>(m, "TransformerConfig")
         .def(py::init(&makeConfig), py::kw_only(), py::arg("embed_dim"), py::arg("hidden_dim"), py::arg("num_layers"), py::arg("num_heads"),
-             py::arg("num_kv_heads"), py::arg("vocab_size"), py::arg("seq_len"))
+             py::arg("num_kv_heads"), py::arg("vocab_size"), py::arg("seq_len"), py::arg("rope") = RopeConfig{}, py::arg("norm_eps") = 1e-5F)
         .def_readonly("embed_dim", &TransformerConfig::embed_dim)
         .def_readonly("hidden_dim", &TransformerConfig::hidden_dim)
         .def_readonly("num_layers", &TransformerConfig::num_layers)
         .def_readonly("num_heads", &TransformerConfig::num_heads)
         .def_readonly("num_kv_heads", &TransformerConfig::num_kv_heads)
         .def_readonly("vocab_size", &TransformerConfig::vocab_size)
-        .def_readonly("seq_len", &TransformerConfig::seq_len);
+        .def_readonly("seq_len", &TransformerConfig::seq_len)
+        .def_readonly("rope", &TransformerConfig::rope)
+        .def_readonly("norm_eps", &TransformerConfig::norm_eps);
 
     // The layers are in this module with float32 weights, and in a submodule for each other weight type.
     bindLayers<float>(m);

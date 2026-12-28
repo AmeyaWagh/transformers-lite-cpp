@@ -139,11 +139,11 @@ Arguments have PyTorch's names and order where there is a counterpart: `embed_di
 | `torch.matmul(input, other)` | `matmul(input, other)`, `other` must be 2-D | `tl.matmul(input, other)` |
 | `F.linear(input, weight)` | `linear(input, weight)` | `tl.linear(input, weight)` |
 | `F.silu(input)` | `silu(input)` | `tl.silu(input)` |
-| `F.rms_norm(input, (n,), weight, eps=1e-5)` | `rmsNorm(input, weight)` | `tl.rms_norm(input, weight)` |
+| `F.rms_norm(input, (n,), weight, eps=1e-5)` | `rmsNorm(input, weight, 1e-5)` | `tl.rms_norm(input, weight, 1e-5)` |
 | `F.scaled_dot_product_attention(q, k, v, is_causal=True)` | `scaledDotProductAttention(q, k, v, scratch, true)` | `tl.scaled_dot_product_attention(q, k, v, is_causal=True)` |
 | `x.transpose(0, 1)`, `x.narrow(1, 0, 2)`, `x.view(2, 3)` | same, but `x.view(Shape(2, 3))` | same |
 | `nn.Linear(in, out, bias=False)` | `Linear<CPU, float>(in, out)` | `tl.Linear(in, out)` |
-| `nn.RMSNorm(n, eps=1e-5)` | `RMSNorm<CPU, float>(n)` | `tl.RMSNorm(n)` |
+| `nn.RMSNorm(n, eps=1e-5)` | `RMSNorm<CPU, float>(n, 1e-5)` | `tl.RMSNorm(n, 1e-5)` |
 | `nn.Embedding(num, dim)` | `Embedding<CPU, float>(num, dim)` | `tl.Embedding(num, dim)` |
 | `layer(x)` or `layer.forward(x)` | same | same |
 | `nn.MultiheadAttention(embed_dim, num_heads, bias=False, batch_first=True)` | `MultiheadAttention<CPU, float>(embedDim, numHeads)` | `tl.MultiheadAttention(embed_dim, num_heads)` |
@@ -235,6 +235,18 @@ small.loadStateDict(model.stateDict()); // rounds the weights
 ```
 
 `loadStateDict` accepts weights of any of these types and converts them. Use the type your model was saved in, because then nothing is lost. `float16` is more precise, but its largest value is 65504, and larger weights become infinity. The results are exactly those of a `float` model with the same rounded weights.
+
+### Position embedding settings
+
+`TransformerConfig` has Llama 2's settings by default. For other models, set the RoPE base, `rope.theta`, and the epsilon of the RMSNorm layers, `norm_eps`. Llama 3.1 and later also scale the RoPE frequencies, `"rope_type": "llama3"` in Hugging Face's `config.json`. For Llama 3.2 1B:
+
+```cpp
+TransformerConfig config{.embed_dim = 2048, .hidden_dim = 8192, .num_layers = 16, .num_heads = 32, .num_kv_heads = 8, .vocab_size = 128256, .seq_len = 4096};
+config.rope = {.theta = 500000, .scaling = RopeScaling{.factor = 32, .low_freq_factor = 1, .high_freq_factor = 4, .original_seq_len = 8192}};
+config.norm_eps = 1e-5F;
+```
+
+With the wrong settings, a model still runs, but its output is wrong. In Python, pass `rope=tl.RopeConfig(theta=..., scaling=tl.RopeScaling(...))` and `norm_eps=...` to `tl.TransformerConfig`. `MultiheadAttention` and `TransformerBlock` take the same settings.
 
 ### Sequences and batches
 

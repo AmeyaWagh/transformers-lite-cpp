@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <numbers>
 #include <optional>
+#include <stdexcept>
 
 #include "tensor.hpp"
 
@@ -22,9 +23,22 @@ struct RopeConfig {
     std::optional<RopeScaling> scaling = std::nullopt;
 };
 
-/** @brief Angle per position of each pair of values in a head, (head_dim / 2,), to pass to rope(). */
+/**
+ * @brief Angle per position of each pair of values in a head, (head_dim / 2,), to pass to rope().
+ *
+ * @throws std::invalid_argument if a setting is not positive, or low_freq_factor is not less than high_freq_factor
+ */
 template <class Device, typename T>
 [[nodiscard]] auto ropeFrequencies(size_t headDim, const RopeConfig &config = {}) -> Tensor<Device, T> {
+    if (!(config.theta > 0)) {
+        throw std::invalid_argument("RopeConfig: theta must be positive");
+    }
+    if (config.scaling) {
+        const RopeScaling &s = *config.scaling;
+        if (!(s.factor > 0 && s.original_seq_len > 0 && s.low_freq_factor > 0 && s.low_freq_factor < s.high_freq_factor)) {
+            throw std::invalid_argument("RopeScaling: all values must be positive, and low_freq_factor less than high_freq_factor");
+        }
+    }
     Tensor<Device, T> frequencies(Shape(headDim / 2));
     for (size_t i = 0; i < headDim / 2; ++i) {
         T freq = static_cast<T>(1) / std::pow(static_cast<T>(config.theta), static_cast<T>(2 * i) / static_cast<T>(headDim));
