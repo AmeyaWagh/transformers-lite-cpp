@@ -133,13 +133,15 @@ FloatTensor pyView(const FloatTensor &self, const py::args &dims) {
 // ── Ops ───────────────────────────────────────────────────────────────────────
 
 /** @brief Evaluate a lazy expression now: it only holds views, so it must not outlive its operands. */
-template <typename Expr> FloatTensor evaluate(const Expr &expr) {
+template <typename Expr>
+FloatTensor evaluate(const Expr &expr) {
     FloatTensor out(expr.outputShape());
     out = expr;
     return out;
 }
 
-template <typename Op> auto elementwise(Op operation) {
+template <typename Op>
+auto elementwise(Op operation) {
     return [operation](const FloatTensor &lhs, const FloatTensor &rhs) {
         require(lhs.shape() == rhs.shape(), "shapes must match (no broadcasting), got " + str(lhs.shape()) + " and " + str(rhs.shape()));
         return evaluate(operation(lhs, rhs));
@@ -194,7 +196,8 @@ size_t positive(const std::string &name, int value) {
 }
 
 /** @brief Bind load_state_dict for a layer wrapper with an m_layer member. The layer copies the weights. */
-template <typename Wrapper, typename Class> void bindLoadStateDict(Class &cls) {
+template <typename Wrapper, typename Class>
+void bindLoadStateDict(Class &cls) {
     cls.def(
         "load_state_dict",
         [](Wrapper &self, const py::dict &stateDict, bool strict, const std::optional<WeightMapping> &mapping) {
@@ -221,7 +224,8 @@ class CachePosition {
     explicit CachePosition(int seqLen) : m_seq_len(seqLen) { require(seqLen > 0, "seq_len must be positive"); }
 
     /** @brief Run forward() for `count` positions starting at pos; the position only advances if it succeeds. */
-    template <typename Forward> FloatTensor advance(int pos, size_t count, Forward forward) {
+    template <typename Forward>
+    FloatTensor advance(int pos, size_t count, Forward forward) {
         requireIndex("pos", pos, static_cast<size_t>(m_seq_len));
         requireIndex("last position", pos + static_cast<int>(count) - 1, static_cast<size_t>(m_seq_len));
         require(pos <= m_filled, "pos " + std::to_string(pos) + " skips ahead; the next unfilled position is " + std::to_string(m_filled));

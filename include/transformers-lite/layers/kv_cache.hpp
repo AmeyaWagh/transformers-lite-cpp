@@ -12,12 +12,13 @@ namespace transformers_lite {
  * Rows are uninitialized until forward() writes them, so positions must be fed in order from 0.
  * To start a new sequence, start again at position 0. Copy-construct a cache to branch a sequence.
  *
- * @tparam COMPUTE compute backend
+ * @tparam Device where to store and compute, e.g. CPU
  * @tparam T datatype
  */
-template <template <class> class COMPUTE, class T> struct KVCache {
-    Tensor<COMPUTE, T> keys;   // (batch, seq_len, kv_dim), RoPE already applied
-    Tensor<COMPUTE, T> values; // (batch, seq_len, kv_dim)
+template <class Device, class T>
+struct KVCache {
+    Tensor<Device, T> keys;   // (batch, seq_len, kv_dim), RoPE already applied
+    Tensor<Device, T> values; // (batch, seq_len, kv_dim)
 
     /**
      * @brief Allocate a cache.

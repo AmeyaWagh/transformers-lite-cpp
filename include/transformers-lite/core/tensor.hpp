@@ -72,7 +72,8 @@ class Shape {
      * @param args remaining tensor indices
      * @return size_t - offset of the element in the memory.
      */
-    template <typename... ARGS> [[nodiscard]] auto operator()(size_t idx, ARGS... args) const -> size_t {
+    template <typename... ARGS>
+    [[nodiscard]] auto operator()(size_t idx, ARGS... args) const -> size_t {
         const std::array<size_t, 1 + sizeof...(ARGS)> index{idx, static_cast<size_t>(args)...};
         if (isScalar()) {
             assert(index.size() == 1 && idx == 0);
@@ -122,7 +123,8 @@ class Shape {
      * @param args indices of the following dimensions
      * @return Shape with 1 + sizeof...(args) fewer dimensions
      */
-    template <typename... ARGS> [[nodiscard]] auto slice([[maybe_unused]] size_t idx, [[maybe_unused]] ARGS... args) const -> Shape {
+    template <typename... ARGS>
+    [[nodiscard]] auto slice([[maybe_unused]] size_t idx, [[maybe_unused]] ARGS... args) const -> Shape {
         constexpr size_t dropped = 1 + sizeof...(ARGS);
         assert(dropped <= m_num_dims);
         Shape result;
@@ -145,7 +147,8 @@ class Shape {
      * @param args indices of the following dimensions
      * @return size_t - offset in elements from the beginning of the original tensor.
      */
-    template <typename... ARGS> [[nodiscard]] auto offset(size_t idx, ARGS... args) const -> size_t {
+    template <typename... ARGS>
+    [[nodiscard]] auto offset(size_t idx, ARGS... args) const -> size_t {
         const std::array<size_t, 1 + sizeof...(ARGS)> index{idx, static_cast<size_t>(args)...};
         assert(index.size() <= m_num_dims);
         size_t result = 0;
@@ -345,7 +348,8 @@ inline std::ostream &operator<<(std::ostream &os, const Shape &shape) {
  *
  * @tparam T datatype
  */
-template <class T> class TensorView {
+template <class T>
+class TensorView {
  public:
     using value_type = T;                                       ///< datatype
     using reference = value_type &;                             ///< reference type
@@ -394,7 +398,8 @@ template <class T> class TensorView {
      * @param args tensor indices
      * @return reference to the element
      */
-    template <typename... ARGS> auto operator()(ARGS... args) -> reference {
+    template <typename... ARGS>
+    auto operator()(ARGS... args) -> reference {
         assert(m_data != nullptr);
         return *(m_data + m_shape(args...));
     }
@@ -406,7 +411,8 @@ template <class T> class TensorView {
      * @param args tensor indices
      * @return const reference to the element
      */
-    template <typename... ARGS> auto operator()(ARGS... args) const -> const_reference {
+    template <typename... ARGS>
+    auto operator()(ARGS... args) const -> const_reference {
         assert(m_data != nullptr);
         return *(m_data + m_shape(args...));
     }
@@ -441,14 +447,16 @@ template <class T> class TensorView {
      * @param args remaining dimension indices
      * @return TensorView<T> a view into the sliced region
      */
-    template <typename... ARGS> [[nodiscard]] auto slice(size_t idx, ARGS... args) -> TensorView<T> {
+    template <typename... ARGS>
+    [[nodiscard]] auto slice(size_t idx, ARGS... args) -> TensorView<T> {
         pointer begin = data();
         size_t offset = m_shape.offset(idx, args...);
         Shape new_shape = m_shape.slice(idx, args...);
         return {begin + offset, new_shape};
     }
 
-    template <typename... ARGS> auto slice(size_t idx, ARGS... args) const -> TensorView<T> {
+    template <typename... ARGS>
+    auto slice(size_t idx, ARGS... args) const -> TensorView<T> {
         size_t offset = m_shape.offset(idx, args...);
         Shape new_shape = m_shape.slice(idx, args...);
         return {const_cast<pointer>(data()) + offset, new_shape};
@@ -578,7 +586,8 @@ template <class T> class TensorView {
  * @param views views to check
  * @throws std::invalid_argument if a view is not contiguous
  */
-template <typename... T> void requireContiguous(const char *where, const TensorView<T> &...views) {
+template <typename... T>
+void requireContiguous(const char *where, const TensorView<T> &...views) {
     if (!(views.isContiguous() && ...)) {
         throw std::invalid_argument(std::string(where) + ": tensor is not contiguous, make a packed copy with contiguous() first");
     }
@@ -586,14 +595,14 @@ template <typename... T> void requireContiguous(const char *where, const TensorV
 
 /**
  * @brief Concept satisfied by any lazy expression that can be evaluated into a
- * Tensor<COMPUTE, T>. An expression must expose:
+ * Tensor<Device, T>. An expression must expose:
  *   - outputShape() -> Shape  (determines allocation size)
  *   - evalInto(TensorView<T>&) -> void  (writes the result)
  *
  * Used by Tensor::operator=(const E&) to accept expression templates while
  * rejecting arbitrary types with a clear error at the call site.
  */
-template <typename E, template <class> class COMPUTE, typename T>
+template <typename E, class Device, typename T>
 concept TensorExpr = requires(const E &expr, TensorView<T> &out) {
     { expr.outputShape() } -> std::convertible_to<Shape>;
     { expr.evalInto(out) } -> std::same_as<void>;
@@ -602,19 +611,20 @@ concept TensorExpr = requires(const E &expr, TensorView<T> &out) {
 /**
  * @brief N Dimensional tensor.
  *
- * @tparam COMPUTE device on which the tensor memory is stored.
+ * @tparam Device device on which the tensor memory is stored.
  * @tparam T datatype.
  */
-template <template <class> class COMPUTE, class T> class Tensor : public TensorView<T> {
+template <class Device, class T>
+class Tensor : public TensorView<T> {
  public:
     using super = TensorView<T>;
-    using value_type = typename super::value_type;                   ///< datatype
-    using reference = value_type &;                                  ///< reference type
-    using const_reference = const value_type &;                      ///< const reference type
-    using pointer = value_type *;                                    ///< pointer type
-    using size_type = size_t;                                        ///< size type
-    using ptr = typename std::shared_ptr<Tensor<COMPUTE, T>>;        ///< shared pointer type
-    using unique_ptr = typename std::unique_ptr<Tensor<COMPUTE, T>>; ///< unique pointer type
+    using value_type = typename super::value_type;                  ///< datatype
+    using reference = value_type &;                                 ///< reference type
+    using const_reference = const value_type &;                     ///< const reference type
+    using pointer = value_type *;                                   ///< pointer type
+    using size_type = size_t;                                       ///< size type
+    using ptr = typename std::shared_ptr<Tensor<Device, T>>;        ///< shared pointer type
+    using unique_ptr = typename std::unique_ptr<Tensor<Device, T>>; ///< unique pointer type
 
     /** @brief Construct an empty tensor with no shape or data. */
     Tensor() : TensorView<T>(nullptr, Shape()), m_memory({}) {}
@@ -659,14 +669,14 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
      *
      * Allocates (or re-allocates) only when the tensor has no data or the output shape changes; subsequent
      * calls with the same shape are allocation-free — just computation.
-     * COMPUTE is checked at the call site via the requires clause, so the
+     * Device is checked at the call site via the requires clause, so the
      * right backend kernel is always selected.
      *
-     * @param expr expression with outputShape() and evalInto(Tensor<COMPUTE,T>&)
+     * @param expr expression with outputShape() and evalInto(Tensor<Device,T>&)
      * @throws std::invalid_argument if this tensor borrows a non-contiguous view of the output shape
      */
     template <typename E>
-        requires TensorExpr<E, COMPUTE, T>
+        requires TensorExpr<E, Device, T>
     Tensor &operator=(const E &expr) {
         // An empty tensor already has a scalar's shape, so also check that there is memory to write to.
         if (this->data() == nullptr || this->shape() != expr.outputShape()) {
@@ -761,7 +771,7 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
         if (numElements > this->size()) {
             throw std::invalid_argument("copyFrom: " + std::to_string(numElements) + " elements do not fit in a tensor of " + std::to_string(this->size()));
         }
-        COMPUTE<T>::copy(src, this->data(), numElements);
+        Device::copy(src, this->data(), numElements);
     }
 
     /**
@@ -792,11 +802,11 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
             run = from[from.numDims() - 1];
         }
         for (size_t i = 0; i < count; i += run) {
-            COMPUTE<T>::copy(source.data() + from.flatOffset(i), this->data() + i, run);
+            Device::copy(source.data() + from.flatOffset(i), this->data() + i, run);
         }
     }
 
-    Memory<COMPUTE, value_type> m_memory; // a memory buffer owned by the tensor.
+    Memory<Device, value_type> m_memory; // a memory buffer owned by the tensor.
 };
 
 } // namespace transformers_lite

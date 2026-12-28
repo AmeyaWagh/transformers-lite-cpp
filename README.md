@@ -198,63 +198,127 @@ model.forward(TensorView<int>(prompts.data(), Shape(2, 3)), 0, batchCache); // (
 
 Sequences in a batch advance together, so their prompts must have the same length. Feed positions in order from 0. The returned logits are overwritten by the next `forward` call, and a model must not be used from several threads at once. `MultiheadAttention` and `TransformerBlock` always take a `KVCache` argument.
 
-## Adding custom ops
+## Adding your own op and layer
 
-Most custom ops only require a new **expression struct** — no changes to the library internals.
+You can add both in your own code, without changing the library. This example adds a leaky ReLU op, then a small layer that uses it.
 
-An expression must satisfy the `TensorExpr<E, COMPUTE, T>` concept:
+### An op
 
-| Method | Description |
-|---|---|
-| `Shape outputShape() const` | Returns the shape of the result |
-| `void evalInto(TensorView<T>& out) const` | Writes the computed result into `out` |
-
-`Tensor::operator=` detects this interface automatically, so the assignment syntax `result = myExpr(...)` just works.
-
-### Example: element-wise clamp
+An op is a struct that describes the result, plus a function that creates it:
 
 ```cpp
-#include <transformers-lite/core/ops/exprs.hpp>
+#include <transformers-lite/core/init.hpp>
+#include <transformers-lite/core/ops.hpp>
+#include <transformers-lite/layers/linear.hpp>
 
-namespace transformers_lite {
+using namespace transformers_lite;
 
-template <template <class> class COMPUTE, typename T>
-struct ClampExpr {
-    using value_type = T;
+template <class T>
+struct LeakyReluExpr {
     TensorView<T> x;
-    T low, high;
+    T slope;
 
+    // The shape of the result
     Shape outputShape() const { return x.shape(); }
 
-    void evalInto(TensorView<T>& out) const {
-        for (size_t i = 0; i < x.size(); ++i)
-            out[i] = std::clamp(x[i], low, high);
+    // Compute the result into out, which already has that shape
+    void evalInto(TensorView<T> &out) const {
+        for (size_t i = 0; i < x.size(); ++i) {
+            out[i] = x[i] > 0 ? x[i] : slope * x[i];
+        }
     }
 };
 
-template <template <class> class COMPUTE, typename T>
-auto clamp(const Tensor<COMPUTE, T>& x, T low, T high) -> ClampExpr<COMPUTE, T> {
-    return {TensorView<T>{x}, low, high};
+template <class Device, class T>
+auto leakyRelu(const Tensor<Device, T> &x, T slope) {
+    return LeakyReluExpr<T>{x, slope};
 }
-
-} // namespace transformers_lite
 ```
 
-If your op reads `x.data()` directly, call `requireContiguous("clamp", x)` first, as the built-in ops do. `x[i]` works for any view.
-
-Usage:
+Use it like the built-in ops. Nothing is computed until you assign the result to a `Tensor`:
 
 ```cpp
-std::vector<float> values{-2.f, 0.5f, 1.5f, 3.f};
+std::vector<float> values{-2.0f, -1.0f, 0.0f, 3.0f};
 Tensor<CPU, float> x(Shape(4), values);
 Tensor<CPU, float> y;
-y = clamp(x, 0.f, 1.f); // y == [0, 0.5, 1, 1]
+y = leakyRelu(x, 0.1f); // [-0.2, -0.1, 0, 3]
 ```
 
-### When you also need a new backend kernel
+- Check the inputs in the function that creates the op, and throw `std::invalid_argument` if they don't fit.
+- `x[i]` works for any view. If your op reads `x.data()` instead, call `requireContiguous("leakyRelu", x)` first.
+- `x = leakyRelu(x, 0.1f)` works in place because each output element only depends on the same input element. For other ops, assign to a different tensor.
 
-If the op is compute-intensive and needs an AVX-512 (or future CUDA) fast path, add the dispatch inside `evalInto` using the existing `Ops<COMPUTE, T>` pattern:
+### A layer
+
+This layer normalizes its input, passes it through two `Linear` layers and adds the input back. In PyTorch it would be:
+
+```python
+class Adapter(nn.Module):
+    def __init__(self, dim, hidden_dim):
+        super().__init__()
+        self.norm = nn.RMSNorm(dim, eps=1e-5)
+        self.down = nn.Linear(dim, hidden_dim, bias=False)
+        self.up = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x):
+        hidden = F.leaky_relu(self.down(self.norm(x)), 0.1)
+        return x + self.up(hidden)
+```
+
+Here, derive from `Module`, list the weights in `stateDict()` and write `forward`:
+
+```cpp
+template <class Device, class T>
+class Adapter : public Module<Device, T> {
+    // Short names, so that the rest reads without template arguments
+    using Tensor = transformers_lite::Tensor<Device, T>;
+    using Linear = transformers_lite::Linear<Device, T>;
+
+ public:
+    Adapter(size_t dim, size_t hiddenDim) : m_norm(fullTensor<Device, T>(Shape(dim), 1)), m_down(dim, hiddenDim), m_up(hiddenDim, dim) {}
+
+    // All weights by name, which is what loadStateDict() uses
+    StateDict<T> stateDict() const override {
+        StateDict<T> weights;
+        weights["norm.weight"] = m_norm;                     // a weight of this layer
+        weights.addLayerWeights("down", m_down.stateDict()); // adds "down.weight"
+        weights.addLayerWeights("up", m_up.stateDict());     // adds "up.weight"
+        return weights;
+    }
+
+    Tensor &forward(const Tensor &x) {
+        m_normed = rmsNorm(x, m_norm);
+        Tensor &hidden = m_down.forward(m_normed);
+        hidden = leakyRelu(hidden, T(0.1));
+        m_out = x + m_up.forward(hidden);
+        return m_out;
+    }
+
+ private:
+    Tensor m_norm; // (dim,)
+    Linear m_down; // dim -> hiddenDim
+    Linear m_up;   // hiddenDim -> dim
+
+    // Working buffers, allocated by the first forward()
+    Tensor m_normed;
+    Tensor m_out;
+};
+```
+
+It works like the built-in layers, including `loadStateDict`, sequences and batches:
+
+```cpp
+Adapter<CPU, float> adapter(16, 4); // random weights
+Tensor<CPU, float> input = normalTensor<CPU, float>(Shape(2, 5, 16)); // (batch, seq, dim)
+Tensor<CPU, float> &output = adapter.forward(input);                  // (2, 5, 16)
+```
+
+`forward` returns a reference to a buffer that the next call overwrites. Copy the result if you need to keep it. For a layer with a key/value cache, see [`attention.hpp`](include/transformers-lite/layers/attention.hpp).
+
+### An op with its own AVX-512 kernel
+
+If the compiler's own optimization of `evalInto` isn't fast enough, add a kernel to the library, as the built-in ops do:
 
 1. Add the method to `Ops<CPU, T>` in `include/transformers-lite/core/ops/cpu_ops.hpp`.
 2. Add an AVX-512 implementation in `include/transformers-lite/core/ops/avx512_ops.hpp` under `#ifdef __AVX512F__`, then dispatch with `if constexpr` inside the `Ops<CPU, T>` method.
-3. Call `Ops<COMPUTE, T>::yourMethod(...)` from `evalInto`.
+3. Give your struct a `Device` template parameter as well, and call `Ops<Device, T>::yourMethod(...)` from `evalInto`.

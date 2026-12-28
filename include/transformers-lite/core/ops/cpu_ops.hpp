@@ -13,7 +13,8 @@
 
 namespace transformers_lite {
 
-template <typename T> struct Ops<CPU, T> {
+template <typename T>
+struct Ops<CPU, T> {
     static void add(T *out, const T *lhs, const T *rhs, size_t len) {
         if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
             addAVX512(out, lhs, rhs, len);

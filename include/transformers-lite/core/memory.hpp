@@ -15,19 +15,19 @@ namespace transformers_lite {
  * @tparam T datatype
  * @tparam Alloc memory allocator for the buffer
  */
-template <template <class> class COMPUTE, class T>
-    requires ComputeBackend<COMPUTE<T>, T>
+template <class Device, class T>
+    requires ComputeBackend<Device, T>
 class Memory {
  public:
-    using allocator_type = typename COMPUTE<T>::allocator_type;      // allocator type
-    using value_type = T;                                            // datatype
-    using reference = value_type &;                                  // reference type
-    using const_reference = const value_type &;                      // const reference type
-    using pointer = value_type *;                                    // pointer type
-    using const_pointer = const value_type *;                        // const pointer type
-    using size_type = size_t;                                        // size type
-    using ptr = typename std::shared_ptr<Memory<COMPUTE, T>>;        // shared pointer type
-    using unique_ptr = typename std::unique_ptr<Memory<COMPUTE, T>>; // unique pointer type
+    using allocator_type = typename Device::template Allocator<T>;  // allocator type
+    using value_type = T;                                           // datatype
+    using reference = value_type &;                                 // reference type
+    using const_reference = const value_type &;                     // const reference type
+    using pointer = value_type *;                                   // pointer type
+    using const_pointer = const value_type *;                       // const pointer type
+    using size_type = size_t;                                       // size type
+    using ptr = typename std::shared_ptr<Memory<Device, T>>;        // shared pointer type
+    using unique_ptr = typename std::unique_ptr<Memory<Device, T>>; // unique pointer type
 
     /**
      * @brief Construct a new Memory object
@@ -54,7 +54,7 @@ class Memory {
     Memory(const T scalar, const size_t numElements) : m_alloc() {
         // resize(numElements);
         reserve(numElements);
-        COMPUTE<T>::fill(m_data, m_size, scalar);
+        Device::fill(m_data, m_size, scalar);
     }
 
     /**
@@ -64,7 +64,7 @@ class Memory {
      */
     Memory(const std::vector<value_type> &values) : m_alloc(), m_data(nullptr), m_size(0), m_allocated_size(0) {
         reserve(values.size());
-        COMPUTE<T>::copy(values.data(), m_data, values.size());
+        Device::copy(values.data(), m_data, values.size());
         m_size = values.size();
         m_allocated_size = values.size();
     }
@@ -76,7 +76,7 @@ class Memory {
      */
     Memory(const Memory &other) : m_alloc(), m_data(nullptr), m_size(0), m_allocated_size(0) {
         reserve(other.size());
-        COMPUTE<T>::copy(other.data(), m_data, other.size());
+        Device::copy(other.data(), m_data, other.size());
     }
 
     /**
@@ -86,7 +86,7 @@ class Memory {
      */
     Memory(Memory &other) : m_alloc(), m_data(nullptr), m_size(0), m_allocated_size(0) {
         reserve(other.size());
-        COMPUTE<T>::copy(other.data(), m_data, other.size());
+        Device::copy(other.data(), m_data, other.size());
     }
 
     /**
@@ -119,9 +119,9 @@ class Memory {
         if (numElements > m_allocated_size) {
             auto temp = m_alloc.allocate(numElements);
             if (m_data != nullptr) {
-                COMPUTE<T>::copy(m_data, temp, m_size);
+                Device::copy(m_data, temp, m_size);
             }
-            COMPUTE<T>::fill(temp + m_size, numElements - m_size, val);
+            Device::fill(temp + m_size, numElements - m_size, val);
             if (m_data != nullptr) {
                 m_alloc.deallocate(m_data, m_allocated_size);
             }
@@ -157,7 +157,7 @@ class Memory {
         if (index >= m_size) {
             throw std::runtime_error("Array index out of bound");
         }
-        return COMPUTE<T>::get(m_data, index);
+        return Device::get(m_data, index);
     }
 
     /**
@@ -170,7 +170,7 @@ class Memory {
         if (index >= m_size) {
             throw std::runtime_error("Array index out of bound");
         }
-        return COMPUTE<T>::get(m_data, index);
+        return Device::get(m_data, index);
     }
 
     /**
@@ -206,17 +206,18 @@ class Memory {
      * @param data source pointer
      * @param numElements number of elements to copy
      */
-    auto copyFrom(const_pointer data, size_t numElements) { COMPUTE<T>::copy(data, m_data, numElements); }
+    auto copyFrom(const_pointer data, size_t numElements) { Device::copy(data, m_data, numElements); }
 
     /**
      * @brief Copy data from another Memory buffer into this buffer.
      *
-     * @tparam COMPUTE_OTHER compute backend of the source memory
+     * @tparam OtherDevice compute backend of the source memory
      * @tparam T_OTHER data type of the source memory
      * @param otherMem source memory to copy from
      */
-    template <template <class> class COMPUTE_OTHER, class T_OTHER> auto copyFrom(Memory<COMPUTE_OTHER, T_OTHER> &otherMem) {
-        COMPUTE<T>::copy(otherMem.data(), m_data, otherMem.size());
+    template <class OtherDevice, class T_OTHER>
+    auto copyFrom(Memory<OtherDevice, T_OTHER> &otherMem) {
+        Device::copy(otherMem.data(), m_data, otherMem.size());
     }
 
     // TODO: implement iterators.
