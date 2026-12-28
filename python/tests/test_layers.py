@@ -10,6 +10,11 @@ from helpers import HEAD_CONFIGS, assert_close, load, randn, randomize, to_tl, w
 SEQ_LEN = 40
 
 
+def attend(layer, x, cache, pos):
+    """Self-attention."""
+    return layer.forward(x, x, x, cache, pos)
+
+
 def test_linear():
     layer = randomize(nn.Linear(33, 20, bias=False))
     actual = load(tl.Linear(33, 20), layer.state_dict())
@@ -28,13 +33,12 @@ def test_feedforward(dim, hidden_dim):
 @pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
 def test_attention(dim, n_heads, n_kv_heads):
     layer = randomize(reference.Attention(dim, n_heads, n_kv_heads))
-    weights = {name: value for name, value in weights_of(layer).items() if name != "wo.weight"}
-    actual = load(tl.Attention(dim, n_heads, n_kv_heads), weights)
+    actual = load(tl.MultiheadAttention(dim, n_heads, n_kv_heads), weights_of(layer))
     cache = tl.KVCache(SEQ_LEN, dim // n_heads * n_kv_heads)
     x = randn(SEQ_LEN, dim)
-    expected = layer.double().heads(x.double())
+    expected = layer.double()(x.double())
     for pos in range(SEQ_LEN):
-        assert_close(actual.forward(to_tl(x[pos]), cache, pos), expected[pos], atol=2e-5)
+        assert_close(attend(actual, to_tl(x[pos]), cache, pos), expected[pos], atol=2e-5)
 
 
 @pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
@@ -70,27 +74,44 @@ def test_wrong_input_shape():
 
 def make_attention():
     layer = randomize(reference.Attention(16, 2, 1))
-    weights = {name: value for name, value in weights_of(layer).items() if name != "wo.weight"}
-    return load(tl.Attention(16, 2, 1), weights), layer.double()
+    return load(tl.MultiheadAttention(16, 2, 1), weights_of(layer)), layer.double()
+
+
+def test_attention_with_separate_query_key_value():
+    actual, layer = make_attention()
+    query, key, value = (randn(SEQ_LEN, 16, seed=s) for s in (1, 2, 3))
+    positions = torch.arange(SEQ_LEN)
+
+    def heads(x, n):
+        return x.view(SEQ_LEN, n, 8).transpose(0, 1)
+
+    q = reference.apply_rope(heads(layer.wq(query.double()), 2), positions)
+    k = reference.apply_rope(heads(layer.wk(key.double()), 1), positions).expand(2, -1, -1)
+    v = heads(layer.wv(value.double()), 1).expand(2, -1, -1)
+    expected = layer.wo(nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(0, 1).flatten(1))
+    cache = tl.KVCache(SEQ_LEN, 8)
+    for pos in range(SEQ_LEN):
+        out = actual.forward(query=to_tl(query[pos]), key=to_tl(key[pos]), value=to_tl(value[pos]), cache=cache, pos=pos)
+        assert_close(out, expected[pos], atol=2e-5)
 
 
 def test_attention_interleaves_sequences():
     actual, layer = make_attention()
     sequences = [randn(SEQ_LEN, 16, seed=s) for s in (1, 2)]
-    expected = [layer.heads(x.double()) for x in sequences]
+    expected = [layer(x.double()) for x in sequences]
     caches = [tl.KVCache(SEQ_LEN, 8) for _ in sequences]
     for pos in range(SEQ_LEN):
         for x, cache, y in zip(sequences, caches, expected):
-            assert_close(actual.forward(to_tl(x[pos]), cache, pos), y[pos], atol=2e-5)
+            assert_close(attend(actual, to_tl(x[pos]), cache, pos), y[pos], atol=2e-5)
 
 
 def test_cache_length_and_copy():
     actual, _ = make_attention()
     cache = tl.KVCache(SEQ_LEN, 8)
     assert cache.length == 0
-    actual.forward(to_tl(randn(16)), cache, 0)
+    attend(actual, to_tl(randn(16)), cache, 0)
     copy = cache.copy()
-    actual.forward(to_tl(randn(16)), cache, 1)
+    attend(actual, to_tl(randn(16)), cache, 1)
     assert (cache.length, copy.length) == (2, 1)
 
 
@@ -98,11 +119,11 @@ def test_invalid_cache():
     actual, _ = make_attention()
     x = to_tl(randn(16))
     with pytest.raises(ValueError, match="cache"):
-        actual.forward(x, tl.KVCache(SEQ_LEN, 16), 0)
+        attend(actual, x, tl.KVCache(SEQ_LEN, 16), 0)
     with pytest.raises(ValueError, match="skips"):
-        actual.forward(x, tl.KVCache(SEQ_LEN, 8), 1)
+        attend(actual, x, tl.KVCache(SEQ_LEN, 8), 1)
     with pytest.raises(IndexError):
-        actual.forward(x, tl.KVCache(SEQ_LEN, 8), SEQ_LEN)
+        attend(actual, x, tl.KVCache(SEQ_LEN, 8), SEQ_LEN)
     for shape in [(0, 8), (-1, 8), (8, 0), (8, -1)]:
         with pytest.raises(ValueError, match="positive"):
             tl.KVCache(*shape)
@@ -112,9 +133,9 @@ def test_attention_works_with_caches_of_any_length():
     actual, layer = make_attention()
     for seq_len in (3, 20, 5):
         x, cache = randn(seq_len, 16, seed=seq_len), tl.KVCache(seq_len, actual.kv_dim)
-        expected = layer.heads(x.double())
+        expected = layer(x.double())
         for pos in range(seq_len):
-            assert_close(actual.forward(to_tl(x[pos]), cache, pos), expected[pos], atol=2e-5)
+            assert_close(attend(actual, to_tl(x[pos]), cache, pos), expected[pos], atol=2e-5)
 
 
 def test_random_linear_has_torch_distribution():
@@ -141,12 +162,13 @@ def test_manual_seed():
 def test_random_layers_run():
     x = to_tl(randn(16))
     assert tl.FeedForward(16, 40).forward(x).shape == (16,)
-    assert tl.Attention(16, 4).kv_dim == 16
-    for layer in (tl.Attention(16, 4, 2), tl.TransformerBlock(16, 4, 2, 40)):
+    assert tl.MultiheadAttention(16, 4).kv_dim == 16
+    attention, block = tl.MultiheadAttention(16, 4, 2), tl.TransformerBlock(16, 4, 2, 40)
+    for layer, inputs in ((attention, (x, x, x)), (block, (x,))):
         assert layer.kv_dim == 8
         cache = tl.KVCache(SEQ_LEN, layer.kv_dim)
         for pos in range(3):
-            out = torch.from_numpy(layer.forward(x, cache, pos).numpy())
+            out = torch.from_numpy(layer.forward(*inputs, cache, pos).numpy())
             assert out.shape == (16,) and out.isfinite().all() and out.abs().max() > 0
 
 
@@ -228,11 +250,64 @@ def test_failed_load_changes_nothing(weights, kwargs, message):
     [
         lambda: tl.Linear(0, 3),
         lambda: tl.FeedForward(4, -1),
-        lambda: tl.Attention(16, 3),
-        lambda: tl.Attention(16, 4, 3),
-        lambda: tl.Attention(6, 2),  # odd head size
+        lambda: tl.MultiheadAttention(16, 3),
+        lambda: tl.MultiheadAttention(16, 4, 3),
+        lambda: tl.MultiheadAttention(6, 2),  # odd head size
     ],
 )
 def test_invalid_sizes(create):
     with pytest.raises(ValueError):
         create()
+
+
+# How to split 40 positions into calls: a prompt then single tokens, uneven chunks, and all at once.
+CHUNKS = [[33] + [1] * 7, [5, 17, 1, 17], [SEQ_LEN]]
+
+
+def run_in_chunks(forward, chunks):
+    outputs, pos = [], 0
+    for length in chunks:
+        outputs.append(torch.from_numpy(forward(pos, length).numpy()))
+        pos += length
+    return torch.cat(outputs, dim=-2)
+
+
+@pytest.mark.parametrize("leading", [(), (1,), (3,)])
+@pytest.mark.parametrize("chunks", CHUNKS)
+@pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
+def test_sequences_and_batches(dim, n_heads, n_kv_heads, chunks, leading):
+    attention = randomize(reference.Attention(dim, n_heads, n_kv_heads))
+    block = randomize(reference.TransformerBlock(dim, 3 * dim, n_heads, n_kv_heads))
+    tl_attention = load(tl.MultiheadAttention(dim, n_heads, n_kv_heads), weights_of(attention))
+    tl_block = load(tl.TransformerBlock(dim, n_heads, n_kv_heads, 3 * dim), weights_of(block))
+    x = randn(*leading, SEQ_LEN, dim)
+    for actual, layer, copies in ((tl_attention, attention, 3), (tl_block, block, 1)):
+        cache = tl.KVCache(SEQ_LEN, actual.kv_dim, *leading)
+        result = run_in_chunks(lambda pos, n: actual.forward(*[to_tl(x.narrow(-2, pos, n))] * copies, cache, pos), chunks)
+        assert cache.length == SEQ_LEN
+        assert_close(result, layer.double()(x.double()), atol=5e-5)
+
+
+@pytest.mark.parametrize("leading", [(5,), (2, 5)])
+def test_linear_and_feedforward_with_leading_dims(leading):
+    x = randn(*leading, 33)
+    for layer, actual in (
+        (nn.Linear(33, 20, bias=False), tl.Linear(33, 20)),
+        (reference.FeedForward(33, 17), tl.FeedForward(33, 17)),
+    ):
+        load(actual, weights_of(randomize(layer)))
+        assert_close(actual.forward(to_tl(x)), layer.double()(x.double()), atol=1e-5)
+
+
+def test_failed_forward_does_not_advance_cache():
+    actual, _ = make_attention()
+    cache = tl.KVCache(6, 8, batch_size=2)
+    good = to_tl(randn(2, 4, 16))
+    attend(actual, good, cache, 0)
+    for bad, error in [(randn(3, 1, 16), ValueError), (randn(1, 16), ValueError), (randn(2, 1, 8), ValueError), (randn(2, 3, 16), IndexError)]:
+        with pytest.raises(error):
+            attend(actual, to_tl(bad), cache, 4)
+    with pytest.raises(ValueError, match="key"):
+        actual.forward(good, to_tl(randn(2, 3, 16)), good, cache, 0)
+    assert cache.length == 4
+

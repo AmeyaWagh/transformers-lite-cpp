@@ -1,7 +1,6 @@
 """PyTorch reference model whose state_dict keys match transformers-lite.
 
-It processes whole sequences with a causal mask, whereas the library processes one token at a
-time with a KV cache. Tests run it in float64 so that differences measure the library's error.
+It has no KV cache: it processes whole sequences with a causal mask. Tests run it in float64 so that differences measure the library's error.
 """
 
 import torch
@@ -31,19 +30,19 @@ class Attention(nn.Module):
         self.wv = nn.Linear(dim, kv_dim, bias=False)
         self.wo = nn.Linear(dim, dim, bias=False)
 
-    def heads(self, x):
-        """Attention output before the wo projection, which is what tl.Attention returns."""
-        seq = x.shape[0]
-        positions = torch.arange(seq)
-        q = apply_rope(self.wq(x).view(seq, self.n_heads, -1).transpose(0, 1), positions)
-        k = apply_rope(self.wk(x).view(seq, self.n_kv_heads, -1).transpose(0, 1), positions)
-        v = self.wv(x).view(seq, self.n_kv_heads, -1).transpose(0, 1)
-        repeats = self.n_heads // self.n_kv_heads
-        k, v = k.repeat_interleave(repeats, 0), v.repeat_interleave(repeats, 0)
-        return F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(0, 1).reshape(seq, -1)
-
     def forward(self, x):
-        return self.wo(self.heads(x))
+        """x is (seq, dim) or (batch, seq, dim)."""
+        positions = torch.arange(x.shape[-2])
+
+        def heads(projected, n):
+            return projected.unflatten(-1, (n, self.head_size)).transpose(-3, -2)
+
+        q = apply_rope(heads(self.wq(x), self.n_heads), positions)
+        k = apply_rope(heads(self.wk(x), self.n_kv_heads), positions)
+        v = heads(self.wv(x), self.n_kv_heads)
+        repeats = self.n_heads // self.n_kv_heads
+        k, v = k.repeat_interleave(repeats, -3), v.repeat_interleave(repeats, -3)
+        return self.wo(F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(-3, -2).flatten(-2))
 
 
 class FeedForward(nn.Module):

@@ -81,7 +81,7 @@ def apply_rope(q: np.ndarray, k: np.ndarray, pos: int) -> tuple:
     return q, k
 
 def attention_forward(x, wq_l, wk_l, wv_l, key_cache, val_cache, pos):
-    """Matches C++ Attention::forward. key_cache/val_cache are flat float32 arrays."""
+    """Matches C++ MultiheadAttention::forward. key_cache/val_cache are flat float32 arrays."""
     q = (wq_l @ x).astype(np.float32)   # (DIM,)
     k = (wk_l @ x).astype(np.float32)   # (KV_DIM,)
     v = (wv_l @ x).astype(np.float32)   # (KV_DIM,)

@@ -81,7 +81,7 @@ layer.load_state_dict({"weight": np.ones((4, 3), dtype=np.float32)})  # NumPy ar
 layer.forward(tl.Tensor(np.ones(3, dtype=np.float32)))
 ```
 
-The module also exposes the ops, `FeedForward`, `Attention`, `TransformerBlock` and `Transformer`. See `python/tests` for comparisons against PyTorch.
+The module also exposes the ops, `FeedForward`, `MultiheadAttention`, `TransformerBlock` and `Transformer`. See `python/tests` for comparisons against PyTorch.
 
 ## Usage
 
@@ -130,7 +130,7 @@ sum = c.contiguous() + c.contiguous();      // ops need contiguous tensors
 
 Ops throw `std::invalid_argument` when given a view that isn't contiguous. Tensors have at most 8 dimensions.
 
-`scaledDotProductAttention` is the exception: like PyTorch's, it takes `(heads, seq, head_size)` tensors, and only their rows (the last dimension) must be contiguous. A `(seq, heads * head_size)` tensor can therefore be used without copying:
+`scaledDotProductAttention` is the exception: like PyTorch's, it takes `(heads, seq, head_size)` tensors, optionally with a batch dimension in front, and only their rows (the last dimension) must be contiguous. A `(seq, heads * head_size)` tensor can therefore be used without copying:
 
 ```cpp
 constexpr size_t seq = 5, heads = 2, headSize = 4;
@@ -155,32 +155,48 @@ Constructors take sizes and initialize random weights, with the same distributio
 manualSeed(42); // optional
 Linear<CPU, float> linear(16, 32);             // (inFeatures, outFeatures)
 FeedForward<CPU, float> feedforward(16, 40);   // (dim, hiddenDim)
-Attention<CPU, float> attention(16, 4, 2);     // (dim, nHeads, kvHeads = nHeads)
+MultiheadAttention<CPU, float> attention(16, 4, 2); // (dim, nHeads, kvHeads = nHeads)
 ```
 
 To use existing weights, call `loadStateDict`, which every layer and `Transformer` have. It copies the weights into the layer and its sub-layers. If they have other names, pass a map from the layer's name to the name in the state dict:
 
 ```cpp
-Tensor<CPU, float> q(Shape(16, 16)), k(Shape(8, 16)), v(Shape(8, 16)); // fill these with your weights
-StateDict<float> weights{{"q_proj.weight", q}, {"k_proj.weight", k}, {"v_proj.weight", v}};
+Tensor<CPU, float> q(Shape(16, 16)), k(Shape(8, 16)), v(Shape(8, 16)), o(Shape(16, 16)); // fill these with your weights
+StateDict<float> weights{{"q_proj.weight", q}, {"k_proj.weight", k}, {"v_proj.weight", v}, {"o_proj.weight", o}};
 
-attention.loadStateDict(weights, {{"wq.weight", "q_proj.weight"}, {"wk.weight", "k_proj.weight"}, {"wv.weight", "v_proj.weight"}});
+attention.loadStateDict(weights, {{"wq.weight", "q_proj.weight"}, {"wk.weight", "k_proj.weight"},
+                                  {"wv.weight", "v_proj.weight"}, {"wo.weight", "o_proj.weight"}});
 ```
 
 Names are relative to the layer you call it on, such as `layers.0.attention.wq.weight` for a `Transformer`; `stateDict()` returns them all. Two names may map to the same entry, for example to load the embedding table into the output layer too. Missing or extra weights throw `std::invalid_argument`, unless you pass `strict = false` as the third argument; then they are listed in the returned `LoadResult`.
 
-### Running several sequences
+### Sequences and batches
 
-`Transformer::forward(token, pos)` keeps the key/value cache for one sequence inside the model. To run several sequences with the same weights, give each its own cache:
+Layers accept `(dim,)`, `(seq, dim)` or `(batch, seq, dim)`. A `Transformer` takes one token, `(seq,)` or `(batch, seq)` tokens, and returns logits of the same shape followed by `vocab_size`. Passing a whole prompt at once gives the same logits as one token at a time, but faster:
+
+```cpp
+TransformerConfig config{.dim = 32, .hidden_dim = 64, .n_layers = 2, .n_heads = 4, .n_kv_heads = 2, .vocab_size = 100, .seq_len = 16};
+Transformer<CPU, float> model(config);
+
+std::vector<int> prompt{5, 17, 42};
+model.forward(TensorView<int>(prompt.data(), Shape(3)), 0); // (3, 100), positions 0 to 2
+model.forward(7, 3);                                        // (100,), position 3
+```
+
+`forward(tokens, pos)` keeps the key/value cache inside the model. To run several sequences independently, give each its own cache. To run them together, use a batch:
 
 ```cpp
 auto cacheA = model.makeCache();
 auto cacheB = model.makeCache();
-model.forward(tokenA, 0, cacheA);
-model.forward(tokenB, 0, cacheB);
+model.forward(5, 0, cacheA);
+model.forward(9, 0, cacheB);
+
+std::vector<int> prompts{5, 17, 42, 9, 1, 3};
+auto batchCache = model.makeCache(2);
+model.forward(TensorView<int>(prompts.data(), Shape(2, 3)), 0, batchCache); // (2, 3, 100)
 ```
 
-Feed positions in order from 0. The returned logits are overwritten by the next `forward` call, and a model must not be used from several threads at once. `Attention` and `TransformerBlock` always take a `KVCache` argument.
+Sequences in a batch advance together, so their prompts must have the same length. Feed positions in order from 0. The returned logits are overwritten by the next `forward` call, and a model must not be used from several threads at once. `MultiheadAttention` and `TransformerBlock` always take a `KVCache` argument.
 
 ## Adding custom ops
 

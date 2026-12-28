@@ -132,3 +132,38 @@ def test_random_model_runs():
     for pos, token in enumerate(random_tokens().tolist()):
         logits = torch.from_numpy(model.forward(token, pos).numpy())
         assert logits.shape == (VOCAB_SIZE,) and logits.isfinite().all()
+
+
+@pytest.mark.parametrize("batch_size", [None, 1, 3])
+@pytest.mark.parametrize("own_cache", [False, True])
+def test_prompt_then_single_tokens(batch_size, own_cache):
+    actual, model = make_model()
+    tokens = torch.stack([random_tokens(seed=s) for s in range(batch_size or 1)])
+    if batch_size is None:
+        tokens = tokens[0]
+    cache = None if own_cache else actual.make_cache(batch_size or 1)
+    expected = model(tokens)
+    assert_close(actual.forward(tokens[..., :30], 0, cache), expected[..., :30, :], atol=1e-4)
+    for pos in range(30, SEQ_LEN):
+        assert_close(actual.forward(tokens[..., pos : pos + 1], pos, cache), expected[..., pos : pos + 1, :], atol=1e-4)
+
+
+def test_own_cache_switches_batch_size_only_at_start():
+    actual, model = make_model()
+    tokens = random_tokens()
+    actual.forward(tokens[:4], 0)
+    with pytest.raises(ValueError, match="batch size"):
+        actual.forward(tokens[:4].view(2, 2), 4)
+    batch = tokens[:8].view(2, 4)
+    assert_close(actual.forward(batch, 0), model(batch), atol=1e-4)
+
+
+def test_token_types():
+    actual, _ = make_model()
+    expected = actual.forward(3, 0).numpy()
+    assert (actual.forward([3], 0).numpy() == expected).all()
+    for tokens, error in [(1.0, TypeError), ([0.5], TypeError), ([], (TypeError, ValueError)), ([[[1]]], ValueError), ([1, VOCAB_SIZE], IndexError)]:
+        with pytest.raises(error):
+            actual.forward(tokens, 0)
+    with pytest.raises(IndexError):
+        actual.forward([1] * (SEQ_LEN + 1), 0)

@@ -1,5 +1,4 @@
 #pragma once
-#include <cassert>
 
 #include "../core/ops.hpp"
 #include "../core/state_dict.hpp"
@@ -47,12 +46,10 @@ template <template <class> class COMPUTE, class T> class FeedForward : public La
      *
      * Allocates the working buffers on the first call; subsequent calls reuse them.
      *
-     * @param input input tensor (dim,)
-     * @return reference to the layer-owned output buffer (dim,)
+     * @param input input tensor (..., dim)
+     * @return reference to the layer-owned output buffer (..., dim)
      */
     Tensor<COMPUTE, value_type> &forward(const Tensor<COMPUTE, value_type> &input) {
-        assert(input.shape() == Shape(dim()));
-
         // Works in place in w1's output buffer.
         Tensor<COMPUTE, value_type> &hidden = m_w1.forward(input);
         hidden = silu(hidden);

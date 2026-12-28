@@ -170,18 +170,19 @@ TEST(FeedForwardTest, KnownArithmetic) {
     EXPECT_NEAR(out.data()[1], expected, 1e-5f);
 }
 
-// ── Attention ─────────────────────────────────────────────────────────────────
+// ── MultiheadAttention ─────────────────────────────────────────────────────────────────
 
 TEST(AttentionTest, ZeroWeightsGivesZeroOutput) {
     auto wq = zeros(Shape(DIM, DIM));
     auto wk = zeros(Shape(KV_DIM, DIM));
     auto wv = zeros(Shape(KV_DIM, DIM));
     KVCache<CPU, float> cache(SEQ_LEN, KV_DIM);
-    Attention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
-    attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}});
+    auto wo = eye(DIM, DIM);
+    MultiheadAttention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
+    attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}, {"wo.weight", wo}});
 
     auto in = filled(Shape(DIM), 2.f);
-    auto &xb = attn.forward(in, cache, 0);
+    auto &xb = attn.forward(in, in, in, cache, 0);
 
     for (size_t i = 0; i < DIM; ++i)
         EXPECT_FLOAT_EQ(xb.data()[i], 0.f);
@@ -192,11 +193,12 @@ TEST(AttentionTest, OutputShapePreserved) {
     auto wk = zeros(Shape(KV_DIM, DIM));
     auto wv = zeros(Shape(KV_DIM, DIM));
     KVCache<CPU, float> cache(SEQ_LEN, KV_DIM);
-    Attention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
-    attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}});
+    auto wo = eye(DIM, DIM);
+    MultiheadAttention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
+    attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}, {"wo.weight", wo}});
 
     auto in = filled(Shape(DIM), 1.f);
-    auto &xb = attn.forward(in, cache, 0);
+    auto &xb = attn.forward(in, in, in, cache, 0);
 
     EXPECT_EQ(xb.size(), DIM);
 }
@@ -208,15 +210,16 @@ TEST(AttentionTest, IdentityValueWeightPassthroughAtPos0) {
     auto wk = zeros(Shape(KV_DIM, DIM));
     auto wv = eye(KV_DIM, DIM);
     KVCache<CPU, float> cache(SEQ_LEN, KV_DIM);
-    Attention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
-    attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}});
+    auto wo = eye(DIM, DIM);
+    MultiheadAttention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
+    attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}, {"wo.weight", wo}});
 
     auto in = zeros(Shape(DIM));
     in.data()[0] = 1.f;
     in.data()[1] = 2.f;
     in.data()[2] = 3.f;
     in.data()[3] = 4.f;
-    auto &xb = attn.forward(in, cache, 0);
+    auto &xb = attn.forward(in, in, in, cache, 0);
 
     EXPECT_NEAR(xb.data()[0], 1.f, 1e-5f);
     EXPECT_NEAR(xb.data()[1], 2.f, 1e-5f);
@@ -232,14 +235,15 @@ TEST(AttentionTest, KVCacheAccumulation) {
     auto wk = zeros(Shape(KV_DIM, DIM));
     auto wv = eye(KV_DIM, DIM);
     KVCache<CPU, float> cache(SEQ_LEN, KV_DIM);
-    Attention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
-    attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}});
+    auto wo = eye(DIM, DIM);
+    MultiheadAttention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
+    attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}, {"wo.weight", wo}});
 
     auto in0 = filled(Shape(DIM), 2.f);
     auto in1 = filled(Shape(DIM), 4.f);
 
-    attn.forward(in0, cache, 0);
-    auto &xb = attn.forward(in1, cache, 1);
+    attn.forward(in0, in0, in0, cache, 0);
+    auto &xb = attn.forward(in1, in1, in1, cache, 1);
 
     for (size_t i = 0; i < DIM; ++i)
         EXPECT_NEAR(xb.data()[i], 3.f, 1e-5f);
@@ -250,18 +254,20 @@ TEST(AttentionTest, SequencesWithSeparateCachesDoNotInterfere) {
     auto wq = zeros(Shape(DIM, DIM));
     auto wk = zeros(Shape(KV_DIM, DIM));
     auto wv = eye(KV_DIM, DIM);
-    Attention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
-    attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}});
+    auto wo = eye(DIM, DIM);
+    MultiheadAttention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
+    attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}, {"wo.weight", wo}});
     KVCache<CPU, float> cacheA(SEQ_LEN, KV_DIM);
     KVCache<CPU, float> cacheB(SEQ_LEN, KV_DIM);
 
-    attn.forward(filled(Shape(DIM), 2.f), cacheA, 0);
-    attn.forward(filled(Shape(DIM), 10.f), cacheB, 0);
+    const auto attend = [&](const Tensor<CPU, float> &x, KVCache<CPU, float> &cache, int pos) -> auto & { return attn.forward(x, x, x, cache, pos); };
+    attend(filled(Shape(DIM), 2.f), cacheA, 0);
+    attend(filled(Shape(DIM), 10.f), cacheB, 0);
     KVCache<CPU, float> branch(cacheA);
 
-    EXPECT_NEAR(attn.forward(filled(Shape(DIM), 4.f), cacheA, 1).data()[0], 3.f, 1e-5f);
-    EXPECT_NEAR(attn.forward(filled(Shape(DIM), 20.f), cacheB, 1).data()[0], 15.f, 1e-5f);
-    EXPECT_NEAR(attn.forward(filled(Shape(DIM), 6.f), branch, 1).data()[0], 4.f, 1e-5f);
+    EXPECT_NEAR(attend(filled(Shape(DIM), 4.f), cacheA, 1).data()[0], 3.f, 1e-5f);
+    EXPECT_NEAR(attend(filled(Shape(DIM), 20.f), cacheB, 1).data()[0], 15.f, 1e-5f);
+    EXPECT_NEAR(attend(filled(Shape(DIM), 6.f), branch, 1).data()[0], 4.f, 1e-5f);
 }
 
 // ── TransformerBlock ──────────────────────────────────────────────────────────
@@ -354,8 +360,8 @@ TEST(RandomInitTest, ModelRunsAndCanBeMoved) {
         EXPECT_TRUE(std::isfinite(after[i]));
         EXPECT_EQ(after[i], before[i]);
     }
-    EXPECT_THROW((Attention<CPU, float>(8, 3)), std::invalid_argument);
-    EXPECT_THROW((Attention<CPU, float>(6, 2)), std::invalid_argument); // odd head size
+    EXPECT_THROW((MultiheadAttention<CPU, float>(8, 3)), std::invalid_argument);
+    EXPECT_THROW((MultiheadAttention<CPU, float>(6, 2)), std::invalid_argument); // odd head size
 }
 
 static const TransformerConfig kConfig{.dim = 8, .hidden_dim = 12, .n_layers = 2, .n_heads = 2, .n_kv_heads = 1, .vocab_size = 11, .seq_len = 6};
@@ -418,4 +424,49 @@ TEST(LoadStateDictTest, ErrorsNameTheWeightAndChangeNothing) {
     EXPECT_EQ(errorOf([&] { model.loadStateDict(weights, {}, false); }),
               "loadStateDict: weight 'layers.0.feedforward.w2.weight' must have shape [8, 12], got [8]");
     expectSameLogits(model, untouched);
+}
+
+// ── Sequences and batches ─────────────────────────────────────────────────────
+
+TEST(SequenceTest, PromptAndBatchMatchOneTokenAtATime) {
+    Transformer<CPU, float> model(kConfig);
+    const size_t vocab = 11, batch = 2, seq = 6;
+    std::vector<int> ids{1, 5, 0, 10, 3, 3, 7, 2, 9, 4, 8, 6};
+
+    std::vector<float> expected;
+    for (size_t b = 0; b < batch; ++b) {
+        auto cache = model.makeCache();
+        for (size_t pos = 0; pos < seq; ++pos) {
+            const auto &logits = model.forward(ids[(b * seq) + pos], static_cast<int>(pos), cache);
+            ASSERT_EQ(logits.shape(), Shape(vocab));
+            expected.insert(expected.end(), logits.data(), logits.data() + vocab);
+        }
+    }
+    const TensorView<int> tokens(ids.data(), Shape(batch, seq));
+    const auto &all = model.forward(tokens, 0);
+    ASSERT_EQ(all.shape(), Shape(batch, seq, vocab));
+    for (size_t i = 0; i < all.size(); ++i)
+        EXPECT_EQ(all[i], expected[i]);
+
+    // The first sequence in two uneven parts
+    auto cache = model.makeCache();
+    model.forward(tokens.slice(0).narrow(0, 0, 4), 0, cache);
+    const auto &rest = model.forward(tokens.slice(0).narrow(0, 4, 2), 4, cache);
+    ASSERT_EQ(rest.shape(), Shape(2, vocab));
+    for (size_t i = 0; i < rest.size(); ++i)
+        EXPECT_EQ(rest[i], expected[(4 * vocab) + i]);
+}
+
+TEST(SequenceTest, RejectsInputsThatDoNotFitTheCache) {
+    MultiheadAttention<CPU, float> attn(DIM, N_HEADS);
+    KVCache<CPU, float> cache(SEQ_LEN, KV_DIM, 2);
+    const auto run = [&](const Shape &shape, int pos) {
+        const auto x = filled(shape, 1.f);
+        attn.forward(x, x, x, cache, pos);
+    };
+    EXPECT_NO_THROW(run(Shape(2, SEQ_LEN, DIM), 0));
+    EXPECT_THROW(run(Shape(2, SEQ_LEN, DIM), 1), std::invalid_argument);
+    EXPECT_THROW(run(Shape(3, 1, DIM), 0), std::invalid_argument);
+    EXPECT_THROW(run(Shape(1, DIM), 0), std::invalid_argument);
+    EXPECT_THROW(run(Shape(2, 1, DIM + 1), 0), std::invalid_argument);
 }

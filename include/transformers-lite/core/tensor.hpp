@@ -204,6 +204,19 @@ class Shape {
         return result;
     }
 
+    /**
+     * @brief The same dimensions except for the last one, with contiguous row-major strides.
+     *
+     * @throws std::out_of_range for a scalar shape
+     */
+    [[nodiscard]] auto withLastDim(size_t size) const -> Shape {
+        requireDim(0);
+        Shape result(*this);
+        result.m_shape[m_num_dims - 1] = size;
+        result.setPackedStrides();
+        return result;
+    }
+
     /** @brief The same dimensions with contiguous row-major strides. */
     [[nodiscard]] auto packed() const -> Shape {
         Shape result(*this);

@@ -58,7 +58,7 @@ static constexpr size_t KV_HEADS = 2;
 static constexpr size_t KV_DIM = N_HEADS * HEAD_SIZE; // MHA: kv_heads == n_heads
 static constexpr size_t SEQ_LEN = 64;
 
-// Call the op on (seq_len, kv_dim) caches, the way the Attention layer does.
+// Call the op on (seq_len, kv_dim) caches, the way the MultiheadAttention layer does.
 static void runAttention(std::vector<float> &out, std::vector<float> &q, std::vector<float> &key_cache, std::vector<float> &val_cache, size_t pos,
                          size_t n_heads, size_t kv_heads, size_t head_size) {
     using View = TensorView<float>;

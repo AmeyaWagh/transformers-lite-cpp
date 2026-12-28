@@ -7,31 +7,6 @@
 
 namespace transformers_lite {
 
-/**
- * @brief Matrix-vector multiply using AVX-512 FMA intrinsics.
- *
- * weights (outDim,inDim) @ input (inDim,) -> out (outDim,)
- * Processes 16 floats per iteration with _mm512_fmadd_ps; scalar tail handles remainder.
- */
-inline void matmulAVX512(float *out, const float *input, const float *weights, int inDim, int outDim) {
-    int i;
-#pragma omp parallel for private(i)
-    for (i = 0; i < outDim; i++) {
-        __m512 sum = _mm512_setzero_ps();
-        int j = 0;
-        for (; j <= inDim - 16; j += 16) {
-            __m512 wi = _mm512_loadu_ps(weights + (i * inDim) + j);
-            __m512 xi = _mm512_loadu_ps(input + j);
-            sum = _mm512_fmadd_ps(wi, xi, sum);
-        }
-        float val = _mm512_reduce_add_ps(sum);
-        for (; j < inDim; j++) {
-            val += weights[(i * inDim) + j] * input[j];
-        }
-        out[i] = val;
-    }
-}
-
 /** @brief Element-wise addition of two float arrays using AVX-512. */
 inline void addAVX512(float *out, const float *lhs, const float *rhs, size_t len) {
     size_t i = 0;

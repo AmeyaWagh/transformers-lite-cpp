@@ -87,20 +87,23 @@ template <typename T> struct Ops<CPU, T> {
         }
     }
 
-    static void matmul(T *out, const T *input, const T *weights, int inDim, int outDim) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            matmulAVX512(out, input, weights, inDim, outDim);
-        } else {
-            int i;
+    /** @brief out[r] = weights (outDim, inDim) * input[r] for each of numRows rows. */
+    static void matmul(T *out, const T *input, const T *weights, size_t inDim, size_t outDim, size_t numRows) {
+        size_t i;
 #pragma omp parallel for private(i)
-            for (i = 0; i < outDim; i++) {
-                T val = T(0);
-                for (int j = 0; j < inDim; j++) {
-                    val += weights[(i * inDim) + j] * input[j];
-                }
-                out[i] = val;
+        for (i = 0; i < outDim; i++) {
+            // All rows for one weight row, so that the weights are read from memory only once.
+            for (size_t r = 0; r < numRows; r++) {
+                out[(r * outDim) + i] = dot(weights + (i * inDim), input + (r * inDim), inDim);
             }
         }
+    }
+
+    /** @brief RMS normalization of one row. */
+    static void rmsNorm(T *out, const T *src, const T *weight, size_t len) {
+        const T mean_square = (dot(src, src, len) / static_cast<T>(len)) + static_cast<T>(1e-5);
+        scale(out, src, static_cast<T>(1) / std::sqrt(mean_square), len);
+        mul(out, out, weight, len);
     }
 
     static void silu(T *out, const T *src, size_t len) {
@@ -155,30 +158,40 @@ template <typename T> struct Ops<CPU, T> {
      * Shapes are documented and checked in the scaledDotProductAttention() factory function.
      */
     static void scaledDotProductAttention(TensorView<T> &out, const TensorView<T> &query, const TensorView<T> &key, const TensorView<T> &value,
-                                          TensorView<T> &attBuf, bool isCausal) {
-        const size_t n_heads = query.shape()[0];
-        const size_t n_queries = query.shape()[1];
-        const size_t head_size = query.shape()[2];
-        const size_t n_keys = key.shape()[1];
-        const size_t queries_per_kv = n_heads / key.shape()[0];
+                                          TensorView<T> &attBuf, bool isCausal, size_t pastKeys) {
+        const size_t rank = query.shape().numDims();
+        const size_t batch_size = rank == 4 ? query.shape()[0] : 1;
+        const size_t n_heads = query.shape()[rank - 3];
+        const size_t n_queries = query.shape()[rank - 2];
+        const size_t head_size = query.shape()[rank - 1];
+        const size_t n_keys = key.shape()[rank - 2];
+        const size_t queries_per_kv = n_heads / key.shape()[rank - 3];
         const T scale = static_cast<T>(1) / std::sqrt(static_cast<T>(head_size));
 
-        const T *key_data = key.data();
-        const T *value_data = value.data();
-        const size_t key_stride = key.shape().stride(1);
-        const size_t value_stride = value.shape().stride(1);
+        // Offset of the first row of one head.
+        const auto headOffset = [rank](const Shape &shape, size_t batch, size_t head) {
+            return (rank == 4 ? batch * shape.stride(0) : 0) + (head * shape.stride(rank - 3));
+        };
+        const size_t query_stride = query.shape().stride(rank - 2);
+        const size_t key_stride = key.shape().stride(rank - 2);
+        const size_t value_stride = value.shape().stride(rank - 2);
+        const size_t out_stride = out.shape().stride(rank - 2);
 
-        size_t h;
-#pragma omp parallel for private(h)
-        for (h = 0; h < n_heads; h++) {
-            const T *key_h = key_data + ((h / queries_per_kv) * key.shape().stride(0));
-            const T *value_h = value_data + ((h / queries_per_kv) * value.shape().stride(0));
-            T *att = attBuf.data() + (h * attBuf.shape().stride(0)); // reused for every query of this head
+        size_t i;
+#pragma omp parallel for private(i)
+        for (i = 0; i < batch_size * n_heads; i++) {
+            const size_t batch = i / n_heads;
+            const size_t head = i % n_heads;
+            const T *query_h = query.data() + headOffset(query.shape(), batch, head);
+            const T *key_h = key.data() + headOffset(key.shape(), batch, head / queries_per_kv);
+            const T *value_h = value.data() + headOffset(value.shape(), batch, head / queries_per_kv);
+            T *out_h = out.data() + headOffset(out.shape(), batch, head);
+            T *att = attBuf.data() + (i * attBuf.shape().stride(0)); // reused for every query of this head
 
             for (size_t q = 0; q < n_queries; q++) {
-                const T *query_row = query.data() + (h * query.shape().stride(0)) + (q * query.shape().stride(1));
-                T *out_row = out.data() + (h * out.shape().stride(0)) + (q * out.shape().stride(1));
-                const size_t visible = isCausal ? std::min(q + 1, n_keys) : n_keys;
+                const T *query_row = query_h + (q * query_stride);
+                T *out_row = out_h + (q * out_stride);
+                const size_t visible = isCausal ? std::min(pastKeys + q + 1, n_keys) : n_keys;
 
                 for (size_t t = 0; t < visible; t++) {
                     att[t] = dot(query_row, key_h + (t * key_stride), head_size) * scale;

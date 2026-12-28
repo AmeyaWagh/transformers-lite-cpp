@@ -47,8 +47,8 @@ template <template <class> class COMPUTE, class T> class Linear : public LayerBa
      *
      * Allocates the output buffer on the first call; subsequent calls reuse it.
      *
-     * @param x input tensor (in_features,)
-     * @return reference to the layer-owned output buffer (out_features,)
+     * @param x input tensor (..., in_features)
+     * @return reference to the layer-owned output buffer (..., out_features)
      */
     Tensor<COMPUTE, value_type> &forward(const Tensor<COMPUTE, value_type> &x) {
         m_out = matmul(x, m_weight);
@@ -66,7 +66,7 @@ template <template <class> class COMPUTE, class T> class Linear : public LayerBa
 
  private:
     Tensor<COMPUTE, value_type> m_weight; // (out_features, in_features)
-    Tensor<COMPUTE, value_type> m_out;    // (out_features,) — allocated on first forward call
+    Tensor<COMPUTE, value_type> m_out;    // (..., out_features) — allocated on first forward call
 };
 
 } // namespace transformers_lite

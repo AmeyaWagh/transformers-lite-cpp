@@ -1,5 +1,5 @@
 #pragma once
-#include <cassert>
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -21,8 +21,8 @@ namespace transformers_lite {
  * @tparam COMPUTE compute backend
  * @tparam T datatype
  */
-template <template <class> class COMPUTE, class T> class Attention : public LayerBase<COMPUTE, T, Attention<COMPUTE, T>> {
-    using Base = LayerBase<COMPUTE, T, Attention<COMPUTE, T>>;
+template <template <class> class COMPUTE, class T> class MultiheadAttention : public LayerBase<COMPUTE, T, MultiheadAttention<COMPUTE, T>> {
+    using Base = LayerBase<COMPUTE, T, MultiheadAttention<COMPUTE, T>>;
 
  public:
     using typename Base::compute;
@@ -37,57 +37,94 @@ template <template <class> class COMPUTE, class T> class Attention : public Laye
      * @param kvHeads number of key/value heads; fewer than nHeads gives grouped-query attention
      * @throws std::invalid_argument if the sizes do not divide evenly
      */
-    Attention(size_t dim, size_t nHeads, size_t kvHeads)
+    MultiheadAttention(size_t dim, size_t nHeads, size_t kvHeads)
         : m_n_heads(nHeads), m_kv_heads(kvHeads), m_head_size(checkedHeadSize(dim, nHeads, kvHeads)), m_wq(dim, dim), m_wk(dim, kvHeads * m_head_size),
-          m_wv(dim, kvHeads * m_head_size), m_att(Shape(nHeads, 0)), m_out(Shape(dim)) {}
+          m_wv(dim, kvHeads * m_head_size), m_wo(dim, dim), m_att(Shape(nHeads, 0)), m_out(Shape(dim)) {}
 
     /** @brief Same, with one key/value head per query head. */
-    Attention(size_t dim, size_t nHeads) : Attention(dim, nHeads, nHeads) {}
+    MultiheadAttention(size_t dim, size_t nHeads) : MultiheadAttention(dim, nHeads, nHeads) {}
 
-    /** @brief Views of all weights by name: "wq.weight", "wk.weight" and "wv.weight". Valid while this layer exists. */
+    /** @brief Views of all weights by name: "wq.weight", "wk.weight", "wv.weight" and "wo.weight". Valid while this layer exists. */
     [[nodiscard]] auto stateDict() const -> StateDict<value_type> {
         StateDict<value_type> weights;
         weights.addLayerWeights("wq", m_wq.stateDict());
         weights.addLayerWeights("wk", m_wk.stateDict());
         weights.addLayerWeights("wv", m_wv.stateDict());
+        weights.addLayerWeights("wo", m_wo.stateDict());
         return weights;
     }
 
     /**
-     * @brief Run the attention forward pass for a single position.
+     * @brief Causal multi-head attention with RoPE and a KV cache.
      *
-     * Computes QKV projections, applies RoPE, performs multi-head attention
-     * with cached keys/values. Working buffers are allocated on the first call, and again only for a longer cache.
+     * The arguments follow torch.nn.MultiheadAttention with batch_first=True, plus the cache and position. For
+     * self-attention, pass the same tensor as query, key and value. Each query sees the cached positions and those
+     * of this call up to its own. Working buffers are only reallocated when a call needs larger ones.
      *
-     * @param input input tensor (dim,)
-     * @param cache keys/values of this sequence; row pos is written, rows 0..pos-1 must already be filled
-     * @param pos current sequence position
-     * @return reference to the layer-owned output buffer (dim,)
+     * @param query (dim,) for one position, (seq, dim) for consecutive ones, or (batch, seq, dim)
+     * @param key   same shape as query; projected and added to the cache
+     * @param value same shape as query; projected and added to the cache
+     * @param cache keys/values so far; positions pos..pos+seq-1 are written, 0..pos-1 must already be filled
+     * @param pos position of the first query in its sequence
+     * @return reference to the layer-owned output buffer, same shape as query
+     * @throws std::invalid_argument if the shapes do not fit together or the positions do not fit in the cache
      */
-    Tensor<COMPUTE, value_type> &forward(const Tensor<COMPUTE, value_type> &input, KVCache<COMPUTE, value_type> &cache, int pos) {
-        const size_t seq_len = cache.keys.shape()[0];
-        assert(cache.keys.shape() == Shape(seq_len, kvDim()));
-        assert(cache.values.shape() == Shape(seq_len, kvDim()));
-        assert(pos >= 0 && static_cast<size_t>(pos) < seq_len);
-        if (m_att.shape()[1] < seq_len) {
-            m_att.reShape(Shape(m_n_heads, seq_len));
+    Tensor<COMPUTE, value_type> &forward(const Tensor<COMPUTE, value_type> &query, const Tensor<COMPUTE, value_type> &key,
+                                         const Tensor<COMPUTE, value_type> &value, KVCache<COMPUTE, value_type> &cache, int pos) {
+        const Shape &shape = query.shape();
+        const size_t rank = shape.numDims();
+        if (rank < 1 || rank > 3 || shape[rank - 1] != dim() || key.shape() != shape || value.shape() != shape) {
+            throw std::invalid_argument("MultiheadAttention: query, key and value must have the same shape: (dim,), (seq, dim) or (batch, seq, dim)");
+        }
+        const size_t batch_size = rank == 3 ? shape[0] : 1;
+        const size_t seq = rank >= 2 ? shape[rank - 2] : 1;
+        const Shape cache_shape(batch_size, cache.seqLen(), kvDim());
+        if (cache.keys.shape() != cache_shape || cache.values.shape() != cache_shape) {
+            throw std::invalid_argument("MultiheadAttention: the cache was created for another batch size or key/value dimension");
+        }
+        if (pos < 0 || static_cast<size_t>(pos) + seq > cache.seqLen()) {
+            throw std::invalid_argument("MultiheadAttention: positions " + std::to_string(pos) + " + " + std::to_string(seq) +
+                                        " do not fit in a cache of length " + std::to_string(cache.seqLen()));
+        }
+        const auto past = static_cast<size_t>(pos);
+        const size_t length = past + seq;
+        if (m_att.shape()[0] < batch_size * m_n_heads || m_att.shape()[1] < cache.seqLen()) {
+            m_att.reShape(Shape(std::max(m_att.shape()[0], batch_size * m_n_heads), std::max(m_att.shape()[1], cache.seqLen())));
+        }
+        if (m_out.shape() != shape) {
+            m_out.reShape(shape);
         }
 
-        Tensor<COMPUTE, value_type> keyCur(cache.keys.slice(pos));
-        Tensor<COMPUTE, value_type> valCur(cache.values.slice(pos));
+        Tensor<COMPUTE, value_type> &q = m_wq.forward(query);
+        if (batch_size == 1) {
+            // The new rows are contiguous in the cache, so compute them in place.
+            const Shape rows = shape.withLastDim(kvDim());
+            Tensor<COMPUTE, value_type> k(TensorView<value_type>(cache.keys.slice(0, past).data(), rows));
+            Tensor<COMPUTE, value_type> v(TensorView<value_type>(cache.values.slice(0, past).data(), rows));
+            k = matmul(key, m_wk.weight());
+            v = matmul(value, m_wv.weight());
+            q = rope(q, k, pos, m_head_size);
+        } else {
+            Tensor<COMPUTE, value_type> &k = m_wk.forward(key);
+            const Tensor<COMPUTE, value_type> &v = m_wv.forward(value);
+            q = rope(q, k, pos, m_head_size);
+            const size_t count = seq * kvDim();
+            for (size_t b = 0; b < batch_size; ++b) {
+                COMPUTE<value_type>::copy(k.data() + (b * count), cache.keys.slice(b, past).data(), count);
+                COMPUTE<value_type>::copy(v.data() + (b * count), cache.values.slice(b, past).data(), count);
+            }
+        }
 
-        Tensor<COMPUTE, value_type> &q = m_wq.forward(input);
-        keyCur = matmul(input, m_wk.weight()); // straight into the cache
-        valCur = matmul(input, m_wv.weight());
-
-        q = rope(q, keyCur, pos, m_head_size);
-
-        // One query against every position so far. All of these are views, so nothing is copied.
-        const size_t length = static_cast<size_t>(pos) + 1;
-        const Tensor<COMPUTE, value_type> query(q.view(Shape(m_n_heads, 1, m_head_size)));
-        Tensor<COMPUTE, value_type> out(m_out.view(Shape(m_n_heads, 1, m_head_size)));
-        out = scaledDotProductAttention(query, splitHeads(cache.keys, length), splitHeads(cache.values, length), m_att);
-        return m_out;
+        // (batch, seq, heads * head_size) seen as (batch, heads, seq, head_size), without copying.
+        const auto splitHeads = [&](const Tensor<COMPUTE, value_type> &tensor, size_t rows, size_t heads) {
+            return tensor.view(Shape(batch_size, rows, heads, m_head_size)).transpose(1, 2);
+        };
+        const Tensor<COMPUTE, value_type> query_heads(splitHeads(q, seq, m_n_heads));
+        const Tensor<COMPUTE, value_type> key_heads(splitHeads(cache.keys, cache.seqLen(), m_kv_heads).narrow(2, 0, length));
+        const Tensor<COMPUTE, value_type> value_heads(splitHeads(cache.values, cache.seqLen(), m_kv_heads).narrow(2, 0, length));
+        TensorView<value_type> out_heads = splitHeads(m_out, seq, m_n_heads);
+        scaledDotProductAttention(query_heads, key_heads, value_heads, m_att, true, past).evalInto(out_heads);
+        return m_wo.forward(m_out);
     }
 
     /** @brief Transformer model dimension. */
@@ -99,19 +136,14 @@ template <template <class> class COMPUTE, class T> class Attention : public Laye
  private:
     static auto checkedHeadSize(size_t dim, size_t nHeads, size_t kvHeads) -> size_t {
         if (nHeads == 0 || kvHeads == 0 || dim % nHeads != 0 || nHeads % kvHeads != 0) {
-            throw std::invalid_argument("Attention: dim (" + std::to_string(dim) + ") must be a multiple of nHeads (" + std::to_string(nHeads) +
+            throw std::invalid_argument("MultiheadAttention: dim (" + std::to_string(dim) + ") must be a multiple of nHeads (" + std::to_string(nHeads) +
                                         "), and nHeads a multiple of kvHeads (" + std::to_string(kvHeads) + ")");
         }
         const size_t head_size = dim / nHeads;
         if (head_size == 0 || head_size % 2 != 0) {
-            throw std::invalid_argument("Attention: head size (dim / nHeads) must be positive and even for RoPE, got " + std::to_string(head_size));
+            throw std::invalid_argument("MultiheadAttention: head size (dim / nHeads) must be positive and even for RoPE, got " + std::to_string(head_size));
         }
         return head_size;
-    }
-
-    /** @brief View the first `length` rows of a (seq_len, kv_dim) cache as (kv_heads, length, head_size). */
-    [[nodiscard]] auto splitHeads(const Tensor<COMPUTE, value_type> &rows, size_t length) const -> Tensor<COMPUTE, value_type> {
-        return {rows.view(Shape(rows.shape()[0], m_kv_heads, m_head_size)).transpose(0, 1).narrow(1, 0, length)};
     }
 
     size_t m_n_heads;
@@ -120,8 +152,9 @@ template <template <class> class COMPUTE, class T> class Attention : public Laye
     Linear<COMPUTE, value_type> m_wq;  // dim -> n_heads * head_size
     Linear<COMPUTE, value_type> m_wk;  // dim -> kv_dim
     Linear<COMPUTE, value_type> m_wv;  // dim -> kv_dim
-    Tensor<COMPUTE, value_type> m_att; // (n_heads, longest seq_len so far), scratch
-    Tensor<COMPUTE, value_type> m_out; // (dim,) — pre-allocated at construction
+    Linear<COMPUTE, value_type> m_wo;  // n_heads * head_size -> dim
+    Tensor<COMPUTE, value_type> m_att; // (batch * n_heads, seq_len) of the largest call so far, scratch
+    Tensor<COMPUTE, value_type> m_out; // same shape as the last query, concatenated heads
 };
 
 } // namespace transformers_lite

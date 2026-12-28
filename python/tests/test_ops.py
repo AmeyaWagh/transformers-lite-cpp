@@ -115,7 +115,11 @@ def attention(query, key, value, **kwargs):
         lambda: to_tl(randn(3)) + to_tl(randn(4)),
         lambda: to_tl(randn(4)) * to_tl(randn(2, 2)),
         lambda: tl.matmul(to_tl(randn(3)), to_tl(randn(3, 4))),
-        lambda: tl.matmul(to_tl(randn(3, 3)), to_tl(randn(3, 3))),
+        lambda: tl.matmul(to_tl(randn()), to_tl(randn(3, 3))),
+        lambda: tl.matmul(to_tl(randn(3)), to_tl(randn(3))),
+        lambda: tl.rope(to_tl(randn(3, 8)), to_tl(randn(2, 8)), 0, 4),
+        lambda: attention((2, 2, 3, 4), (3, 2, 3, 4), (3, 2, 3, 4)),
+        lambda: attention((1, 2, 2, 3, 4), (1, 2, 2, 3, 4), (1, 2, 2, 3, 4)),
         lambda: tl.rms_norm(to_tl(randn(3)), to_tl(randn(4))),
         lambda: tl.softmax(to_tl(randn(2, 2))),
         lambda: tl.rope(to_tl(randn(6)), to_tl(randn(6)), 0, 3),
@@ -139,3 +143,31 @@ def test_attention_options_are_keyword_only():
     x = to_tl(randn(2, 3, 4))
     with pytest.raises(TypeError):
         tl.scaled_dot_product_attention(x, x, x, True)
+
+
+LEADING = [(5,), (1,), (3, 5), (2, 3, 5)]
+
+
+@pytest.mark.parametrize("leading", LEADING)
+def test_matmul_and_rms_norm_with_leading_dims(leading):
+    x, w, norm = randn(*leading, 33, seed=1), randn(20, 33, seed=2), randn(33, seed=3)
+    assert_close(tl.matmul(to_tl(x), to_tl(w)), F.linear(x.double(), w.double()), atol=1e-5)
+    assert_close(tl.rms_norm(to_tl(x), to_tl(norm)), F.rms_norm(x.double(), (33,), norm.double(), eps=EPS), atol=1e-5)
+
+
+@pytest.mark.parametrize("leading", LEADING)
+def test_rope_with_leading_dims(leading):
+    q, k = randn(*leading, 16, seed=1), randn(*leading, 8, seed=2)
+    positions = torch.arange(7, 7 + leading[-1])
+    for actual, source in zip(tl.rope(to_tl(q), to_tl(k), 7, 4), (q, k)):
+        heads = source.double().unflatten(-1, (-1, 4)).transpose(-3, -2)
+        assert_close(actual, apply_rope(heads, positions).transpose(-3, -2).flatten(-2), atol=2e-5)
+
+
+@pytest.mark.parametrize("is_causal", [False, True])
+@pytest.mark.parametrize("n_kv_heads", [1, 2, 4])
+def test_batched_scaled_dot_product_attention(n_kv_heads, is_causal):
+    q, k, v = randn(3, 7, 4, 18, seed=1), randn(3, 9, n_kv_heads, 18, seed=2), randn(3, 9, n_kv_heads, 18, seed=3)
+    result = tl.scaled_dot_product_attention(*(to_tl(x).transpose(1, 2) for x in (q, k, v)), is_causal=is_causal, enable_gqa=True)
+    k, v = (x.double().transpose(1, 2).repeat_interleave(4 // n_kv_heads, 1) for x in (k, v))
+    assert_close(result, F.scaled_dot_product_attention(q.double().transpose(1, 2), k, v, is_causal=is_causal), atol=1e-5)
