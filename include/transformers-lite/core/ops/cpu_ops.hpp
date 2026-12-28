@@ -5,105 +5,31 @@
 
 #include "../compute/cpu.hpp"
 #include "../tensor.hpp"
-#include "ops_dispatch.hpp"
-
-#ifdef __AVX512F__
-#include "avx512_ops.hpp"
-#endif
+#include "avx2_kernels.hpp"
+#include "avx512_kernels.hpp"
+#include "plain_kernels.hpp"
 
 namespace transformers_lite {
 
+// The float kernels for this build. To add an instruction set, write a struct like AVX2Kernels and select it here.
+#if defined(__AVX512F__)
+using FloatKernels = AVX512Kernels;
+#elif defined(__AVX2__) && defined(__FMA__)
+using FloatKernels = AVX2Kernels;
+#else
+using FloatKernels = PlainKernels<float>;
+#endif
+
+/** @brief The best kernels for element type T. Chosen at compile time, so calling them costs nothing extra. */
+template <class T>
+using CPUKernels = std::conditional_t<std::is_same_v<T, float>, FloatKernels, PlainKernels<T>>;
+
+/** @brief The ops on the CPU: all kernels, which are inherited, and the ops that are built from them. */
 template <typename T>
-struct Ops<CPU, T> {
-    static void add(T *out, const T *lhs, const T *rhs, size_t len) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            addAVX512(out, lhs, rhs, len);
-        } else {
-            for (size_t i = 0; i < len; ++i) {
-                out[i] = lhs[i] + rhs[i];
-            }
-        }
-    }
+struct Ops<CPU, T> : CPUKernels<T> {
+    using Kernels = CPUKernels<T>;
 
-    static void sub(T *out, const T *lhs, const T *rhs, size_t len) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            subAVX512(out, lhs, rhs, len);
-        } else {
-            for (size_t i = 0; i < len; ++i) {
-                out[i] = lhs[i] - rhs[i];
-            }
-        }
-    }
-
-    static void mul(T *out, const T *lhs, const T *rhs, size_t len) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            mulAVX512(out, lhs, rhs, len);
-        } else {
-            for (size_t i = 0; i < len; ++i) {
-                out[i] = lhs[i] * rhs[i];
-            }
-        }
-    }
-
-    static void div(T *out, const T *lhs, const T *rhs, size_t len) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            divAVX512(out, lhs, rhs, len);
-        } else {
-            for (size_t i = 0; i < len; ++i) {
-                out[i] = lhs[i] / rhs[i];
-            }
-        }
-    }
-
-    static void scale(T *out, const T *src, T scalar, size_t len) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            scaleAVX512(out, src, scalar, len);
-        } else {
-            for (size_t i = 0; i < len; ++i) {
-                out[i] = src[i] * scalar;
-            }
-        }
-    }
-
-    [[nodiscard]] static T dot(const T *lhs, const T *rhs, size_t len) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            return static_cast<T>(dotAVX512(lhs, rhs, len));
-        } else {
-            T val = T(0);
-            for (size_t i = 0; i < len; ++i) {
-                val += lhs[i] * rhs[i];
-            }
-            return val;
-        }
-    }
-
-    /** @brief out[i] += src[i] * scalar */
-    static void addScaled(T *out, const T *src, T scalar, size_t len) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            addScaledAVX512(out, src, scalar, len);
-        } else {
-            for (size_t i = 0; i < len; ++i) {
-                out[i] += src[i] * scalar;
-            }
-        }
-    }
-
-    // Both compute out (numRows, cols) = input (numRows, inner) @ other (inner, cols). They give the same result, and
-    // differ in how other is stored.
-
-    /** @brief For other stored column by column: each output is one dot product. */
-    static void matmulByColumn(T *out, const T *input, const T *other, size_t inner, size_t cols, size_t numRows) {
-        size_t c;
-#pragma omp parallel for private(c)
-        for (c = 0; c < cols; c++) {
-            // All input rows for one column, so that other is read from memory only once.
-            for (size_t r = 0; r < numRows; r++) {
-                out[(r * cols) + c] = dot(other + (c * inner), input + (r * inner), inner);
-            }
-        }
-    }
-
-    /** @brief For other stored row by row: each output row is a weighted sum of the rows of other. */
+    /** @brief The same as matmulByColumn, but for other stored row by row: each output row is a weighted sum of the rows of other. */
     static void matmulByRow(T *out, const T *input, const T *other, size_t inner, size_t cols, size_t numRows) {
         size_t r;
 #pragma omp parallel for private(r) if (numRows > 1)
@@ -111,32 +37,37 @@ struct Ops<CPU, T> {
             T *out_row = out + (r * cols);
             std::fill_n(out_row, cols, T(0));
             for (size_t i = 0; i < inner; i++) {
-                addScaled(out_row, other + (i * cols), input[(r * inner) + i], cols);
+                Kernels::addScaled(out_row, other + (i * cols), input[(r * inner) + i], cols);
             }
         }
     }
 
     /** @brief RMS normalization of one row. */
     static void rmsNorm(T *out, const T *src, const T *weight, size_t len) {
-        const T mean_square = (dot(src, src, len) / static_cast<T>(len)) + static_cast<T>(1e-5);
-        scale(out, src, static_cast<T>(1) / std::sqrt(mean_square), len);
-        mul(out, out, weight, len);
+        const T mean_square = (Kernels::dot(src, src, len) / static_cast<T>(len)) + static_cast<T>(1e-5);
+        Kernels::scale(out, src, static_cast<T>(1) / std::sqrt(mean_square), len);
+        Kernels::mul(out, out, weight, len);
     }
 
+    /** @brief SiLU: out[i] = src[i] / (1 + exp(-src[i])), split across threads if there are many elements. */
     static void silu(T *out, const T *src, size_t len) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            siluAVX512(out, src, len);
-        } else {
-            for (size_t i = 0; i < len; ++i) {
-                T val = src[i];
-                out[i] = val / (static_cast<T>(1) + std::exp(-val));
-            }
+        // Starting threads takes a microsecond or two. One thread computes about 8 chunks in that time with AVX2 or AVX-512.
+        constexpr size_t chunk_len = 1024;
+        const size_t num_chunks = (len + chunk_len - 1) / chunk_len;
+        size_t i;
+#pragma omp parallel for private(i) if (num_chunks > 8)
+        for (i = 0; i < num_chunks; i++) {
+            const size_t begin = i * chunk_len;
+            Kernels::silu(out + begin, src + begin, std::min(chunk_len, len - begin));
         }
     }
 
-    /** @brief a * b + c. Always fused in AVX-512 builds, so that the result doesn't depend on what the compiler chooses, see avx512_ops.hpp. */
+    /**
+     * @brief a * b + c. Always fused in builds with AVX2 or AVX-512, so that the result doesn't depend on what the compiler
+     * chooses, see avx512_kernels.hpp.
+     */
     [[nodiscard]] static T mulAdd(T a, T b, T c) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512) {
+        if constexpr (kCPUAccelerator != CPUAccelerator::NONE) {
             return std::fma(a, b, c);
         } else {
             return (a * b) + c;
@@ -161,27 +92,6 @@ struct Ops<CPU, T> {
             };
             rotateHeads(query, embedDim);
             rotateHeads(key, kvDim);
-        }
-    }
-
-    static void softmax(T *data, size_t len) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            softmaxAVX512(data, len);
-        } else {
-            T max_val = data[0];
-            for (size_t i = 1; i < len; ++i) {
-                if (data[i] > max_val) {
-                    max_val = data[i];
-                }
-            }
-            T sum = T(0);
-            for (size_t i = 0; i < len; ++i) {
-                data[i] = std::exp(data[i] - max_val);
-                sum += data[i];
-            }
-            for (size_t i = 0; i < len; ++i) {
-                data[i] /= sum;
-            }
         }
     }
 
@@ -226,15 +136,10 @@ struct Ops<CPU, T> {
                 T *out_row = out_h + (q * out_stride);
                 const size_t visible = isCausal ? std::min(pastKeys + q + 1, n_keys) : n_keys;
 
-                for (size_t t = 0; t < visible; t++) {
-                    att[t] = dot(query_row, key_h + (t * key_stride), head_dim) * scale;
-                }
-                softmax(att, visible);
-
-                std::fill_n(out_row, head_dim, T(0));
-                for (size_t t = 0; t < visible; t++) {
-                    addScaled(out_row, value_h + (t * value_stride), att[t], head_dim);
-                }
+                Kernels::dotEach(att, query_row, key_h, key_stride, head_dim, visible);
+                Kernels::scale(att, att, scale, visible);
+                Kernels::softmax(att, visible);
+                Kernels::weightedSum(out_row, att, value_h, value_stride, head_dim, visible);
             }
         }
     }

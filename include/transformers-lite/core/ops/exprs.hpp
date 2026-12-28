@@ -4,7 +4,6 @@
 #include <stdexcept>
 
 #include "../tensor.hpp"
-#include "ops_dispatch.hpp"
 
 namespace transformers_lite {
 

@@ -8,7 +8,7 @@ using namespace transformers_lite;
 #ifdef __AVX512F__
 #include <cmath>
 #include <limits>
-#include <transformers-lite/core/ops/avx512_ops.hpp>
+#include <transformers-lite/core/ops/avx512_kernels.hpp>
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -84,7 +84,7 @@ static std::vector<float> wave(size_t len, float step) {
 static float expOne(float x) {
     // On the heap, because with ASan GCC doesn't align a stack array as much as its own code expects.
     std::vector<float> out(16);
-    _mm512_storeu_ps(out.data(), expAVX512(_mm512_set1_ps(x)));
+    _mm512_storeu_ps(out.data(), AVX512Kernels::exp(_mm512_set1_ps(x)));
     return out[0];
 }
 
@@ -154,6 +154,40 @@ TEST(ArithmeticAVX512, MatchesScalarReference) {
         for (size_t i = 0; i < len; ++i)
             dot += static_cast<double>(a[i]) * b[i];
         EXPECT_NEAR(O::dot(a.data(), b.data(), len), dot, 1e-3) << len;
+    }
+}
+
+// ── matrix products ───────────────────────────────────────────────────────────
+
+TEST(MatmulByColumnAVX512, IsIdenticalToSingleDotProducts) {
+    // Row and column counts around the block size of 6 by 4
+    for (const size_t inner : {1, 15, 16, 17, 48, 50}) {
+        for (size_t rows = 1; rows <= 18; ++rows) {
+            for (size_t cols = 1; cols <= 9; ++cols) {
+                const auto input = wave(rows * inner, 0.7f), other = wave(cols * inner, 1.3f);
+                std::vector<float> out(rows * cols);
+                Ops<CPU, float>::matmulByColumn(out.data(), input.data(), other.data(), inner, cols, rows);
+                for (size_t r = 0; r < rows; ++r)
+                    for (size_t c = 0; c < cols; ++c)
+                        ASSERT_EQ(out[(r * cols) + c], AVX512Kernels::dot(other.data() + (c * inner), input.data() + (r * inner), inner))
+                            << "inner " << inner << ", " << rows << " x " << cols << ", at " << r << " " << c;
+            }
+        }
+    }
+}
+
+TEST(DotEachAVX512, IsIdenticalToSingleDotProducts) {
+    using O = Ops<CPU, float>;
+    const size_t count = 9;
+    for (const size_t len : {1, 7, 8, 9, 15, 16, 17, 48, 65}) {
+        std::vector<float> rows(count * len), vec(len), dots(count);
+        for (size_t i = 0; i < rows.size(); ++i)
+            rows[i] = std::sin(0.7f * static_cast<float>(i));
+        for (size_t i = 0; i < len; ++i)
+            vec[i] = std::cos(1.3f * static_cast<float>(i));
+        O::dotEach(dots.data(), vec.data(), rows.data(), len, len, count);
+        for (size_t r = 0; r < count; ++r)
+            EXPECT_EQ(dots[r], O::dot(rows.data() + (r * len), vec.data(), len)) << "len " << len << ", row " << r;
     }
 }
 

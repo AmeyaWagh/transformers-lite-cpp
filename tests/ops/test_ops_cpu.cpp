@@ -68,6 +68,67 @@ TEST(LinearCPU, ZeroVector) {
     EXPECT_FLOAT_EQ(out(1), 0.f);
 }
 
+TEST(DotCPU, IsCorrectForEveryLength) {
+    for (size_t len = 0; len <= 70; ++len) {
+        std::vector<float> a(len), b(len);
+        float expected = 0.f;
+        for (size_t i = 0; i < len; ++i) {
+            a[i] = static_cast<float>(i % 7) - 3.f; // small integers, so the result is exact in any order
+            b[i] = static_cast<float>(i % 5) + 1.f;
+            expected += a[i] * b[i];
+        }
+        EXPECT_EQ((Ops<CPU, float>::dot(a.data(), b.data(), len)), expected) << len;
+        const std::vector<double> c(a.begin(), a.end()), d(b.begin(), b.end());
+        EXPECT_EQ((Ops<CPU, double>::dot(c.data(), d.data(), len)), expected) << len;
+    }
+}
+
+TEST(RowKernelsCPU, DotEachAndWeightedSumAreExactForEveryShape) {
+    using O = Ops<CPU, float>;
+    for (const size_t len : {1, 7, 8, 9, 15, 16, 17, 24, 25, 48, 63, 64, 65, 130}) {
+        for (size_t count = 1; count <= 9; ++count) {
+            for (const size_t stride : {len, len + 3}) {
+                // Small integers, so the results are exact in any order. No space after the last row, so ASan catches reading past it.
+                std::vector<float> rows(((count - 1) * stride) + len), vec(len), weights(count);
+                for (size_t i = 0; i < rows.size(); ++i)
+                    rows[i] = static_cast<float>(i % 11) - 5.f;
+                for (size_t i = 0; i < len; ++i)
+                    vec[i] = static_cast<float>(i % 7) - 3.f;
+                for (size_t r = 0; r < count; ++r)
+                    weights[r] = static_cast<float>(r % 5) - 1.f;
+
+                std::vector<float> dots(count), expected_dots(count, 0.f), sum(len, 99.f), expected_sum(len, 0.f);
+                for (size_t r = 0; r < count; ++r) {
+                    for (size_t i = 0; i < len; ++i) {
+                        expected_dots[r] += vec[i] * rows[(r * stride) + i];
+                        expected_sum[i] += weights[r] * rows[(r * stride) + i];
+                    }
+                }
+                O::dotEach(dots.data(), vec.data(), rows.data(), stride, len, count);
+                O::weightedSum(sum.data(), weights.data(), rows.data(), stride, len, count);
+                EXPECT_EQ(dots, expected_dots) << "len " << len << ", count " << count << ", stride " << stride;
+                EXPECT_EQ(sum, expected_sum) << "len " << len << ", count " << count << ", stride " << stride;
+            }
+        }
+    }
+}
+
+TEST(SiluCPU, SplittingAcrossThreadsDoesNotChangeResults) {
+    using O = Ops<CPU, float>;
+    // Around one chunk of 1024 and the 8 chunks from which threads are used
+    for (const size_t len : {0, 1, 1023, 1024, 1025, 8191, 8192, 8193, 20001}) {
+        std::vector<float> x(len), expected(len), out(len);
+        for (size_t i = 0; i < len; ++i) {
+            x[i] = 8.f * std::sin(0.37f * static_cast<float>(i));
+            O::silu(&expected[i], &x[i], 1);
+        }
+        O::silu(out.data(), x.data(), len);
+        EXPECT_EQ(out, expected) << len;
+        O::silu(x.data(), x.data(), len); // in place, as in FeedForward
+        EXPECT_EQ(x, expected) << len;
+    }
+}
+
 // ── matmul ───────────────────────────────────────────────────────────────────
 
 TEST(MatmulCPU, MultipliesByColumnsOfOther) {

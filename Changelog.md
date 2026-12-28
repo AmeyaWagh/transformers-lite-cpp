@@ -2,6 +2,21 @@
 
 The version number is set in `CMakeLists.txt`, and the Python package uses the same one. Until 1.0.0, a new minor version (0.x.0) can contain breaking changes.
 
+## Unreleased
+
+### Added
+
+- AVX2 kernels for `linear`, attention, `silu` and `softmax`. Turn them on with `-DENABLE_AVX2=ON`, or `-mavx2 -mfma` in your own project.
+
+### Changed
+
+- With AVX-512, `linear` on 6 or more rows is up to 2.7x faster, which makes a 128-token prompt about twice as fast. Results are identical.
+- Without AVX-512, `linear` is about 6x faster with GCC, because the compiler can now use SIMD in dot products. Results change in the last digits.
+- With AVX2 or AVX-512, `scaledDotProductAttention` is 1.6 to 2.8x faster on prompts. Results change in the last digits.
+- `CPU` tensors are aligned to 64 bytes, and the AVX2 and AVX-512 `linear` kernels are faster. With AVX-512, a 128-token prompt with 1 thread takes about 20% less time.
+- `silu` uses several threads for more than 8192 elements.
+- The CPU kernels are now structs, `PlainKernels<T>`, `AVX2Kernels` and `AVX512Kernels`, and `Ops<CPU, T>` inherits the best one for the build. Include `core/ops.hpp` as before. The headers inside `core/ops/` were renamed, and `ops_dispatch.hpp` is gone.
+
 ## 0.2.0 (unreleased)
 
 Refactors the layers to look and behave more like PyTorch's ([#5](https://github.com/AmeyaWagh/transformers-lite-cpp/pull/5)).
