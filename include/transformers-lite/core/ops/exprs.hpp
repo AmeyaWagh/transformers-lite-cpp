@@ -1,5 +1,7 @@
 #pragma once
 #include <cmath>
+#include <sstream>
+#include <stdexcept>
 
 #include "../tensor.hpp"
 #include "ops_dispatch.hpp"
@@ -204,27 +206,42 @@ template <class Device, typename T>
 
 // ── Operator overloads ────────────────────────────────────────────────────────
 
+/**
+ * @brief Throw unless two tensors can be combined element by element.
+ *
+ * @throws std::invalid_argument if the shapes differ (there is no broadcasting) or a tensor is not contiguous
+ */
+template <typename T>
+void requireElementwise(const TensorView<T> &lhs, const TensorView<T> &rhs) {
+    if (lhs.shape() != rhs.shape()) {
+        std::ostringstream message;
+        message << "elementwise op: shapes must match (no broadcasting), got " << lhs.shape() << " and " << rhs.shape();
+        throw std::invalid_argument(message.str());
+    }
+    requireContiguous("elementwise op", lhs, rhs);
+}
+
 template <class Device, typename T>
 [[nodiscard]] auto operator+(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElementwiseExpr<Device, T, Ops<Device, T>::add> {
-    requireContiguous("elementwise op", lhs, rhs);
+    requireElementwise(lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
 
 template <class Device, typename T>
 [[nodiscard]] auto operator-(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElementwiseExpr<Device, T, Ops<Device, T>::sub> {
-    requireContiguous("elementwise op", lhs, rhs);
+    requireElementwise(lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
 
 template <class Device, typename T>
 [[nodiscard]] auto operator*(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElementwiseExpr<Device, T, Ops<Device, T>::mul> {
-    requireContiguous("elementwise op", lhs, rhs);
+    requireElementwise(lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
 
 template <class Device, typename T>
 [[nodiscard]] auto operator/(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElementwiseExpr<Device, T, Ops<Device, T>::div> {
-    requireContiguous("elementwise op", lhs, rhs);
+    requireElementwise(lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
 

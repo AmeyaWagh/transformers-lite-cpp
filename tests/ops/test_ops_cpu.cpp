@@ -120,6 +120,21 @@ TEST(HadamardProdCPU, WithZero) {
     EXPECT_FLOAT_EQ(result(2), 0.f);
 }
 
+// ── elementwise shapes ───────────────────────────────────────────────────────
+
+TEST(ElementwiseCPU, RejectsDifferentShapes) {
+    const Tensor<CPU, float> a(Shape(2, 3));
+    // Smaller, larger, broadcastable, and two with the same number of elements.
+    for (const Shape &shape : {Shape(2, 2), Shape(3, 3), Shape(3), Shape(3, 2), Shape(6)}) {
+        const Tensor<CPU, float> b(shape);
+        EXPECT_THROW((void)(a + b), std::invalid_argument) << shape;
+        EXPECT_THROW((void)(a - b), std::invalid_argument) << shape;
+        EXPECT_THROW((void)(a * b), std::invalid_argument) << shape;
+        EXPECT_THROW((void)(a / b), std::invalid_argument) << shape;
+    }
+    EXPECT_NO_THROW((void)(a + a));
+}
+
 // ── silu ─────────────────────────────────────────────────────────────────────
 
 TEST(SiluCPU, ZeroIsZero) {
