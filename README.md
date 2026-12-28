@@ -252,6 +252,19 @@ attention.forward(x, x, x, cache, 0);                         // (5, 16), positi
 
 Build with `-DENABLE_AVX512=ON`, or compile your own project with `-mavx512f`. It applies to `float` tensors and covers every op except `rope`, which runs as plain C++. Results can differ from the plain kernels in the last digits. Compile with optimizations (`-O3`, or `-DCMAKE_BUILD_TYPE=Release`) and OpenMP (`-fopenmp`) for the best speed.
 
+## Benchmark against PyTorch
+
+```bash
+uv run python benchmarks/benchmark.py
+uv run python benchmarks/benchmark.py --help   # model size, prompt length, threads, ...
+```
+
+This compares the latency of the C++ ops, `FeedForward` and a whole `Transformer` with PyTorch in eager mode. The C++ code is compiled and timed as a separate program, so the Python bindings aren't involved. It uses `g++` (set `CXX` for another compiler, which needs OpenMP), and AVX-512 if the CPU has it. Both models get the same weights and number of threads, and the script stops if their logits differ. `--no-avx512` turns AVX-512 off on both sides.
+
+The MFU columns (model FLOPs utilization) show the share of the CPU's peak FLOP/s, measured on the same threads, that goes into the matrix products the model needs. They are the same FLOP counts and peak for both libraries. A single token has a low MFU even with fast code if the weights don't fit in the cache, because the cores wait for memory.
+
+The results depend on the CPU. PyTorch multiplies matrices with Intel MKL, which may not use AVX-512 on AMD CPUs even when the C++ code does.
+
 ## Adding your own op and layer
 
 You can add both in your own code, without changing the library. This example adds a leaky ReLU op, then a small layer that uses it.
