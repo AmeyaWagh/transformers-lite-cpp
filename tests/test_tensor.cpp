@@ -64,7 +64,7 @@ TEST(TensorTest, TwoDimensionalAccess) {
     EXPECT_FLOAT_EQ(t(1, 2), 5.0f);
 }
 
-TEST(OpsTest, Matmul) {
+TEST(OpsTest, Linear) {
     // W (2,3) @ x (3,) -> xout (2,)
     // W = [[1,2,3],[4,5,6]], x = [1,1,1]
     // xout = [6, 15]
@@ -83,7 +83,7 @@ TEST(OpsTest, Matmul) {
 
     Tensor<CPU, float> xout(Shape(2));
 
-    xout = matmul(x, w);
+    xout = linear(x, w);
 
     EXPECT_FLOAT_EQ(xout(0), 6.0f);
     EXPECT_FLOAT_EQ(xout(1), 15.0f);
@@ -308,12 +308,12 @@ TEST(StridedViewTest, CopiesArePacked) {
 }
 
 TEST(StridedViewTest, ViewsForAttentionNeedNoCopy) {
-    // A (seq_len, kv_dim) cache seen as (heads, pos + 1, head_size)
-    constexpr size_t seqLen = 5, heads = 2, headSize = 3;
-    Tensor<CPU, float> cache(Shape(seqLen, heads * headSize));
-    auto v = cache.view(Shape(seqLen, heads, headSize)).transpose(0, 1).narrow(1, 0, 4);
-    EXPECT_EQ(v.shape(), Shape(heads, 4, headSize));
-    EXPECT_EQ(v.shape().strideVec(), (std::vector<size_t>{headSize, heads * headSize, 1}));
+    // A (seq_len, kv_dim) cache seen as (heads, pos + 1, head_dim)
+    constexpr size_t seqLen = 5, heads = 2, headDim = 3;
+    Tensor<CPU, float> cache(Shape(seqLen, heads * headDim));
+    auto v = cache.view(Shape(seqLen, heads, headDim)).transpose(0, 1).narrow(1, 0, 4);
+    EXPECT_EQ(v.shape(), Shape(heads, 4, headDim));
+    EXPECT_EQ(v.shape().strideVec(), (std::vector<size_t>{headDim, heads * headDim, 1}));
     EXPECT_EQ(&v(1, 3, 2), &cache(3, 5));
 }
 
@@ -328,8 +328,10 @@ TEST(StridedViewTest, NonContiguousTensorsAreRejected) {
     EXPECT_THROW((void)(square - bad), std::invalid_argument);
     EXPECT_THROW((void)(bad * square), std::invalid_argument);
     EXPECT_THROW((void)(square / bad), std::invalid_argument);
-    EXPECT_THROW((void)matmul(x, bad), std::invalid_argument);
+    EXPECT_THROW((void)linear(x, bad), std::invalid_argument);
+    EXPECT_NO_THROW((void)matmul(x, bad)); // the transpose of a contiguous matrix is fine here
     EXPECT_THROW((void)matmul(column, square), std::invalid_argument);
+    EXPECT_THROW((void)linear(column, square), std::invalid_argument);
     EXPECT_THROW((void)rmsNorm(column, x), std::invalid_argument);
     EXPECT_THROW((void)rmsNorm(x, column), std::invalid_argument);
     EXPECT_THROW((void)silu(bad), std::invalid_argument);

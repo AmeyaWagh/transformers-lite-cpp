@@ -128,16 +128,18 @@ Tensor<CPU, float> sum;
 sum = c.contiguous() + c.contiguous();      // ops need contiguous tensors
 ```
 
-Ops throw `std::invalid_argument` when given a view that isn't contiguous. Tensors have at most 8 dimensions.
+Ops throw `std::invalid_argument` when given a view that isn't contiguous. Tensors have at most 8 dimensions. There are two exceptions.
 
-`scaledDotProductAttention` is the exception: like PyTorch's, it takes `(heads, seq, head_size)` tensors, optionally with a batch dimension in front, and only their rows (the last dimension) must be contiguous. A `(seq, heads * head_size)` tensor can therefore be used without copying:
+The second argument of `matmul` can be the transpose of a contiguous matrix. As in PyTorch, `matmul(input, other)` is `input @ other`, and `linear(input, weight)` is `input @ weight.T`, which is what a `Linear` layer computes.
+
+`scaledDotProductAttention` accepts strided inputs: like PyTorch's, it takes `(heads, seq, head_dim)` tensors, optionally with a batch dimension in front, and only their rows (the last dimension) must be contiguous. A `(seq, heads * head_dim)` tensor can therefore be used without copying:
 
 ```cpp
-constexpr size_t seq = 5, heads = 2, headSize = 4;
-std::vector<float> values(seq * heads * headSize, 1.0f);
-Tensor<CPU, float> data(Shape(seq, heads * headSize), values);
+constexpr size_t seq = 5, heads = 2, headDim = 4;
+std::vector<float> values(seq * heads * headDim, 1.0f);
+Tensor<CPU, float> data(Shape(seq, heads * headDim), values);
 
-Tensor<CPU, float> x(data.view(Shape(seq, heads, headSize)).transpose(0, 1)); // (heads, seq, headSize)
+Tensor<CPU, float> x(data.view(Shape(seq, heads, headDim)).transpose(0, 1)); // (heads, seq, headDim)
 Tensor<CPU, float> scratch(Shape(heads, seq));
 Tensor<CPU, float> out;
 out = scaledDotProductAttention(x, x, x, scratch, /*isCausal=*/true);
@@ -154,8 +156,8 @@ Constructors take sizes and initialize random weights, with the same distributio
 
 manualSeed(42); // optional
 Linear<CPU, float> linear(16, 32);             // (inFeatures, outFeatures)
-FeedForward<CPU, float> feedforward(16, 40);   // (dim, hiddenDim)
-MultiheadAttention<CPU, float> attention(16, 4, 2); // (dim, nHeads, kvHeads = nHeads)
+FeedForward<CPU, float> feedforward(16, 40);   // (embedDim, hiddenDim)
+MultiheadAttention<CPU, float> attention(16, 4, 2); // (embedDim, numHeads, numKvHeads = numHeads)
 ```
 
 To use existing weights, call `loadStateDict`, which every layer and `Transformer` have. It copies the weights into the layer and its sub-layers. If they have other names, pass a map from the layer's name to the name in the state dict:
@@ -172,10 +174,10 @@ Names are relative to the layer you call it on, such as `layers.0.attention.wq.w
 
 ### Sequences and batches
 
-Layers accept `(dim,)`, `(seq, dim)` or `(batch, seq, dim)`. A `Transformer` takes one token, `(seq,)` or `(batch, seq)` tokens, and returns logits of the same shape followed by `vocab_size`. Passing a whole prompt at once gives the same logits as one token at a time, but faster:
+Layers accept `(embed_dim,)`, `(seq, embed_dim)` or `(batch, seq, embed_dim)`. A `Transformer` takes one token, `(seq,)` or `(batch, seq)` tokens, and returns logits of the same shape followed by `vocab_size`. Passing a whole prompt at once gives the same logits as one token at a time, but faster:
 
 ```cpp
-TransformerConfig config{.dim = 32, .hidden_dim = 64, .n_layers = 2, .n_heads = 4, .n_kv_heads = 2, .vocab_size = 100, .seq_len = 16};
+TransformerConfig config{.embed_dim = 32, .hidden_dim = 64, .num_layers = 2, .num_heads = 4, .num_kv_heads = 2, .vocab_size = 100, .seq_len = 16};
 Transformer<CPU, float> model(config);
 
 std::vector<int> prompt{5, 17, 42};
@@ -254,11 +256,11 @@ This layer normalizes its input, passes it through two `Linear` layers and adds 
 
 ```python
 class Adapter(nn.Module):
-    def __init__(self, dim, hidden_dim):
+    def __init__(self, embed_dim, hidden_dim):
         super().__init__()
-        self.norm = nn.RMSNorm(dim, eps=1e-5)
-        self.down = nn.Linear(dim, hidden_dim, bias=False)
-        self.up = nn.Linear(hidden_dim, dim, bias=False)
+        self.norm = nn.RMSNorm(embed_dim, eps=1e-5)
+        self.down = nn.Linear(embed_dim, hidden_dim, bias=False)
+        self.up = nn.Linear(hidden_dim, embed_dim, bias=False)
 
     def forward(self, x):
         hidden = F.leaky_relu(self.down(self.norm(x)), 0.1)
@@ -275,7 +277,7 @@ class Adapter : public Module<Device, T> {
     using Linear = transformers_lite::Linear<Device, T>;
 
  public:
-    Adapter(size_t dim, size_t hiddenDim) : m_norm(fullTensor<Device, T>(Shape(dim), 1)), m_down(dim, hiddenDim), m_up(hiddenDim, dim) {}
+    Adapter(size_t embedDim, size_t hiddenDim) : m_norm(fullTensor<Device, T>(Shape(embedDim), 1)), m_down(embedDim, hiddenDim), m_up(hiddenDim, embedDim) {}
 
     // All weights by name, which is what loadStateDict() uses
     StateDict<T> stateDict() const override {
@@ -295,9 +297,9 @@ class Adapter : public Module<Device, T> {
     }
 
  private:
-    Tensor m_norm; // (dim,)
-    Linear m_down; // dim -> hiddenDim
-    Linear m_up;   // hiddenDim -> dim
+    Tensor m_norm; // (embed_dim,)
+    Linear m_down; // embedDim -> hiddenDim
+    Linear m_up;   // hiddenDim -> embedDim
 
     // Working buffers, allocated by the first forward()
     Tensor m_normed;
@@ -309,7 +311,7 @@ It works like the built-in layers, including `loadStateDict`, sequences and batc
 
 ```cpp
 Adapter<CPU, float> adapter(16, 4); // random weights
-Tensor<CPU, float> input = normalTensor<CPU, float>(Shape(2, 5, 16)); // (batch, seq, dim)
+Tensor<CPU, float> input = normalTensor<CPU, float>(Shape(2, 5, 16)); // (batch, seq, embed_dim)
 Tensor<CPU, float> &output = adapter.forward(input);                  // (2, 5, 16)
 ```
 

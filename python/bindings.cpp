@@ -90,11 +90,11 @@ void requireIndex(const std::string &name, int index, size_t size) {
     }
 }
 
-void requireHeads(int dim, int nHeads, int nKvHeads) {
-    require(nHeads > 0 && nKvHeads > 0, "n_heads and n_kv_heads must be positive");
-    require(dim % nHeads == 0, "dim must be divisible by n_heads");
-    require(nHeads % nKvHeads == 0, "n_heads must be divisible by n_kv_heads");
-    require((dim / nHeads) % 2 == 0, "head size (dim / n_heads) must be even for RoPE");
+void requireHeads(int embedDim, int numHeads, int numKvHeads) {
+    require(numHeads > 0 && numKvHeads > 0, "num_heads and num_kv_heads must be positive");
+    require(embedDim % numHeads == 0, "embed_dim must be divisible by num_heads");
+    require(numHeads % numKvHeads == 0, "num_heads must be divisible by num_kv_heads");
+    require((embedDim / numHeads) % 2 == 0, "head_dim (embed_dim / num_heads) must be even for RoPE");
 }
 
 // ── Views ─────────────────────────────────────────────────────────────────────
@@ -148,43 +148,49 @@ auto elementwise(Op operation) {
     };
 }
 
-FloatTensor pyMatmul(const FloatTensor &x, const FloatTensor &weight) {
+FloatTensor pyMatmul(const FloatTensor &input, const FloatTensor &other) {
+    requireRank("other", other, 2);
+    requireLastDim("input", input, other.shape()[0]);
+    return evaluate(matmul(input, other));
+}
+
+FloatTensor pyLinear(const FloatTensor &input, const FloatTensor &weight) {
     requireRank("weight", weight, 2);
-    requireLastDim("x", x, weight.shape()[1]);
-    return evaluate(matmul(x, weight));
+    requireLastDim("input", input, weight.shape()[1]);
+    return evaluate(linear(input, weight));
 }
 
-FloatTensor pyRmsNorm(const FloatTensor &x, const FloatTensor &weight) {
+FloatTensor pyRmsNorm(const FloatTensor &input, const FloatTensor &weight) {
     requireRank("weight", weight, 1);
-    requireLastDim("x", x, weight.size());
-    return evaluate(rmsNorm(x, weight));
+    requireLastDim("input", input, weight.size());
+    return evaluate(rmsNorm(input, weight));
 }
 
-FloatTensor pySoftmax(const FloatTensor &x) {
-    requireRank("x", x, 1);
-    FloatTensor out(x);
+FloatTensor pySoftmax(const FloatTensor &input) {
+    requireRank("input", input, 1);
+    FloatTensor out(input);
     Ops<CPU, float>::softmax(out.data(), out.size());
     return out;
 }
 
-py::tuple pyRope(const FloatTensor &query, const FloatTensor &key, int pos, int headSize) {
+py::tuple pyRope(const FloatTensor &query, const FloatTensor &key, int pos, int headDim) {
     require(query.shape().numDims() > 0 && key.shape().numDims() > 0, "query and key must have at least one dimension");
     require(pos >= 0, "pos must not be negative");
-    require(headSize > 0 && headSize % 2 == 0, "head_size must be positive and even");
-    const auto head_size = static_cast<size_t>(headSize);
-    require(rowSize(query.shape()) % head_size == 0 && rowSize(key.shape()) % head_size == 0, "query and key sizes must be multiples of head_size");
+    require(headDim > 0 && headDim % 2 == 0, "head_dim must be positive and even");
+    const auto head_dim = static_cast<size_t>(headDim);
+    require(rowSize(query.shape()) % head_dim == 0 && rowSize(key.shape()) % head_dim == 0, "query and key sizes must be multiples of head_dim");
     FloatTensor key_out(key); // the library rotates the key in place
-    FloatTensor query_out = evaluate(rope(query, key_out, pos, head_size));
+    FloatTensor query_out = evaluate(rope(query, key_out, pos, head_dim));
     return py::make_tuple(std::move(query_out), std::move(key_out));
 }
 
 FloatTensor pyAttention(const FloatTensor &query, const FloatTensor &key, const FloatTensor &value, bool isCausal, bool enableGqa) {
     const size_t rank = query.shape().numDims();
-    require(rank == 3 || rank == 4, "query must be (heads, seq, head_size) or (batch, heads, seq, head_size), got shape " + str(query.shape()));
+    require(rank == 3 || rank == 4, "query must be (heads, seq, head_dim) or (batch, heads, seq, head_dim), got shape " + str(query.shape()));
     requireRank("key", key, rank);
-    const size_t n_heads = query.shape()[rank - 3];
-    require(enableGqa || key.shape()[rank - 3] == n_heads, "query and key have different numbers of heads; pass enable_gqa=True for grouped-query attention");
-    FloatTensor scratch(Shape((rank == 4 ? query.shape()[0] : 1) * n_heads, key.shape()[rank - 2]));
+    const size_t num_heads = query.shape()[rank - 3];
+    require(enableGqa || key.shape()[rank - 3] == num_heads, "query and key have different numbers of heads; pass enable_gqa=True for grouped-query attention");
+    FloatTensor scratch(Shape((rank == 4 ? query.shape()[0] : 1) * num_heads, key.shape()[rank - 2]));
     return evaluate(scaledDotProductAttention(query, key, value, scratch, isCausal)); // checks everything else
 }
 
@@ -247,10 +253,10 @@ struct PyKVCache {
         : position(seqLen), cache(static_cast<size_t>(seqLen), positive("kv_dim", kvDim), positive("batch_size", batchSize)) {}
 
     /** @brief Check that the cache fits the input x of a layer, and return the number of positions in x. */
-    [[nodiscard]] size_t checkInput(const std::string &name, const FloatTensor &x, size_t dim, size_t kvDim) const {
-        requireLastDim(name, x, dim);
+    [[nodiscard]] size_t checkInput(const std::string &name, const FloatTensor &x, size_t embedDim, size_t kvDim) const {
+        requireLastDim(name, x, embedDim);
         const size_t rank = x.shape().numDims();
-        require(rank <= 3, name + " must be (dim,), (seq, dim) or (batch, seq, dim), got shape " + str(x.shape()));
+        require(rank <= 3, name + " must be (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim), got shape " + str(x.shape()));
         requireShape("cache", cache.keys, Shape(rank == 3 ? x.shape()[0] : 1, cache.seqLen(), kvDim));
         return rank == 1 ? 1 : x.shape()[rank - 2];
     }
@@ -272,9 +278,9 @@ class PyLinear {
  public:
     PyLinear(int inFeatures, int outFeatures) : m_layer(positive("in_features", inFeatures), positive("out_features", outFeatures)) {}
 
-    FloatTensor forward(const FloatTensor &x) {
-        requireLastDim("x", x, m_layer.inDim());
-        return {m_layer.forward(x)};
+    FloatTensor forward(const FloatTensor &input) {
+        requireLastDim("input", input, m_layer.inFeatures());
+        return {m_layer.forward(input)};
     }
 
     [[nodiscard]] FloatTensor weight() const { return {m_layer.weight()}; }
@@ -284,29 +290,29 @@ class PyLinear {
 
 class PyFeedForward {
  public:
-    PyFeedForward(int dim, int hiddenDim) : m_layer(positive("dim", dim), positive("hidden_dim", hiddenDim)) {}
+    PyFeedForward(int embedDim, int hiddenDim) : m_layer(positive("embed_dim", embedDim), positive("hidden_dim", hiddenDim)) {}
 
-    FloatTensor forward(const FloatTensor &x) {
-        requireLastDim("x", x, m_layer.dim());
-        return {m_layer.forward(x)};
+    FloatTensor forward(const FloatTensor &input) {
+        requireLastDim("input", input, m_layer.embedDim());
+        return {m_layer.forward(input)};
     }
 
     FeedForward<CPU, float> m_layer;
 };
 
 /** @brief Key/value width per position, after validating the head configuration. */
-size_t checkedKvDim(size_t dim, int nHeads, int nKvHeads) {
-    requireHeads(static_cast<int>(dim), nHeads, nKvHeads);
-    return dim / static_cast<size_t>(nHeads) * static_cast<size_t>(nKvHeads);
+size_t checkedKvDim(size_t embedDim, int numHeads, int numKvHeads) {
+    requireHeads(static_cast<int>(embedDim), numHeads, numKvHeads);
+    return embedDim / static_cast<size_t>(numHeads) * static_cast<size_t>(numKvHeads);
 }
 
 class PyMultiheadAttention {
  public:
-    PyMultiheadAttention(int dim, int nHeads, std::optional<int> nKvHeads)
-        : m_layer(positive("dim", dim), positive("n_heads", nHeads), positive("n_kv_heads", nKvHeads.value_or(nHeads))) {}
+    PyMultiheadAttention(int embedDim, int numHeads, std::optional<int> numKvHeads)
+        : m_layer(positive("embed_dim", embedDim), positive("num_heads", numHeads), positive("num_kv_heads", numKvHeads.value_or(numHeads))) {}
 
     FloatTensor forward(const FloatTensor &query, const FloatTensor &key, const FloatTensor &value, PyKVCache &cache, int pos) {
-        const size_t count = cache.checkInput("query", query, m_layer.dim(), m_layer.kvDim());
+        const size_t count = cache.checkInput("query", query, m_layer.embedDim(), m_layer.kvDim());
         requireShape("key", key, query.shape());
         requireShape("value", value, query.shape());
         return cache.position.advance(pos, count, [&]() -> const FloatTensor & { return m_layer.forward(query, key, value, cache.cache, pos); });
@@ -319,12 +325,12 @@ class PyMultiheadAttention {
 
 class PyTransformerBlock {
  public:
-    PyTransformerBlock(int dim, int nHeads, int nKvHeads, int hiddenDim)
-        : m_layer(positive("dim", dim), positive("n_heads", nHeads), positive("n_kv_heads", nKvHeads), positive("hidden_dim", hiddenDim)) {}
+    PyTransformerBlock(int embedDim, int numHeads, int numKvHeads, int hiddenDim)
+        : m_layer(positive("embed_dim", embedDim), positive("num_heads", numHeads), positive("num_kv_heads", numKvHeads), positive("hidden_dim", hiddenDim)) {}
 
-    FloatTensor forward(const FloatTensor &x, PyKVCache &cache, int pos) {
-        const size_t count = cache.checkInput("x", x, m_layer.dim(), m_layer.kvDim());
-        return cache.position.advance(pos, count, [&]() -> const FloatTensor & { return m_layer.forward(x, cache.cache, pos); });
+    FloatTensor forward(const FloatTensor &input, PyKVCache &cache, int pos) {
+        const size_t count = cache.checkInput("input", input, m_layer.embedDim(), m_layer.kvDim());
+        return cache.position.advance(pos, count, [&]() -> const FloatTensor & { return m_layer.forward(input, cache.cache, pos); });
     }
 
     [[nodiscard]] size_t kvDim() const { return m_layer.kvDim(); }
@@ -360,8 +366,8 @@ class PyTransformer {
         if (cache == nullptr) {
             return m_position.advance(pos, count, [&]() -> const FloatTensor & { return m_layer.forward(tokens, pos); });
         }
-        require(cache->caches.size() == static_cast<size_t>(m_config.n_layers), "cache has a different number of layers than the model");
-        const size_t kv_dim = checkedKvDim(static_cast<size_t>(m_config.dim), m_config.n_heads, m_config.n_kv_heads);
+        require(cache->caches.size() == static_cast<size_t>(m_config.num_layers), "cache has a different number of layers than the model");
+        const size_t kv_dim = checkedKvDim(static_cast<size_t>(m_config.embed_dim), m_config.num_heads, m_config.num_kv_heads);
         const size_t batch_size = array.ndim() == 2 ? static_cast<size_t>(array.shape(0)) : 1;
         requireShape("cache", cache->caches.front().keys, Shape(batch_size, static_cast<size_t>(m_config.seq_len), kv_dim));
         return cache->position.advance(pos, count, [&]() -> const FloatTensor & { return m_layer.forward(tokens, pos, cache->caches); });
@@ -376,12 +382,12 @@ class PyTransformer {
     CachePosition m_position; // for the model's own cache
 };
 
-TransformerConfig makeConfig(int dim, int hiddenDim, int nLayers, int nHeads, int nKvHeads, int vocabSize, int seqLen) {
-    for (const int value : {dim, hiddenDim, nLayers, nHeads, nKvHeads, vocabSize, seqLen}) {
+TransformerConfig makeConfig(int embedDim, int hiddenDim, int numLayers, int numHeads, int numKvHeads, int vocabSize, int seqLen) {
+    for (const int value : {embedDim, hiddenDim, numLayers, numHeads, numKvHeads, vocabSize, seqLen}) {
         require(value > 0, "all TransformerConfig values must be positive");
     }
-    requireHeads(dim, nHeads, nKvHeads);
-    return {dim, hiddenDim, nLayers, nHeads, nKvHeads, vocabSize, seqLen};
+    requireHeads(embedDim, numHeads, numKvHeads);
+    return {embedDim, hiddenDim, numLayers, numHeads, numKvHeads, vocabSize, seqLen};
 }
 
 } // namespace
@@ -415,14 +421,15 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def("__truediv__", elementwise([](const auto &lhs, const auto &rhs) { return lhs / rhs; }), py::is_operator())
         .def("__repr__", [](const FloatTensor &self) { return "Tensor(shape=" + str(self.shape()) + ", dtype=float32)"; });
 
-    m.def("matmul", &pyMatmul, py::arg("x"), py::arg("weight"), "weight (m, n) times each row of x (..., n), as F.linear(x, weight).");
-    m.def("rms_norm", &pyRmsNorm, py::arg("x"), py::arg("weight"), "RMS normalization of the last dimension with eps=1e-5.");
-    m.def("silu", [](const FloatTensor &x) { return evaluate(silu(x)); }, py::arg("x"));
-    m.def("softmax", &pySoftmax, py::arg("x"));
-    m.def("rope", &pyRope, py::arg("query"), py::arg("key"), py::arg("pos"), py::arg("head_size"),
-          "Return rotated copies of (query, key), each (dim,) or (..., seq, dim) starting at position pos.");
+    m.def("matmul", &pyMatmul, py::arg("input"), py::arg("other"), "Matrix product of input (..., n) and other (n, m), as torch.matmul.");
+    m.def("linear", &pyLinear, py::arg("input"), py::arg("weight"), "input (..., in_features) @ weight.T, as F.linear without bias.");
+    m.def("rms_norm", &pyRmsNorm, py::arg("input"), py::arg("weight"), "RMS normalization of the last dimension with eps=1e-5.");
+    m.def("silu", [](const FloatTensor &input) { return evaluate(silu(input)); }, py::arg("input"));
+    m.def("softmax", &pySoftmax, py::arg("input"));
+    m.def("rope", &pyRope, py::arg("query"), py::arg("key"), py::arg("pos"), py::arg("head_dim"),
+          "Return rotated copies of (query, key), each (embed_dim,) or (..., seq, embed_dim) starting at position pos.");
     m.def("scaled_dot_product_attention", &pyAttention, py::arg("query"), py::arg("key"), py::arg("value"), py::kw_only(), py::arg("is_causal") = false,
-          py::arg("enable_gqa") = false, "Attention over ([batch,] heads, seq, head_size) tensors, as in PyTorch. Rows must be contiguous.");
+          py::arg("enable_gqa") = false, "Attention over ([batch,] heads, seq, head_dim) tensors, as in PyTorch. Rows must be contiguous.");
 
     py::class_<LoadResult>(m, "LoadResult", "Weights that load_state_dict could not match up; empty unless strict=False.")
         .def_readonly("missing_keys", &LoadResult::missing_keys)
@@ -431,14 +438,14 @@ PYBIND11_MODULE(transformers_lite, m) {
     m.def("manual_seed", &manualSeed, py::arg("seed"), "Seed random weight initialization. The values differ from PyTorch's.");
 
     // Constructors take sizes and initialize random weights; load_state_dict replaces them.
-    py::class_<PyLinear> pyLinear(m, "Linear", "Linear layer without bias.");
-    pyLinear.def(py::init<int, int>(), py::arg("in_features"), py::arg("out_features"))
+    py::class_<PyLinear> linearClass(m, "Linear", "Linear layer without bias.");
+    linearClass.def(py::init<int, int>(), py::arg("in_features"), py::arg("out_features"))
         .def_property_readonly("weight", &PyLinear::weight, "A copy of the weight (out_features, in_features).")
-        .def("forward", &PyLinear::forward, py::arg("x"));
-    bindLoadStateDict<PyLinear>(pyLinear);
+        .def("forward", &PyLinear::forward, py::arg("input"));
+    bindLoadStateDict<PyLinear>(linearClass);
 
     py::class_<PyFeedForward> pyFeedForward(m, "FeedForward");
-    pyFeedForward.def(py::init<int, int>(), py::arg("dim"), py::arg("hidden_dim")).def("forward", &PyFeedForward::forward, py::arg("x"));
+    pyFeedForward.def(py::init<int, int>(), py::arg("embed_dim"), py::arg("hidden_dim")).def("forward", &PyFeedForward::forward, py::arg("input"));
     bindLoadStateDict<PyFeedForward>(pyFeedForward);
 
     py::class_<PyKVCache>(m, "KVCache", "Keys and values of a sequence, or a batch of them, for one MultiheadAttention or TransformerBlock.")
@@ -454,26 +461,27 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def("copy", [](const PyTransformerCache &self) { return PyTransformerCache(self); }, "Return an independent copy, to branch the sequence.");
 
     py::class_<PyMultiheadAttention> pyMultiheadAttention(m, "MultiheadAttention", "Multi-head self-attention with RoPE and a KV cache.");
-    pyMultiheadAttention.def(py::init<int, int, std::optional<int>>(), py::arg("dim"), py::arg("n_heads"), py::arg("n_kv_heads") = py::none())
+    pyMultiheadAttention.def(py::init<int, int, std::optional<int>>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads") = py::none())
         .def_property_readonly("kv_dim", &PyMultiheadAttention::kvDim, "Key/value width, for creating a KVCache.")
         .def("forward", &PyMultiheadAttention::forward, py::arg("query"), py::arg("key"), py::arg("value"), py::arg("cache"), py::arg("pos"),
-             "Causal attention for (dim,), (seq, dim) or (batch, seq, dim) starting at position pos. For self-attention, pass the same tensor three times.");
+             "Causal attention for (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim) starting at position pos. For self-attention, pass the same "
+             "tensor three times.");
     bindLoadStateDict<PyMultiheadAttention>(pyMultiheadAttention);
 
     py::class_<PyTransformerBlock> pyTransformerBlock(m, "TransformerBlock");
-    pyTransformerBlock.def(py::init<int, int, int, int>(), py::arg("dim"), py::arg("n_heads"), py::arg("n_kv_heads"), py::arg("hidden_dim"))
+    pyTransformerBlock.def(py::init<int, int, int, int>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads"), py::arg("hidden_dim"))
         .def_property_readonly("kv_dim", &PyTransformerBlock::kvDim, "Key/value width, for creating a KVCache.")
-        .def("forward", &PyTransformerBlock::forward, py::arg("x"), py::arg("cache"), py::arg("pos"));
+        .def("forward", &PyTransformerBlock::forward, py::arg("input"), py::arg("cache"), py::arg("pos"));
     bindLoadStateDict<PyTransformerBlock>(pyTransformerBlock);
 
     py::class_<TransformerConfig>(m, "TransformerConfig")
-        .def(py::init(&makeConfig), py::kw_only(), py::arg("dim"), py::arg("hidden_dim"), py::arg("n_layers"), py::arg("n_heads"), py::arg("n_kv_heads"),
-             py::arg("vocab_size"), py::arg("seq_len"))
-        .def_readonly("dim", &TransformerConfig::dim)
+        .def(py::init(&makeConfig), py::kw_only(), py::arg("embed_dim"), py::arg("hidden_dim"), py::arg("num_layers"), py::arg("num_heads"),
+             py::arg("num_kv_heads"), py::arg("vocab_size"), py::arg("seq_len"))
+        .def_readonly("embed_dim", &TransformerConfig::embed_dim)
         .def_readonly("hidden_dim", &TransformerConfig::hidden_dim)
-        .def_readonly("n_layers", &TransformerConfig::n_layers)
-        .def_readonly("n_heads", &TransformerConfig::n_heads)
-        .def_readonly("n_kv_heads", &TransformerConfig::n_kv_heads)
+        .def_readonly("num_layers", &TransformerConfig::num_layers)
+        .def_readonly("num_heads", &TransformerConfig::num_heads)
+        .def_readonly("num_kv_heads", &TransformerConfig::num_kv_heads)
         .def_readonly("vocab_size", &TransformerConfig::vocab_size)
         .def_readonly("seq_len", &TransformerConfig::seq_len);
 

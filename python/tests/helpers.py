@@ -3,7 +3,7 @@ import torch
 
 import transformers_lite as tl
 
-# (dim, n_heads, n_kv_heads). Head sizes fall on both sides of the 16-wide AVX-512 vectors,
+# (embed_dim, num_heads, num_kv_heads). Head dimensions fall on both sides of the 16-wide AVX-512 vectors,
 # and the heads cover full, grouped and multi-query attention.
 HEAD_CONFIGS = [(8, 2, 2), (32, 2, 2), (36, 2, 1), (64, 4, 2), (48, 8, 1), (16, 1, 1)]
 

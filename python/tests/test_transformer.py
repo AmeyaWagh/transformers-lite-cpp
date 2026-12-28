@@ -9,9 +9,9 @@ from helpers import HEAD_CONFIGS, assert_close, load, randomize, weights_of
 VOCAB_SIZE, SEQ_LEN = 50, 40
 
 
-def make_config(dim=16, n_heads=2, n_kv_heads=1):
+def make_config(embed_dim=16, num_heads=2, num_kv_heads=1):
     return dict(
-        dim=dim, hidden_dim=2 * dim + 5, n_layers=3, n_heads=n_heads, n_kv_heads=n_kv_heads, vocab_size=VOCAB_SIZE, seq_len=SEQ_LEN
+        embed_dim=embed_dim, hidden_dim=2 * embed_dim + 5, num_layers=3, num_heads=num_heads, num_kv_heads=num_kv_heads, vocab_size=VOCAB_SIZE, seq_len=SEQ_LEN
     )
 
 
@@ -31,9 +31,9 @@ def check_sequence(actual, model, tokens):
         assert_close(actual.forward(token, pos), expected[pos], atol=1e-4)
 
 
-@pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
-def test_logits(dim, n_heads, n_kv_heads):
-    actual, model = make_model(dim=dim, n_heads=n_heads, n_kv_heads=n_kv_heads)
+@pytest.mark.parametrize("embed_dim,num_heads,num_kv_heads", HEAD_CONFIGS)
+def test_logits(embed_dim, num_heads, num_kv_heads):
+    actual, model = make_model(embed_dim=embed_dim, num_heads=num_heads, num_kv_heads=num_kv_heads)
     check_sequence(actual, model, random_tokens())
 
 
@@ -70,7 +70,7 @@ def test_branching_from_a_shared_prompt():
 
 def test_cache_from_another_model():
     actual, _ = make_model()
-    for other in [{"dim": 32}, {"n_layers": 2}, {"seq_len": 10}]:
+    for other in [{"embed_dim": 32}, {"num_layers": 2}, {"seq_len": 10}]:
         config = {**make_config(), **other}
         model = load(tl.Transformer(tl.TransformerConfig(**config)), weights_of(reference.Transformer(**config)))
         with pytest.raises(ValueError, match="cache"):
@@ -91,7 +91,7 @@ def test_skipping_positions():
         actual.forward(0, 2)
 
 
-@pytest.mark.parametrize("change", [{"dim": 0}, {"n_heads": 3}, {"n_kv_heads": 3}, {"dim": 6}, {"seq_len": -1}])
+@pytest.mark.parametrize("change", [{"embed_dim": 0}, {"num_heads": 3}, {"num_kv_heads": 3}, {"embed_dim": 6}, {"seq_len": -1}])
 def test_invalid_config(change):
     with pytest.raises(ValueError):
         tl.TransformerConfig(**{**make_config(), **change})

@@ -17,14 +17,38 @@ inline auto rowSize(const Shape &shape) -> size_t {
 
 template <class Device, typename T>
 struct MatMulExpr {
-    TensorView<T> x; // input  (..., n)
-    TensorView<T> w; // weight (m, n)
+    TensorView<T> input; // (..., inner)
+    TensorView<T> other; // (inner, cols)
 
-    [[nodiscard]] Shape outputShape() const { return x.shape().withLastDim(w.shape()[0]); }
+    [[nodiscard]] Shape outputShape() const { return input.shape().withLastDim(other.shape()[1]); }
 
     void evalInto(TensorView<T> &out) const {
-        const size_t in_dim = w.shape()[1];
-        Ops<Device, T>::matmul(out.data(), x.data(), w.data(), in_dim, w.shape()[0], x.size() / in_dim);
+        const size_t inner = other.shape()[0];
+        const size_t cols = other.shape()[1];
+        const size_t num_rows = input.size() / inner;
+        if (other.transpose(0, 1).isContiguous()) {
+            Ops<Device, T>::matmulByColumn(out.data(), input.data(), other.data(), inner, cols, num_rows);
+        } else {
+            Ops<Device, T>::matmulByRow(out.data(), input.data(), other.data(), inner, cols, num_rows);
+        }
+    }
+};
+
+// ── LinearExpr ────────────────────────────────────────────────────────────────
+
+// Uses the matmul kernel directly instead of going through matmul(input, weight.transpose(0, 1)), which was
+// measurably slower for single tokens.
+template <class Device, typename T>
+struct LinearExpr {
+    TensorView<T> input;  // (..., in_features)
+    TensorView<T> weight; // (out_features, in_features)
+
+    [[nodiscard]] Shape outputShape() const { return input.shape().withLastDim(weight.shape()[0]); }
+
+    void evalInto(TensorView<T> &out) const {
+        const size_t out_features = weight.shape()[0];
+        const size_t in_features = weight.shape()[1];
+        Ops<Device, T>::matmulByColumn(out.data(), input.data(), weight.data(), in_features, out_features, input.size() / in_features);
     }
 };
 
@@ -73,10 +97,10 @@ struct SiluExpr {
 
 template <class Device, typename T>
 struct RopeExpr {
-    TensorView<T> q;         // (..., seq, dim) or (dim,)
+    TensorView<T> q;         // (..., seq, embed_dim) or (embed_dim,)
     mutable TensorView<T> k; // (..., seq, kv_dim) or (kv_dim,), rotated in-place as a side effect
     int pos;                 // position of the first entry of each sequence
-    size_t head_size;
+    size_t head_dim;
 
     [[nodiscard]] Shape outputShape() const { return q.shape(); }
 
@@ -84,18 +108,18 @@ struct RopeExpr {
         if (out.data() != q.data()) {
             Device::copy(q.data(), out.data(), q.size()); // memory op stays on Device
         }
-        const size_t dim = rowSize(q.shape());
+        const size_t embed_dim = rowSize(q.shape());
         const size_t kv_dim = rowSize(k.shape());
-        const size_t num_rows = q.size() / dim;
+        const size_t num_rows = q.size() / embed_dim;
         const size_t seq = q.shape().numDims() < 2 ? 1 : q.shape()[q.shape().numDims() - 2];
         if (num_rows == 1) {
-            Ops<Device, T>::rope(out.data(), k.data(), pos, head_size, dim, kv_dim);
+            Ops<Device, T>::rope(out.data(), k.data(), pos, head_dim, embed_dim, kv_dim);
             return;
         }
         size_t row;
 #pragma omp parallel for private(row)
         for (row = 0; row < num_rows; ++row) {
-            Ops<Device, T>::rope(out.data() + (row * dim), k.data() + (row * kv_dim), pos + static_cast<int>(row % seq), head_size, dim, kv_dim);
+            Ops<Device, T>::rope(out.data() + (row * embed_dim), k.data() + (row * kv_dim), pos + static_cast<int>(row % seq), head_dim, embed_dim, kv_dim);
         }
     }
 };
@@ -104,10 +128,10 @@ struct RopeExpr {
 
 template <class Device, typename T>
 struct ScaledDotProductAttentionExpr {
-    TensorView<T> query;           // ([batch,] n_heads, n_queries, head_size)
-    TensorView<T> key;             // ([batch,] kv_heads, n_keys, head_size)
-    TensorView<T> value;           // ([batch,] kv_heads, n_keys, head_size)
-    mutable TensorView<T> att_buf; // (>= batch * n_heads, >= n_keys), scratch written during eval
+    TensorView<T> query;           // ([batch,] num_heads, n_queries, head_dim)
+    TensorView<T> key;             // ([batch,] num_kv_heads, n_keys, head_dim)
+    TensorView<T> value;           // ([batch,] num_kv_heads, n_keys, head_dim)
+    mutable TensorView<T> att_buf; // (>= batch * num_heads, >= n_keys), scratch written during eval
     bool is_causal;
     size_t past_keys;
 
@@ -119,60 +143,87 @@ struct ScaledDotProductAttentionExpr {
 
 // ── Factory functions ──────────────────────────────────────────────────────────
 
-/** @brief weights (m, n) times each row of x (..., n), giving (..., m). Like torch.nn.functional.linear(x, weights). */
+/**
+ * @brief Matrix product input @ other, like torch.matmul with a 2-D second argument.
+ *
+ * @param input (..., n), contiguous
+ * @param other (n, m), contiguous or the transpose of a contiguous matrix
+ * @return expression of shape (..., m)
+ * @throws std::invalid_argument if the shapes or memory layouts do not fit
+ */
 template <class Device, typename T>
-[[nodiscard]] auto matmul(const Tensor<Device, T> &x, const Tensor<Device, T> &weights) -> MatMulExpr<Device, T> {
-    if (weights.shape().numDims() != 2 || x.shape().isScalar() || rowSize(x.shape()) != weights.shape()[1]) {
-        throw std::invalid_argument("matmul: x must be (..., n) and weights (m, n)");
+[[nodiscard]] auto matmul(const Tensor<Device, T> &input, const Tensor<Device, T> &other) -> MatMulExpr<Device, T> {
+    if (other.shape().numDims() != 2 || input.shape().isScalar() || rowSize(input.shape()) != other.shape()[0]) {
+        throw std::invalid_argument("matmul: input must be (..., n) and other (n, m)");
     }
-    requireContiguous("matmul", x, weights);
-    return {TensorView<T>{x}, TensorView<T>{weights}};
+    if (!other.isContiguous() && !other.transpose(0, 1).isContiguous()) {
+        throw std::invalid_argument("matmul: other must be contiguous or the transpose of a contiguous matrix, make a packed copy with contiguous() first");
+    }
+    requireContiguous("matmul", input);
+    return {TensorView<T>{input}, TensorView<T>{other}};
 }
 
-/** @brief RMS normalization of each row of x (..., n), scaled by weight (n,). */
+/**
+ * @brief Linear transform, like torch.nn.functional.linear without bias. Same as matmul(input, weight.transpose(0, 1)).
+ *
+ * @param input (..., in_features), contiguous
+ * @param weight (out_features, in_features), contiguous, as in torch.nn.Linear
+ * @return expression of shape (..., out_features)
+ * @throws std::invalid_argument if the shapes or memory layouts do not fit
+ */
 template <class Device, typename T>
-[[nodiscard]] auto rmsNorm(const Tensor<Device, T> &x, const Tensor<Device, T> &weight) -> RMSNormExpr<Device, T> {
-    if (weight.shape().numDims() != 1 || x.shape().isScalar() || rowSize(x.shape()) != weight.size()) {
-        throw std::invalid_argument("rmsNorm: x must be (..., n) and weight (n,)");
+[[nodiscard]] auto linear(const Tensor<Device, T> &input, const Tensor<Device, T> &weight) -> LinearExpr<Device, T> {
+    if (weight.shape().numDims() != 2 || input.shape().isScalar() || rowSize(input.shape()) != weight.shape()[1]) {
+        throw std::invalid_argument("linear: input must be (..., in_features) and weight (out_features, in_features)");
     }
-    requireContiguous("rmsNorm", x, weight);
-    return {TensorView<T>{x}, TensorView<T>{weight}};
+    requireContiguous("linear", input, weight);
+    return {TensorView<T>{input}, TensorView<T>{weight}};
+}
+
+/** @brief RMS normalization of each row of input (..., n), scaled by weight (n,). */
+template <class Device, typename T>
+[[nodiscard]] auto rmsNorm(const Tensor<Device, T> &input, const Tensor<Device, T> &weight) -> RMSNormExpr<Device, T> {
+    if (weight.shape().numDims() != 1 || input.shape().isScalar() || rowSize(input.shape()) != weight.size()) {
+        throw std::invalid_argument("rmsNorm: input must be (..., n) and weight (n,)");
+    }
+    requireContiguous("rmsNorm", input, weight);
+    return {TensorView<T>{input}, TensorView<T>{weight}};
 }
 
 template <class Device, typename T>
-[[nodiscard]] auto silu(const Tensor<Device, T> &x) -> SiluExpr<Device, T> {
-    requireContiguous("silu", x);
-    return {TensorView<T>{x}};
+[[nodiscard]] auto silu(const Tensor<Device, T> &input) -> SiluExpr<Device, T> {
+    requireContiguous("silu", input);
+    return {TensorView<T>{input}};
 }
 
 /**
  * @brief Rotary position embedding. The result is the rotated query; keys are rotated in place.
  *
- * @param query (dim,) or (..., seq, dim), with all heads concatenated in dim
- * @param keys same shape, except that the last dimension may be smaller (fewer heads)
+ * @param query (embed_dim,) or (..., seq, embed_dim), with all heads concatenated in embed_dim
+ * @param key same shape, except that the last dimension may be smaller (fewer heads)
  * @param pos position of the first entry of each sequence
- * @param headSize size of one head
+ * @param headDim size of one head
  */
 template <class Device, typename T>
-[[nodiscard]] auto rope(const Tensor<Device, T> &query, Tensor<Device, T> &keys, int pos, size_t headSize) -> RopeExpr<Device, T> {
-    if (query.shape().isScalar() || query.shape().withLastDim(1) != keys.shape().withLastDim(1) || rowSize(keys.shape()) > rowSize(query.shape())) {
-        throw std::invalid_argument("rope: query and keys must have the same shape, except for a smaller last dimension of keys");
+[[nodiscard]] auto rope(const Tensor<Device, T> &query, Tensor<Device, T> &key, int pos, size_t headDim) -> RopeExpr<Device, T> {
+    if (query.shape().isScalar() || query.shape().withLastDim(1) != key.shape().withLastDim(1) || rowSize(key.shape()) > rowSize(query.shape())) {
+        throw std::invalid_argument("rope: query and key must have the same shape, except for a smaller last dimension of key");
     }
-    requireContiguous("rope", query, keys);
-    return {TensorView<T>{query}, TensorView<T>{keys}, pos, headSize};
+    requireContiguous("rope", query, key);
+    return {TensorView<T>{query}, TensorView<T>{key}, pos, headDim};
 }
 
 /**
- * @brief Scaled dot-product attention: softmax(query @ key^T / sqrt(head_size)) @ value, as in PyTorch.
+ * @brief Scaled dot-product attention: softmax(query @ key^T / sqrt(head_dim)) @ value, as in PyTorch.
  *
- * query, key and value may be strided views, such as transpose(0, 1) of a (seq, heads, head_size) tensor, as long
+ * query, key and value may be strided views, such as transpose(0, 1) of a (seq, heads, head_dim) tensor, as long
  * as their rows (last dimension) are contiguous. With fewer key/value heads than query heads, consecutive query
  * heads share one (grouped-query attention).
  *
- * @param query (n_heads, n_queries, head_size), or with a batch dimension in front
- * @param key (kv_heads, n_keys, head_size), where kv_heads divides n_heads; with the same batch dimension as query
+ * @param query (num_heads, n_queries, head_dim), or with a batch dimension in front
+ * @param key (num_kv_heads, n_keys, head_dim), where num_kv_heads divides num_heads; with the same batch dimension as query
  * @param value same shape as key
- * @param attBuf contiguous scratch of at least (batch * n_heads, n_keys); its contents afterwards are unspecified
+ * @param attBuf contiguous scratch of at least (batch * num_heads, n_keys); its contents afterwards are unspecified
  * @param isCausal let query i see only keys 0..pastKeys + i
  * @param pastKeys number of keys that come before the first query, e.g. those already in a KV cache; only used if isCausal
  * @return expression of the same shape as query
@@ -190,16 +241,17 @@ template <class Device, typename T>
     const Shape &q = query.shape();
     const Shape &k = key.shape();
     const size_t rank = q.numDims();
-    check((rank == 3 || rank == 4) && k.numDims() == rank, "query and key must both be (heads, seq, head_size) or (batch, heads, seq, head_size)");
+    check((rank == 3 || rank == 4) && k.numDims() == rank, "query and key must both be (heads, seq, head_dim) or (batch, heads, seq, head_dim)");
     check(value.shape() == k, "key and value must have the same shape");
     check(rank == 3 || q[0] == k[0], "query and key must have the same batch size");
-    check(q[rank - 1] == k[rank - 1], "query and key must have the same head size");
+    check(q[rank - 1] == k[rank - 1], "query and key must have the same head_dim");
     check(k[rank - 3] > 0 && q[rank - 3] % k[rank - 3] == 0, "the number of query heads must be a multiple of the number of key heads");
     check(k[rank - 2] > 0, "there must be at least one key");
     const auto rowsContiguous = [rank](const Shape &shape) { return shape[rank - 1] == 1 || shape.stride(rank - 1) == 1; };
     check(rowsContiguous(q) && rowsContiguous(k) && rowsContiguous(value.shape()), "rows (the last dimension) must be contiguous");
     const size_t heads = (rank == 4 ? q[0] : 1) * q[rank - 3];
-    check(attBuf.shape().numDims() == 2 && attBuf.shape()[0] >= heads && attBuf.shape()[1] >= k[rank - 2], "attBuf must be at least (batch * n_heads, n_keys)");
+    check(attBuf.shape().numDims() == 2 && attBuf.shape()[0] >= heads && attBuf.shape()[1] >= k[rank - 2],
+          "attBuf must be at least (batch * num_heads, n_keys)");
     requireContiguous("scaledDotProductAttention", attBuf);
     return {TensorView<T>{query}, TensorView<T>{key}, TensorView<T>{value}, TensorView<T>{attBuf}, isCausal, pastKeys};
 }

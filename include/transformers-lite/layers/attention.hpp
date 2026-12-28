@@ -33,17 +33,18 @@ class MultiheadAttention : public Module<Device, T> {
     /**
      * @brief Construct a layer that owns randomly initialized weights, see Linear.
      *
-     * @param dim transformer model dimension
-     * @param nHeads number of query heads
-     * @param kvHeads number of key/value heads; fewer than nHeads gives grouped-query attention
+     * @param embedDim transformer model dimension
+     * @param numHeads number of query heads
+     * @param numKvHeads number of key/value heads; fewer than numHeads gives grouped-query attention
      * @throws std::invalid_argument if the sizes do not divide evenly
      */
-    MultiheadAttention(size_t dim, size_t nHeads, size_t kvHeads)
-        : m_n_heads(nHeads), m_kv_heads(kvHeads), m_head_size(checkedHeadSize(dim, nHeads, kvHeads)), m_wq(dim, dim), m_wk(dim, kvHeads * m_head_size),
-          m_wv(dim, kvHeads * m_head_size), m_wo(dim, dim), m_att(Shape(nHeads, 0)), m_out(Shape(dim)) {}
+    MultiheadAttention(size_t embedDim, size_t numHeads, size_t numKvHeads)
+        : m_num_heads(numHeads), m_num_kv_heads(numKvHeads), m_head_dim(checkedHeadDim(embedDim, numHeads, numKvHeads)), m_wq(embedDim, embedDim),
+          m_wk(embedDim, numKvHeads * m_head_dim), m_wv(embedDim, numKvHeads * m_head_dim), m_wo(embedDim, embedDim), m_att(Shape(numHeads, 0)),
+          m_out(Shape(embedDim)) {}
 
     /** @brief Same, with one key/value head per query head. */
-    MultiheadAttention(size_t dim, size_t nHeads) : MultiheadAttention(dim, nHeads, nHeads) {}
+    MultiheadAttention(size_t embedDim, size_t numHeads) : MultiheadAttention(embedDim, numHeads, numHeads) {}
 
     /** @brief Views of all weights by name: "wq.weight", "wk.weight", "wv.weight" and "wo.weight". Valid while this layer exists. */
     [[nodiscard]] auto stateDict() const -> StateDict<T> override {
@@ -62,7 +63,7 @@ class MultiheadAttention : public Module<Device, T> {
      * self-attention, pass the same tensor as query, key and value. Each query sees the cached positions and those
      * of this call up to its own. Working buffers are only reallocated when a call needs larger ones.
      *
-     * @param query (dim,) for one position, (seq, dim) for consecutive ones, or (batch, seq, dim)
+     * @param query (embed_dim,) for one position, (seq, embed_dim) for consecutive ones, or (batch, seq, embed_dim)
      * @param key   same shape as query; projected and added to the cache
      * @param value same shape as query; projected and added to the cache
      * @param cache keys/values so far; positions pos..pos+seq-1 are written, 0..pos-1 must already be filled
@@ -79,29 +80,29 @@ class MultiheadAttention : public Module<Device, T> {
 
         const auto past = static_cast<size_t>(pos);
         const size_t length = past + seqLen(query.shape()); // positions in the cache, including the new ones
-        const Tensor queries(splitHeads(q, m_n_heads));
-        const Tensor keys(splitHeads(cache.keys, m_kv_heads).narrow(2, 0, length));
-        const Tensor values(splitHeads(cache.values, m_kv_heads).narrow(2, 0, length));
+        const Tensor queries(splitHeads(q, m_num_heads));
+        const Tensor keys(splitHeads(cache.keys, m_num_kv_heads).narrow(2, 0, length));
+        const Tensor values(splitHeads(cache.values, m_num_kv_heads).narrow(2, 0, length));
 
-        View out = splitHeads(m_out, m_n_heads); // writing the heads through this view concatenates them in m_out
+        View out = splitHeads(m_out, m_num_heads); // writing the heads through this view concatenates them in m_out
         scaledDotProductAttention(queries, keys, values, m_att, /*isCausal=*/true, past).evalInto(out);
         return m_wo.forward(m_out);
     }
 
     /** @brief Transformer model dimension. */
-    [[nodiscard]] auto dim() const -> size_t { return m_wq.inDim(); }
+    [[nodiscard]] auto embedDim() const -> size_t { return m_wq.inFeatures(); }
 
     /** @brief Key/value dimension per position, for creating a KVCache. */
-    [[nodiscard]] auto kvDim() const -> size_t { return m_kv_heads * m_head_size; }
+    [[nodiscard]] auto kvDim() const -> size_t { return m_num_kv_heads * m_head_dim; }
 
  private:
-    // A shape is (dim,), (seq, dim) or (batch, seq, dim).
+    // A shape is (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim).
     static auto batchSize(const Shape &shape) -> size_t { return shape.numDims() == 3 ? shape[0] : 1; }
     static auto seqLen(const Shape &shape) -> size_t { return shape.numDims() == 1 ? 1 : shape[shape.numDims() - 2]; }
 
-    /** @brief See (batch, seq, heads * head_size) as (batch, heads, seq, head_size), without copying. */
+    /** @brief See (batch, seq, heads * head_dim) as (batch, heads, seq, head_dim), without copying. */
     [[nodiscard]] auto splitHeads(const Tensor &x, size_t heads) const -> View {
-        return x.view(Shape(batchSize(x.shape()), seqLen(x.shape()), heads, m_head_size)).transpose(1, 2);
+        return x.view(Shape(batchSize(x.shape()), seqLen(x.shape()), heads, m_head_dim)).transpose(1, 2);
     }
 
     /** @brief Project key and value into the cache from position pos on. Applies RoPE to the new keys and to q. */
@@ -112,15 +113,15 @@ class MultiheadAttention : public Module<Device, T> {
             const Shape rows = key.shape().withLastDim(kvDim());
             Tensor k(View(cache.keys.slice(0, pos).data(), rows));
             Tensor v(View(cache.values.slice(0, pos).data(), rows));
-            k = matmul(key, m_wk.weight());
-            v = matmul(value, m_wv.weight());
-            q = rope(q, k, pos, m_head_size);
+            k = linear(key, m_wk.weight());
+            v = linear(value, m_wv.weight());
+            q = rope(q, k, pos, m_head_dim);
             return;
         }
 
         Tensor &k = m_wk.forward(key);
         const Tensor &v = m_wv.forward(value);
-        q = rope(q, k, pos, m_head_size);
+        q = rope(q, k, pos, m_head_dim);
         for (size_t b = 0; b < batch_size; ++b) {
             const View k_rows = k.slice(b);
             const View v_rows = v.slice(b);
@@ -131,7 +132,7 @@ class MultiheadAttention : public Module<Device, T> {
 
     /** @brief Make the working buffers fit this call. Only allocates if they grow. */
     void resizeBuffers(const Shape &queryShape, const KVCache &cache) {
-        const size_t heads = batchSize(queryShape) * m_n_heads;
+        const size_t heads = batchSize(queryShape) * m_num_heads;
         if (m_att.shape()[0] < heads || m_att.shape()[1] < cache.seqLen()) {
             m_att.reShape(Shape(std::max(m_att.shape()[0], heads), std::max(m_att.shape()[1], cache.seqLen())));
         }
@@ -143,8 +144,9 @@ class MultiheadAttention : public Module<Device, T> {
     void checkInputs(const Tensor &query, const Tensor &key, const Tensor &value, const KVCache &cache, int pos) const {
         const Shape &shape = query.shape();
         const size_t rank = shape.numDims();
-        if (rank < 1 || rank > 3 || shape[rank - 1] != dim() || key.shape() != shape || value.shape() != shape) {
-            throw std::invalid_argument("MultiheadAttention: query, key and value must have the same shape: (dim,), (seq, dim) or (batch, seq, dim)");
+        if (rank < 1 || rank > 3 || shape[rank - 1] != embedDim() || key.shape() != shape || value.shape() != shape) {
+            throw std::invalid_argument(
+                "MultiheadAttention: query, key and value must have the same shape: (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim)");
         }
         const Shape cache_shape(batchSize(shape), cache.seqLen(), kvDim());
         if (cache.keys.shape() != cache_shape || cache.values.shape() != cache_shape) {
@@ -157,26 +159,27 @@ class MultiheadAttention : public Module<Device, T> {
         }
     }
 
-    static auto checkedHeadSize(size_t dim, size_t nHeads, size_t kvHeads) -> size_t {
-        if (nHeads == 0 || kvHeads == 0 || dim % nHeads != 0 || nHeads % kvHeads != 0) {
-            throw std::invalid_argument("MultiheadAttention: dim (" + std::to_string(dim) + ") must be a multiple of nHeads (" + std::to_string(nHeads) +
-                                        "), and nHeads a multiple of kvHeads (" + std::to_string(kvHeads) + ")");
+    static auto checkedHeadDim(size_t embedDim, size_t numHeads, size_t numKvHeads) -> size_t {
+        if (numHeads == 0 || numKvHeads == 0 || embedDim % numHeads != 0 || numHeads % numKvHeads != 0) {
+            throw std::invalid_argument("MultiheadAttention: embedDim (" + std::to_string(embedDim) + ") must be a multiple of numHeads (" +
+                                        std::to_string(numHeads) + "), and numHeads a multiple of numKvHeads (" + std::to_string(numKvHeads) + ")");
         }
-        const size_t head_size = dim / nHeads;
-        if (head_size == 0 || head_size % 2 != 0) {
-            throw std::invalid_argument("MultiheadAttention: head size (dim / nHeads) must be positive and even for RoPE, got " + std::to_string(head_size));
+        const size_t head_dim = embedDim / numHeads;
+        if (head_dim == 0 || head_dim % 2 != 0) {
+            throw std::invalid_argument("MultiheadAttention: head dimension (embedDim / numHeads) must be positive and even for RoPE, got " +
+                                        std::to_string(head_dim));
         }
-        return head_size;
+        return head_dim;
     }
 
-    size_t m_n_heads;
-    size_t m_kv_heads;
-    size_t m_head_size;
-    Linear m_wq;  // dim -> n_heads * head_size
-    Linear m_wk;  // dim -> kv_dim
-    Linear m_wv;  // dim -> kv_dim
-    Linear m_wo;  // n_heads * head_size -> dim
-    Tensor m_att; // (batch * n_heads, seq_len) of the largest call so far, scratch
+    size_t m_num_heads;
+    size_t m_num_kv_heads;
+    size_t m_head_dim;
+    Linear m_wq;  // embed_dim -> num_heads * head_dim
+    Linear m_wk;  // embed_dim -> kv_dim
+    Linear m_wv;  // embed_dim -> kv_dim
+    Linear m_wo;  // num_heads * head_dim -> embed_dim
+    Tensor m_att; // (batch * num_heads, seq_len) of the largest call so far, scratch
     Tensor m_out; // same shape as the last query, concatenated heads
 };
 
