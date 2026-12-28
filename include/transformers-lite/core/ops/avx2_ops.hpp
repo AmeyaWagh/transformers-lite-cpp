@@ -237,5 +237,108 @@ inline void addScaledAVX2(float *out, const float *src, float scalar, size_t len
     }
 }
 
+/** @brief The sums of the 8 floats of each of four vectors. */
+inline __m128 sumEachAVX2(__m256 a, __m256 b, __m256 c, __m256 d) {
+    const __m256 sums = _mm256_hadd_ps(_mm256_hadd_ps(a, b), _mm256_hadd_ps(c, d));
+    return _mm_add_ps(_mm256_castps256_ps128(sums), _mm256_extractf128_ps(sums, 1));
+}
+
+/**
+ * @brief Dot products of one vector with each of count rows, which are stride apart: out[r] = dot(rows + r * stride, vec).
+ *
+ * Takes 4 rows at a time. That is faster mostly because the sums of short rows, such as the keys of one attention head, are
+ * added up together at the end. The results can differ from dotAVX2 in the last digits.
+ */
+inline void dotEachAVX2(float *out, const float *vec, const float *rows, size_t stride, size_t len, size_t count) {
+    size_t r = 0;
+    for (; r + 4 <= count; r += 4) {
+        const float *row = rows + (r * stride);
+        __m256 sums[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+        size_t i = 0;
+        for (; i + 8 <= len; i += 8) {
+            const __m256 x = _mm256_loadu_ps(vec + i);
+#pragma GCC unroll 4
+            for (size_t k = 0; k < 4; ++k) {
+                sums[k] = _mm256_fmadd_ps(x, _mm256_loadu_ps(row + (k * stride) + i), sums[k]);
+            }
+        }
+        if (i < len) {
+            const __m256i mask = firstAVX2(len - i);
+            const __m256 x = _mm256_maskload_ps(vec + i, mask);
+#pragma GCC unroll 4
+            for (size_t k = 0; k < 4; ++k) {
+                sums[k] = _mm256_fmadd_ps(x, _mm256_maskload_ps(row + (k * stride) + i, mask), sums[k]);
+            }
+        }
+        _mm_storeu_ps(out + r, sumEachAVX2(sums[0], sums[1], sums[2], sums[3]));
+    }
+    for (; r < count; ++r) {
+        out[r] = dotAVX2(rows + (r * stride), vec, len);
+    }
+}
+
+/** @brief weightedSumAVX2 for Vectors vectors of the output. mask selects the elements of the last one. */
+template <size_t Vectors>
+inline void weightedSumBlockAVX2(float *out, const float *weights, const float *rows, size_t stride, size_t count, __m256i mask) {
+    // Each output has 4 sums, for rows 0, 4, 8, ..., rows 1, 5, 9, ... and so on, so that the CPU doesn't have to wait for one sum.
+    __m256 sums[4][Vectors];
+#pragma GCC unroll 4
+    for (size_t k = 0; k < 4; ++k) {
+#pragma GCC unroll 4
+        for (size_t v = 0; v < Vectors; ++v) {
+            sums[k][v] = _mm256_setzero_ps();
+        }
+    }
+    const auto addRow = [&](size_t r, size_t k) {
+        const __m256 weight = _mm256_set1_ps(weights[r]);
+        const float *row = rows + (r * stride);
+#pragma GCC unroll 4
+        for (size_t v = 0; v + 1 < Vectors; ++v) {
+            sums[k][v] = _mm256_fmadd_ps(weight, _mm256_loadu_ps(row + (v * 8)), sums[k][v]);
+        }
+        constexpr size_t last = Vectors - 1;
+        sums[k][last] = _mm256_fmadd_ps(weight, _mm256_maskload_ps(row + (last * 8), mask), sums[k][last]);
+    };
+    size_t r = 0;
+    for (; r + 4 <= count; r += 4) {
+        addRow(r, 0);
+        addRow(r + 1, 1);
+        addRow(r + 2, 2);
+        addRow(r + 3, 3);
+    }
+    for (size_t k = 0; r < count; ++r, ++k) {
+        addRow(r, k);
+    }
+#pragma GCC unroll 4
+    for (size_t v = 0; v < Vectors; ++v) {
+        const __m256 total = _mm256_add_ps(_mm256_add_ps(sums[0][v], sums[1][v]), _mm256_add_ps(sums[2][v], sums[3][v]));
+        if (v + 1 < Vectors) {
+            _mm256_storeu_ps(out + (v * 8), total);
+        } else {
+            _mm256_maskstore_ps(out + (v * 8), mask, total);
+        }
+    }
+}
+
+/** @brief Sum of count rows, which are stride apart, each multiplied by its weight. Keeps the output in registers until the end. */
+inline void weightedSumAVX2(float *out, const float *weights, const float *rows, size_t stride, size_t len, size_t count) {
+    constexpr size_t block_len = 3 * 8; // with 4 sums per output, this fits in the registers
+    for (size_t i = 0; i < len; i += block_len) {
+        const size_t num_vectors = (std::min(len - i, block_len) + 7) / 8;
+        const __m256i mask = firstAVX2(len - i - ((num_vectors - 1) * 8));
+        switch (num_vectors) {
+        case 1:
+            weightedSumBlockAVX2<1>(out + i, weights, rows + i, stride, count, mask);
+            break;
+        case 2:
+            weightedSumBlockAVX2<2>(out + i, weights, rows + i, stride, count, mask);
+            break;
+        default:
+            weightedSumBlockAVX2<3>(out + i, weights, rows + i, stride, count, mask);
+            break;
+        }
+    }
+}
+
 } // namespace transformers_lite
 #endif // __AVX2__ && __FMA__

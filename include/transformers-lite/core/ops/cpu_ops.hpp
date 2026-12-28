@@ -107,6 +107,33 @@ struct Ops<CPU, T> {
         }
     }
 
+    /** @brief Dot products of vec with each of count rows, which are stride apart: out[r] = dot(rows + r * stride, vec). */
+    static void dotEach(T *out, const T *vec, const T *rows, size_t stride, size_t len, size_t count) {
+        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
+            dotEachAVX512(out, vec, rows, stride, len, count);
+        } else if constexpr (kCPUAccelerator == CPUAccelerator::AVX2 && std::is_same_v<T, float>) {
+            dotEachAVX2(out, vec, rows, stride, len, count);
+        } else {
+            for (size_t r = 0; r < count; ++r) {
+                out[r] = dot(rows + (r * stride), vec, len);
+            }
+        }
+    }
+
+    /** @brief Sum of count rows, which are stride apart, each multiplied by its weight. */
+    static void weightedSum(T *out, const T *weights, const T *rows, size_t stride, size_t len, size_t count) {
+        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
+            weightedSumAVX512(out, weights, rows, stride, len, count);
+        } else if constexpr (kCPUAccelerator == CPUAccelerator::AVX2 && std::is_same_v<T, float>) {
+            weightedSumAVX2(out, weights, rows, stride, len, count);
+        } else {
+            std::fill_n(out, len, T(0));
+            for (size_t r = 0; r < count; ++r) {
+                addScaled(out, rows + (r * stride), weights[r], len);
+            }
+        }
+    }
+
     // Both compute out (numRows, cols) = input (numRows, inner) @ other (inner, cols). They give the same result, and
     // differ in how other is stored.
 
@@ -260,15 +287,10 @@ struct Ops<CPU, T> {
                 T *out_row = out_h + (q * out_stride);
                 const size_t visible = isCausal ? std::min(pastKeys + q + 1, n_keys) : n_keys;
 
-                for (size_t t = 0; t < visible; t++) {
-                    att[t] = dot(query_row, key_h + (t * key_stride), head_dim) * scale;
-                }
+                dotEach(att, query_row, key_h, key_stride, head_dim, visible);
+                Ops::scale(att, att, scale, visible);
                 softmax(att, visible);
-
-                std::fill_n(out_row, head_dim, T(0));
-                for (size_t t = 0; t < visible; t++) {
-                    addScaled(out_row, value_h + (t * value_stride), att[t], head_dim);
-                }
+                weightedSum(out_row, att, value_h, value_stride, head_dim, visible);
             }
         }
     }

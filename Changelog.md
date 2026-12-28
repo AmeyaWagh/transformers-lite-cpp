@@ -12,6 +12,7 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 
 - With AVX-512, `linear` on 6 or more rows is up to 2.7x faster, which makes a 128-token prompt about twice as fast. Results are identical.
 - Without AVX-512, `linear` is about 6x faster with GCC, because the compiler can now use SIMD in dot products. Results change in the last digits.
+- With AVX2 or AVX-512, `scaledDotProductAttention` is 1.6 to 2.8x faster on prompts. Results change in the last digits.
 
 ## 0.2.0 (unreleased)
 
