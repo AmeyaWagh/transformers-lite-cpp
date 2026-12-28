@@ -31,6 +31,7 @@ Consequences of this constraint:
 - Do not introduce `.cpp` source files for library code.
 - Do not split declarations into `.hpp` and definitions into `.cpp` (or `.ipp` without a good reason).
 - Optional backends (CUDA, AVX2, AVX-512) are gated with `#ifdef` so a CPU-only user never pulls in backend-specific headers.
+- Choose kernels at compile time only, from the compiler's flags (see `CPUKernels<T>`). Do not add run-time dispatch, such as CPU detection, function pointers or virtual calls to select a kernel. Users compile the library for their own CPU, so switching at run time would only add binary size, compile time and compiler-specific code.
 
 ## Architecture
 
