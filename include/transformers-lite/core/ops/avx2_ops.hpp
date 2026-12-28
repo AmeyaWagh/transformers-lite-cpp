@@ -1,0 +1,241 @@
+#pragma once
+
+#if defined(__AVX2__) && defined(__FMA__)
+#include <algorithm>
+#include <cstddef>
+#include <immintrin.h>
+
+namespace transformers_lite {
+
+// Only the kernels that a compiler doesn't already generate well from a plain loop. As in avx512_ops.hpp, those that
+// multiply and add handle the end of an array with a mask, so that every element is computed in the same way.
+
+/** @brief Mask that selects the first min(count, 8) floats of a vector, for the end of an array. */
+inline __m256i firstAVX2(size_t count) {
+    return _mm256_cmpgt_epi32(_mm256_set1_epi32(static_cast<int>(std::min<size_t>(count, 8))), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+}
+
+/** @brief Sum of the 8 floats of a vector. */
+inline float sumAVX2(__m256 x) {
+    __m128 sum = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    return _mm_cvtss_f32(_mm_add_ss(sum, _mm_movehdup_ps(sum)));
+}
+
+/** @brief Dot product of two float arrays using AVX2, with one sum for the first 8 and one for the last 8 of every 16 floats. */
+inline float dotAVX2(const float *lhs, const float *rhs, size_t len) {
+    __m256 first = _mm256_setzero_ps();
+    __m256 last = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        first = _mm256_fmadd_ps(_mm256_loadu_ps(lhs + i), _mm256_loadu_ps(rhs + i), first);
+        last = _mm256_fmadd_ps(_mm256_loadu_ps(lhs + i + 8), _mm256_loadu_ps(rhs + i + 8), last);
+    }
+    if (i < len) {
+        const __m256i mask = firstAVX2(len - i);
+        first = _mm256_fmadd_ps(_mm256_maskload_ps(lhs + i, mask), _mm256_maskload_ps(rhs + i, mask), first);
+    }
+    if (i + 8 < len) {
+        const __m256i mask = firstAVX2(len - i - 8);
+        last = _mm256_fmadd_ps(_mm256_maskload_ps(lhs + i + 8, mask), _mm256_maskload_ps(rhs + i + 8, mask), last);
+    }
+    return sumAVX2(_mm256_add_ps(first, last));
+}
+
+/**
+ * @brief One of the two sums in dotAVX2, for each of Rows input rows with each of Cols columns of other.
+ *
+ * @param sums the results, Rows * Cols vectors
+ * @param begin 0 for the first 8 of every 16 floats, 8 for the last 8
+ * @param prefetchNext start loading the next Cols columns from memory, because the CPU doesn't predict this access pattern well
+ */
+template <size_t Rows, size_t Cols>
+inline void sumBlockAVX2(__m256 *sums, const float *input, const float *other, size_t inner, size_t begin, bool prefetchNext) {
+    __m256 block[Rows][Cols]; // a local copy, so that the compiler keeps the sums in registers
+#pragma GCC unroll 8
+    for (size_t r = 0; r < Rows; ++r) {
+#pragma GCC unroll 8
+        for (size_t c = 0; c < Cols; ++c) {
+            block[r][c] = _mm256_setzero_ps();
+        }
+    }
+
+    // Add the products of the next 8 values to each sum. load reads them, given a pointer to the start of a row or column.
+    const auto addProducts = [&](auto load) {
+        __m256 columns[Cols];
+#pragma GCC unroll 8
+        for (size_t c = 0; c < Cols; ++c) {
+            columns[c] = load(other + (c * inner));
+        }
+#pragma GCC unroll 8
+        for (size_t r = 0; r < Rows; ++r) {
+            const __m256 row = load(input + (r * inner));
+#pragma GCC unroll 8
+            for (size_t c = 0; c < Cols; ++c) {
+                block[r][c] = _mm256_fmadd_ps(columns[c], row, block[r][c]);
+            }
+        }
+    };
+    size_t i = begin;
+    for (; i + 8 <= inner; i += 16) {
+        if (prefetchNext) {
+#pragma GCC unroll 8
+            for (size_t c = Cols; c < 2 * Cols; ++c) {
+                _mm_prefetch(reinterpret_cast<const char *>(other + (c * inner) + i), _MM_HINT_T0);
+            }
+        }
+        addProducts([i](const float *start) { return _mm256_loadu_ps(start + i); });
+    }
+    if (i < inner) {
+        const __m256i mask = firstAVX2(inner - i);
+        addProducts([i, mask](const float *start) { return _mm256_maskload_ps(start + i, mask); });
+    }
+
+#pragma GCC unroll 8
+    for (size_t r = 0; r < Rows; ++r) {
+#pragma GCC unroll 8
+        for (size_t c = 0; c < Cols; ++c) {
+            _mm256_storeu_ps(reinterpret_cast<float *>(sums + (r * Cols) + c), block[r][c]);
+        }
+    }
+}
+
+/**
+ * @brief Dot products of each of Rows input rows with each of Cols columns of other, computed together.
+ *
+ * It is faster than one at a time for the reason given at dotBlockAVX512. dotAVX2 has two sums, but there are too few
+ * registers for two per product, so this goes over the block twice. The results are identical to those of dotAVX2.
+ *
+ * @param out Rows rows, outStride apart
+ * @param input Rows rows of inner values
+ * @param other Cols columns of inner values, stored one after another
+ */
+template <size_t Rows, size_t Cols>
+inline void dotBlockAVX2(float *out, size_t outStride, const float *input, const float *other, size_t inner, bool prefetchNext) {
+    __m256 first[Rows * Cols];
+    __m256 last[Rows * Cols];
+    sumBlockAVX2<Rows, Cols>(first, input, other, inner, 0, prefetchNext);
+    sumBlockAVX2<Rows, Cols>(last, input, other, inner, 8, /*prefetchNext=*/false);
+    for (size_t r = 0; r < Rows; ++r) {
+        for (size_t c = 0; c < Cols; ++c) {
+            out[(r * outStride) + c] = sumAVX2(_mm256_add_ps(first[(r * Cols) + c], last[(r * Cols) + c]));
+        }
+    }
+}
+
+/** @brief Dot products of all input rows with Cols columns of other: blocks of Rows rows, then one smaller block for the rest. */
+template <size_t Rows, size_t Cols>
+inline void dotRowsAVX2(float *out, size_t outStride, const float *input, const float *other, size_t inner, size_t numRows, bool prefetchNext) {
+    size_t r = 0;
+    for (; r + Rows <= numRows; r += Rows) {
+        dotBlockAVX2<Rows, Cols>(out + (r * outStride), outStride, input + (r * inner), other, inner, prefetchNext && r == 0);
+    }
+    if constexpr (Rows > 1) {
+        dotRowsAVX2<Rows - 1, Cols>(out + (r * outStride), outStride, input + (r * inner), other, inner, numRows - r, prefetchNext && r == 0);
+    }
+}
+
+/**
+ * @brief Ops::matmulByColumn for several input rows, in blocks of 4 rows by 3 columns.
+ *
+ * The 12 sums, 3 columns and a row fit in the 16 AVX2 registers. With only a few rows, most of the time goes to loading
+ * other from memory, and it is faster to read one column at a time.
+ */
+inline void matmulByColumnAVX2(float *out, const float *input, const float *other, size_t inner, size_t cols, size_t numRows) {
+    constexpr size_t block_rows = 4;
+    constexpr size_t block_cols = 3;
+    constexpr size_t min_rows = 6;
+    const size_t num_blocks = (cols + block_cols - 1) / block_cols;
+    size_t b;
+#pragma omp parallel for private(b)
+    for (b = 0; b < num_blocks; b++) {
+        const size_t begin = b * block_cols;
+        const size_t end = std::min(begin + block_cols, cols);
+        if (numRows >= min_rows && end - begin == block_cols) {
+            dotRowsAVX2<block_rows, block_cols>(out + begin, cols, input, other + (begin * inner), inner, numRows, /*prefetchNext=*/true);
+            continue;
+        }
+        for (size_t c = begin; c < end; ++c) {
+            for (size_t r = 0; r < numRows; ++r) {
+                out[(r * cols) + c] = dotAVX2(other + (c * inner), input + (r * inner), inner);
+            }
+        }
+    }
+}
+
+/** @brief e^x for 8 floats, computed like expAVX512 and equally accurate. */
+inline __m256 expAVX2(__m256 x) {
+    // Beyond these limits the result is infinity or 0 anyway. With x as the second operand, NaN stays NaN.
+    x = _mm256_min_ps(_mm256_set1_ps(89.0F), _mm256_max_ps(_mm256_set1_ps(-104.0F), x));
+
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504F)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    // ln(2) is subtracted in two parts, to keep the digits that a single float would lose.
+    __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375F), x);
+    r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4F), r);
+
+    __m256 poly = _mm256_set1_ps(1.9875691500e-4F);
+    for (const float coefficient : {1.3981999507e-3F, 8.3334519073e-3F, 4.1665795894e-2F, 1.6666665459e-1F, 5.0000001201e-1F, 1.0F, 1.0F}) {
+        poly = _mm256_fmadd_ps(poly, r, _mm256_set1_ps(coefficient));
+    }
+
+    // poly * 2^n in two steps, because 2^n itself can be too large or too small for a float.
+    const auto powerOf2 = [](__m256i exponent) { return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(exponent, _mm256_set1_epi32(127)), 23)); };
+    const __m256i exponent = _mm256_cvtps_epi32(n);
+    const __m256i half = _mm256_srai_epi32(exponent, 1);
+    return _mm256_mul_ps(_mm256_mul_ps(poly, powerOf2(half)), powerOf2(_mm256_sub_epi32(exponent, half)));
+}
+
+/** @brief SiLU: out[i] = src[i] / (1 + exp(-src[i])), using AVX2. */
+inline void siluAVX2(float *out, const float *src, size_t len) {
+    const auto silu = [](__m256 x) {
+        const __m256 exp_neg = expAVX2(_mm256_sub_ps(_mm256_setzero_ps(), x));
+        return _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0F), exp_neg));
+    };
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        _mm256_storeu_ps(out + i, silu(_mm256_loadu_ps(src + i)));
+    }
+    if (i < len) {
+        const __m256i mask = firstAVX2(len - i);
+        _mm256_maskstore_ps(out + i, mask, silu(_mm256_maskload_ps(src + i, mask)));
+    }
+}
+
+/** @brief In-place softmax over the first len elements of data using AVX2. */
+inline void softmaxAVX2(float *data, size_t len) {
+    const __m256 max_val = _mm256_set1_ps(*std::max_element(data, data + len));
+    __m256 sums = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        const __m256 val = expAVX2(_mm256_sub_ps(_mm256_loadu_ps(data + i), max_val));
+        _mm256_storeu_ps(data + i, val);
+        sums = _mm256_add_ps(sums, val);
+    }
+    if (i < len) {
+        const __m256i mask = firstAVX2(len - i);
+        const __m256 val = expAVX2(_mm256_sub_ps(_mm256_maskload_ps(data + i, mask), max_val));
+        _mm256_maskstore_ps(data + i, mask, val);
+        sums = _mm256_add_ps(sums, _mm256_and_ps(val, _mm256_castsi256_ps(mask)));
+    }
+
+    const float scale = 1.0F / sumAVX2(sums);
+    for (i = 0; i < len; ++i) {
+        data[i] *= scale;
+    }
+}
+
+/** @brief Scaled accumulate: out[i] += src[i] * scalar, using AVX2. */
+inline void addScaledAVX2(float *out, const float *src, float scalar, size_t len) {
+    const __m256 scale = _mm256_set1_ps(scalar);
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        _mm256_storeu_ps(out + i, _mm256_fmadd_ps(scale, _mm256_loadu_ps(src + i), _mm256_loadu_ps(out + i)));
+    }
+    if (i < len) {
+        const __m256i mask = firstAVX2(len - i);
+        _mm256_maskstore_ps(out + i, mask, _mm256_fmadd_ps(scale, _mm256_maskload_ps(src + i, mask), _mm256_maskload_ps(out + i, mask)));
+    }
+}
+
+} // namespace transformers_lite
+#endif // __AVX2__ && __FMA__

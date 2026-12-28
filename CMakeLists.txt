@@ -14,6 +14,7 @@ option(BUILD_TESTS "Build unit tests" OFF)
 option(BUILD_PYTHON "Build Python bindings (fetches pybind11)" OFF)
 option(ENABLE_ASAN "Enable AddressSanitizer" ON)
 option(ENABLE_CUDA "Enable CUDA compute backend" OFF)
+option(ENABLE_AVX2 "Enable AVX2 compute backend" OFF)
 option(ENABLE_AVX512 "Enable AVX-512 compute backend" OFF)
 
 find_package(OpenMP)
@@ -40,6 +41,10 @@ if(ENABLE_CUDA)
     find_package(CUDAToolkit REQUIRED)
     target_compile_definitions(transformers_lite INTERFACE TRANSFORMERS_CUDA_ENABLED)
     target_link_libraries(transformers_lite INTERFACE CUDA::cudart)
+endif()
+
+if(ENABLE_AVX2)
+    target_compile_options(transformers_lite INTERFACE -mavx2 -mfma)
 endif()
 
 if(ENABLE_AVX512)
