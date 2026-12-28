@@ -9,10 +9,12 @@
 namespace transformers_lite {
 
 /** @brief CPU SIMD accelerators, auto-detected at compile time. */
-enum class CPUAccelerator { NONE, AVX512 };
+enum class CPUAccelerator { NONE, AVX2, AVX512 };
 
 #if defined(__AVX512F__)
 inline constexpr CPUAccelerator kCPUAccelerator = CPUAccelerator::AVX512;
+#elif defined(__AVX2__) && defined(__FMA__)
+inline constexpr CPUAccelerator kCPUAccelerator = CPUAccelerator::AVX2;
 #else
 inline constexpr CPUAccelerator kCPUAccelerator = CPUAccelerator::NONE;
 #endif

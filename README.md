@@ -39,7 +39,8 @@ cd build && ctest --output-on-failure
 | `BUILD_TESTS` | `OFF` | Build the C++ tests (fetches GoogleTest) |
 | `BUILD_PYTHON` | `OFF` | Build the Python bindings (fetches pybind11); requires `ENABLE_ASAN=OFF` |
 | `ENABLE_ASAN` | `ON` | Build this project's targets with AddressSanitizer |
-| `ENABLE_AVX512` | `OFF` | Use the [AVX-512 kernels](#avx-512); the CPU must support AVX-512F |
+| `ENABLE_AVX2` | `OFF` | Use the [AVX2 kernels](#avx2-and-avx-512); the CPU must support AVX2 and FMA |
+| `ENABLE_AVX512` | `OFF` | Use the [AVX-512 kernels](#avx2-and-avx-512) instead; the CPU must support AVX-512F |
 | `ENABLE_CUDA` | `OFF` | CUDA backend, not implemented yet |
 
 ## Python bindings (optional)
@@ -56,7 +57,7 @@ uv build          # write a wheel and source archive to dist/
 
 The wheel only works with the Python version and platform it was built on, and links against the system's OpenMP runtime, so it isn't suitable for PyPI as is.
 
-To test the AVX-512 kernels, pass the option to `uv run` itself, since a plain `uv run` rebuilds without it:
+To test the AVX-512 (or AVX2) kernels, pass the option to `uv run` itself, since a plain `uv run` rebuilds without it:
 
 ```bash
 uv run -C cmake.define.ENABLE_AVX512=ON pytest
@@ -248,9 +249,11 @@ Tensor<CPU, float> x = normalTensor<CPU, float>(Shape(5, 16)); // (seq, embed_di
 attention.forward(x, x, x, cache, 0);                         // (5, 16), positions 0 to 4
 ```
 
-### AVX-512
+### AVX2 and AVX-512
 
-Build with `-DENABLE_AVX512=ON`, or compile your own project with `-mavx512f`. It applies to `float` tensors and covers every op except `rope`, which runs as plain C++. Results can differ from the plain kernels in the last digits. Compile with optimizations (`-O3`, or `-DCMAKE_BUILD_TYPE=Release`) and OpenMP (`-fopenmp`) for the best speed.
+The default build runs on any CPU, but is several times slower on prompts. Most x86 CPUs since about 2013 have AVX2: build with `-DENABLE_AVX2=ON`, or compile your own project with `-mavx2 -mfma`. If the CPU has AVX-512, use `-DENABLE_AVX512=ON` or `-mavx512f` instead. A program built this way crashes on CPUs without these instructions.
+
+The kernels apply to `float` tensors. `rope` always runs as plain C++, and simple ops such as `add` have no AVX2 kernel, because the compiler generates good code for them. Results can differ between the builds in the last digits. Compile with optimizations (`-O3`, or `-DCMAKE_BUILD_TYPE=Release`) and OpenMP (`-fopenmp`) for the best speed.
 
 ## Benchmark against PyTorch
 
@@ -259,7 +262,7 @@ uv run python benchmarks/benchmark.py
 uv run python benchmarks/benchmark.py --help   # model size, prompt length, threads, ...
 ```
 
-This compares the latency of the C++ ops, `FeedForward` and a whole `Transformer` with PyTorch in eager mode. The C++ code is compiled and timed as a separate program, so the Python bindings aren't involved. It uses `g++` (set `CXX` for another compiler, which needs OpenMP), and AVX-512 if the CPU has it. Both models get the same weights and number of threads, and the script stops if their logits differ. `--no-avx512` turns AVX-512 off on both sides.
+This compares the latency of the C++ ops, `FeedForward` and a whole `Transformer` with PyTorch in eager mode. The C++ code is compiled and timed as a separate program, so the Python bindings aren't involved. It uses `g++` (set `CXX` for another compiler, which needs OpenMP), and AVX-512 or AVX2 if the CPU has it. Both models get the same weights and number of threads, and the script stops if their logits differ. `--no-avx512` limits both sides to AVX2, and `--no-simd-flags` compiles the C++ code like the default build.
 
 The MFU columns (model FLOPs utilization) show the share of the CPU's peak FLOP/s, measured on the same threads, that goes into the matrix products the model needs. They are the same FLOP counts and peak for both libraries. A single token has a low MFU even with fast code if the weights don't fit in the cache, because the cores wait for memory.
 
@@ -383,10 +386,10 @@ If your layer has a weight of its own, store it as a `Tensor` member and add it 
 
 `forward` returns a reference to a buffer that the next call overwrites. Copy the result if you need to keep it. For a layer with a key/value cache, see [`attention.hpp`](include/transformers-lite/layers/attention.hpp).
 
-### An op with its own AVX-512 kernel
+### An op with its own SIMD kernel
 
 If the compiler's own optimization of `evalInto` isn't fast enough, add a kernel to the library, as the built-in ops do:
 
 1. Add the method to `Ops<CPU, T>` in `include/transformers-lite/core/ops/cpu_ops.hpp`.
-2. Add an AVX-512 implementation in `include/transformers-lite/core/ops/avx512_ops.hpp` under `#ifdef __AVX512F__`, then dispatch with `if constexpr` inside the `Ops<CPU, T>` method. `expAVX512` there computes `exp` for 16 floats at once.
+2. Add an AVX-512 implementation in `include/transformers-lite/core/ops/avx512_ops.hpp` under `#ifdef __AVX512F__`, then dispatch with `if constexpr` inside the `Ops<CPU, T>` method. `expAVX512` there computes `exp` for 16 floats at once. `avx2_ops.hpp` is the same for AVX2.
 3. Give your struct a `Device` template parameter as well, and call `Ops<Device, T>::yourMethod(...)` from `evalInto`.

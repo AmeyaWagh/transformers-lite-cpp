@@ -4,6 +4,10 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 
 ## Unreleased
 
+### Added
+
+- AVX2 kernels for `linear`, attention, `silu` and `softmax`. Turn them on with `-DENABLE_AVX2=ON`, or `-mavx2 -mfma` in your own project.
+
 ### Changed
 
 - With AVX-512, `linear` on 6 or more rows is up to 2.7x faster, which makes a 128-token prompt about twice as fast. Results are identical.

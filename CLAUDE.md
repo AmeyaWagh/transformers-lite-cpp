@@ -30,7 +30,7 @@ This library is intentionally modelled after **Eigen**: it is **header-only**. T
 Consequences of this constraint:
 - Do not introduce `.cpp` source files for library code.
 - Do not split declarations into `.hpp` and definitions into `.cpp` (or `.ipp` without a good reason).
-- Optional backends (CUDA, AVX-512) are gated with `#ifdef` so a CPU-only user never pulls in backend-specific headers.
+- Optional backends (CUDA, AVX2, AVX-512) are gated with `#ifdef` so a CPU-only user never pulls in backend-specific headers.
 
 ## Architecture
 
@@ -54,7 +54,7 @@ This is a **header-only C++20 library** (`namespace transformers_lite`) for tran
 
 - **`linear` vs `matmul`**: As in PyTorch, `matmul(input, other)` is `input @ other` and `linear(input, weight)` is `input @ weight^T`, for weights stored as `(out_features, in_features)`. `linear` calls the kernel `Ops::matmulByColumn` directly, because going through the `matmul` op was measurably slower for single tokens.
 - **`Tensor<Device, T>` vs `TensorView<T>`**: `Tensor` owns memory (via `Memory<Device,T>`); `TensorView` is a non-owning pointer+shape pair. Ops take `TensorView&` so they work on slices of larger tensors without copies.
-- **Backend template parameter**: `Device` is an ordinary struct such as `CPU`, with an `Allocator<T>` and `fill`, `copy` and `get` functions. Only `CPU` is implemented; AVX-512 is chosen inside its ops at compile time. All ops are currently CPU-only.
+- **Backend template parameter**: `Device` is an ordinary struct such as `CPU`, with an `Allocator<T>` and `fill`, `copy` and `get` functions. Only `CPU` is implemented; AVX2 or AVX-512 is chosen inside its ops at compile time (`kCPUAccelerator`). All ops are currently CPU-only.
 - **`Shape` and strides**: Dimensions and strides are stored inline (at most `Shape::kMaxDims` = 8), so copying a `Shape` never allocates. `shape(i, j)` returns the memory offset of an element; `shape.slice(i)` and `shape.offset(i)` give the shape and element offset of a sub-tensor. `==` compares dimensions only.
 - **Strided views**: `transpose`, `narrow` and `slice` return views that may not be contiguous. Kernels read raw pointers and ignore strides, so every op must call `requireContiguous` on its inputs. The exceptions are `scaledDotProductAttention`, which follows strides and only needs contiguous rows (last dimension), and the second argument of `matmul`, which may also be the transpose of a contiguous matrix. `operator()` and `operator[]` follow strides. Copying a `Tensor`, or calling `contiguous()`, gives a packed copy.
 - **KV cache**: Layers hold no sequence state. The caller owns a `KVCache` (`keys` and `values`, each `(batch, seq_len, kv_dim)`) and passes it to `MultiheadAttention::forward(query, key, value, cache, pos)` and `TransformerBlock::forward`, so one set of weights can serve several sequences. `Transformer::makeCache(batchSize = 1)` returns one per layer; `Transformer::forward(tokens, pos)` uses a cache owned by the model. Layers still reuse working buffers, so an instance is not thread-safe. Cached keys already have RoPE applied. A single sequence is computed directly in the cache; a batch is computed in a buffer and then copied in.

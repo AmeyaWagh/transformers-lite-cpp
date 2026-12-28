@@ -9,6 +9,8 @@
 
 #ifdef __AVX512F__
 #include "avx512_ops.hpp"
+#elif defined(__AVX2__) && defined(__FMA__)
+#include "avx2_ops.hpp"
 #endif
 
 namespace transformers_lite {
@@ -68,6 +70,8 @@ struct Ops<CPU, T> {
     [[nodiscard]] static T dot(const T *lhs, const T *rhs, size_t len) {
         if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
             return static_cast<T>(dotAVX512(lhs, rhs, len));
+        } else if constexpr (kCPUAccelerator == CPUAccelerator::AVX2 && std::is_same_v<T, float>) {
+            return static_cast<T>(dotAVX2(lhs, rhs, len));
         } else {
             // The compiler may not reorder floating-point additions, so with a single sum it can't use SIMD. With several, it
             // can add to all of them at once. The order is the same in every build, whichever SIMD instructions it has.
@@ -94,6 +98,8 @@ struct Ops<CPU, T> {
     static void addScaled(T *out, const T *src, T scalar, size_t len) {
         if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
             addScaledAVX512(out, src, scalar, len);
+        } else if constexpr (kCPUAccelerator == CPUAccelerator::AVX2 && std::is_same_v<T, float>) {
+            addScaledAVX2(out, src, scalar, len);
         } else {
             for (size_t i = 0; i < len; ++i) {
                 out[i] += src[i] * scalar;
@@ -109,6 +115,11 @@ struct Ops<CPU, T> {
         if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
             if (numRows > 1) {
                 matmulByColumnAVX512(out, input, other, inner, cols, numRows);
+                return;
+            }
+        } else if constexpr (kCPUAccelerator == CPUAccelerator::AVX2 && std::is_same_v<T, float>) {
+            if (numRows > 1) {
+                matmulByColumnAVX2(out, input, other, inner, cols, numRows);
                 return;
             }
         }
@@ -145,6 +156,8 @@ struct Ops<CPU, T> {
     static void silu(T *out, const T *src, size_t len) {
         if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
             siluAVX512(out, src, len);
+        } else if constexpr (kCPUAccelerator == CPUAccelerator::AVX2 && std::is_same_v<T, float>) {
+            siluAVX2(out, src, len);
         } else {
             for (size_t i = 0; i < len; ++i) {
                 T val = src[i];
@@ -153,9 +166,9 @@ struct Ops<CPU, T> {
         }
     }
 
-    /** @brief a * b + c. Always fused in AVX-512 builds, so that the result doesn't depend on what the compiler chooses, see avx512_ops.hpp. */
+    /** @brief a * b + c. Always fused in builds with AVX2 or AVX-512, so that the result doesn't depend on what the compiler chooses, see avx512_ops.hpp. */
     [[nodiscard]] static T mulAdd(T a, T b, T c) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512) {
+        if constexpr (kCPUAccelerator != CPUAccelerator::NONE) {
             return std::fma(a, b, c);
         } else {
             return (a * b) + c;
@@ -186,6 +199,8 @@ struct Ops<CPU, T> {
     static void softmax(T *data, size_t len) {
         if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
             softmaxAVX512(data, len);
+        } else if constexpr (kCPUAccelerator == CPUAccelerator::AVX2 && std::is_same_v<T, float>) {
+            softmaxAVX2(data, len);
         } else {
             T max_val = data[0];
             for (size_t i = 1; i < len; ++i) {

@@ -8,6 +8,12 @@ if(ENABLE_CUDA)
     add_test(NAME test_ops_cuda COMMAND test_ops_cuda)
 endif()
 
+if(ENABLE_AVX2 AND NOT ENABLE_AVX512)
+    add_executable(test_ops_avx2 test_ops_avx2.cpp)
+    target_link_libraries(test_ops_avx2 PRIVATE transformers_lite GTest::gtest_main)
+    add_test(NAME test_ops_avx2 COMMAND test_ops_avx2)
+endif()
+
 if(ENABLE_AVX512)
     add_executable(test_ops_avx512 test_ops_avx512.cpp)
     target_link_libraries(test_ops_avx512 PRIVATE transformers_lite GTest::gtest_main)

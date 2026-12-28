@@ -136,8 +136,17 @@ def measure(call, seconds):
     return median(samples)
 
 
-def compile_cpp(folder, avx512):
-    command = [os.environ.get("CXX", "g++"), "-std=c++20", "-O3", "-DNDEBUG", "-fopenmp", *(["-mavx512f"] if avx512 else [])]
+def simd_flags(no_avx512):
+    """Return the compiler flags for the best kernels that this CPU can run."""
+    cpuinfo = Path("/proc/cpuinfo")
+    features = cpuinfo.read_text().split() if cpuinfo.exists() else []
+    if "avx512f" in features and not no_avx512:
+        return ["-mavx512f"]
+    return ["-mavx2", "-mfma"] if "avx2" in features and "fma" in features else []
+
+
+def compile_cpp(folder, flags):
+    command = [os.environ.get("CXX", "g++"), "-std=c++20", "-O3", "-DNDEBUG", "-fopenmp", *flags]
     binary = Path(folder) / "benchmark"
     subprocess.run([*command, f"-I{ROOT / 'include'}", ROOT / "benchmarks/benchmark.cpp", "-o", binary], check=True)
     return binary, " ".join(command)
@@ -248,16 +257,15 @@ def main():
     parser.add_argument("--prompt", type=int, default=128, help="rows of the inputs, and tokens in the prompt (default: 128)")
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 4], help="default: 1 4")
     parser.add_argument("--seconds", type=float, default=0.4, help="time to spend on each benchmark (default: 0.4)")
-    parser.add_argument("--no-avx512", action="store_true", help="use no AVX-512 on either side: PyTorch gets AVX2, and the C++ code its plain loops")
+    parser.add_argument("--no-avx512", action="store_true", help="use at most AVX2 on both sides")
+    parser.add_argument("--no-simd-flags", action="store_true", help="compile the C++ code without AVX2 or AVX-512 flags, as CMake does by default")
     c = parser.parse_args()
     if not 1 < c.prompt < c.seq_len:
         parser.error("--prompt must be between 2 and --seq-len - 1")
 
     flops = count_flops(c)
-    cpuinfo = Path("/proc/cpuinfo")
-    avx512 = not c.no_avx512 and cpuinfo.exists() and "avx512f" in cpuinfo.read_text().split()
     with tempfile.TemporaryDirectory() as folder, torch.inference_mode():
-        binary, command = compile_cpp(folder, avx512)
+        binary, command = compile_cpp(folder, [] if c.no_simd_flags else simd_flags(c.no_avx512))
         print(f"C++:     {command}")
         print(f"PyTorch: {torch.__version__}, eager mode, {torch.backends.cpu.get_cpu_capability()}")
         for threads in c.threads:
