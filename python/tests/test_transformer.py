@@ -4,7 +4,7 @@ torch = pytest.importorskip("torch")
 
 import reference
 import transformers_lite as tl
-from helpers import HEAD_CONFIGS, assert_close, randomize, weights_of
+from helpers import HEAD_CONFIGS, assert_close, load, randomize, weights_of
 
 VOCAB_SIZE, SEQ_LEN = 50, 40
 
@@ -18,7 +18,7 @@ def make_config(dim=16, n_heads=2, n_kv_heads=1):
 def make_model(**kwargs):
     config = make_config(**kwargs)
     model = randomize(reference.Transformer(**config))
-    return tl.Transformer(tl.TransformerConfig(**config), weights_of(model)), model.double()
+    return load(tl.Transformer(tl.TransformerConfig(**config)), weights_of(model)), model.double()
 
 
 def random_tokens(seed=0):
@@ -72,7 +72,7 @@ def test_cache_from_another_model():
     actual, _ = make_model()
     for other in [{"dim": 32}, {"n_layers": 2}, {"seq_len": 10}]:
         config = {**make_config(), **other}
-        model = tl.Transformer(tl.TransformerConfig(**config), weights_of(reference.Transformer(**config)))
+        model = load(tl.Transformer(tl.TransformerConfig(**config)), weights_of(reference.Transformer(**config)))
         with pytest.raises(ValueError, match="cache"):
             actual.forward(0, 0, model.make_cache())
 
@@ -103,9 +103,9 @@ def test_invalid_state_dict():
     name = "layers.1.attention.wk.weight"
 
     def build(changed):
-        return tl.Transformer(tl.TransformerConfig(**config), changed)
+        return load(tl.Transformer(tl.TransformerConfig(**config)), changed)
 
-    with pytest.raises(KeyError, match=name):
+    with pytest.raises(ValueError, match=name):
         build({k: v for k, v in weights.items() if k != name})
     with pytest.raises(ValueError, match=name):
         build({**weights, name: weights[name].T})
@@ -113,3 +113,22 @@ def test_invalid_state_dict():
         build({**weights, "extra": weights[name]})
     with pytest.raises(TypeError, match="float32"):
         build({**weights, name: weights[name].double()})
+
+
+def test_tied_weights_and_mapping():
+    """The output layer can share the embedding table, as many models do."""
+    config = make_config()
+    model = randomize(reference.Transformer(**config))
+    model.output.weight = model.token_embedding_table.weight
+    weights = weights_of(model)
+    del weights["output.weight"]
+    mapping = {"output.weight": "token_embedding_table.weight"}
+    actual = load(tl.Transformer(tl.TransformerConfig(**config)), weights, weight_mapping=mapping)
+    check_sequence(actual, model.double(), random_tokens())
+
+
+def test_random_model_runs():
+    model = tl.Transformer(tl.TransformerConfig(**make_config()))
+    for pos, token in enumerate(random_tokens().tolist()):
+        logits = torch.from_numpy(model.forward(token, pos).numpy())
+        assert logits.shape == (VOCAB_SIZE,) and logits.isfinite().all()

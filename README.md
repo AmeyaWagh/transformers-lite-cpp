@@ -76,7 +76,8 @@ t = tl.Tensor(np.ones((2, 3), dtype=np.float32))  # copies the input
 t.numpy()                                          # view sharing the tensor's memory
 t.transpose(0, 1).narrow(1, 0, 1)                  # tensors sharing memory, as in PyTorch
 
-layer = tl.Linear({"weight": np.ones((4, 3), dtype=np.float32)})  # state dict of NumPy arrays or CPU torch tensors
+layer = tl.Linear(3, 4)                            # random weights, as in PyTorch
+layer.load_state_dict({"weight": np.ones((4, 3), dtype=np.float32)})  # NumPy arrays or CPU torch tensors
 layer.forward(tl.Tensor(np.ones(3, dtype=np.float32)))
 ```
 
@@ -143,6 +144,30 @@ out = scaledDotProductAttention(x, x, x, scratch, /*isCausal=*/true);
 ```
 
 If the key and value have fewer heads than the query, consecutive query heads share one (grouped-query attention).
+
+### Creating layers
+
+Constructors take sizes and initialize random weights, with the same distributions as PyTorch's `nn.Linear` and `nn.Embedding`:
+
+```cpp
+#include <transformers-lite/layers/transformer.hpp>
+
+manualSeed(42); // optional
+Linear<CPU, float> linear(16, 32);             // (inFeatures, outFeatures)
+FeedForward<CPU, float> feedforward(16, 40);   // (dim, hiddenDim)
+Attention<CPU, float> attention(16, 4, 2);     // (dim, nHeads, kvHeads = nHeads)
+```
+
+To use existing weights, call `loadStateDict`, which every layer and `Transformer` have. It copies the weights into the layer and its sub-layers. If they have other names, pass a map from the layer's name to the name in the state dict:
+
+```cpp
+Tensor<CPU, float> q(Shape(16, 16)), k(Shape(8, 16)), v(Shape(8, 16)); // fill these with your weights
+StateDict<float> weights{{"q_proj.weight", q}, {"k_proj.weight", k}, {"v_proj.weight", v}};
+
+attention.loadStateDict(weights, {{"wq.weight", "q_proj.weight"}, {"wk.weight", "k_proj.weight"}, {"wv.weight", "v_proj.weight"}});
+```
+
+Names are relative to the layer you call it on, such as `layers.0.attention.wq.weight` for a `Transformer`; `stateDict()` returns them all. Two names may map to the same entry, for example to load the embedding table into the output layer too. Missing or extra weights throw `std::invalid_argument`, unless you pass `strict = false` as the third argument; then they are listed in the returned `LoadResult`.
 
 ### Running several sequences
 

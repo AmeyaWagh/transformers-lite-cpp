@@ -1,14 +1,19 @@
 #pragma once
 #include <algorithm>
 #include <iostream>
+#include <map>
 #include <ostream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "tensor.hpp"
 
 namespace transformers_lite {
+
+/** @brief Maps the name a layer uses for a weight to the name a state dict uses for it. */
+using WeightMapping = std::map<std::string, std::string>;
 
 /**
  * @brief Flat weight dictionary with PyTorch-style dot-notation keys and prefix-based slicing.
@@ -47,6 +52,17 @@ template <typename T> class StateDict {
         }
         return StateDict<T>(std::move(result));
     }
+
+    /** @brief Add all weights of a sub-layer, prefixed with "prefix.". The inverse of getLayerWeights(). */
+    void addLayerWeights(const std::string &prefix, const StateDict<T> &weights) {
+        for (const auto &[key, val] : weights) {
+            m_map.insert_or_assign(prefix + "." + key, val);
+        }
+    }
+
+    [[nodiscard]] auto contains(const std::string &key) const -> bool { return m_map.contains(key); }
+    [[nodiscard]] auto begin() const { return m_map.begin(); }
+    [[nodiscard]] auto end() const { return m_map.end(); }
 
     /** @brief Print all keys and their tensor shapes to os, sorted alphabetically. */
     void print(std::ostream &out = std::cout) const {

@@ -1,8 +1,10 @@
 #pragma once
 #include <cassert>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "../core/init.hpp"
 #include "../core/ops.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"
@@ -92,35 +94,33 @@ template <template <class> class COMPUTE, class T> class TransformerBlock : publ
     using typename Base::value_type;
 
     /**
-     * @brief Construct a TransformerBlock, creating Attention and FeedForward sub-layers.
+     * @brief Construct a block that owns randomly initialized weights, see Linear. Norm weights start at 1.
      *
-     * @param kvDim     key/value cache dimension per position
      * @param dim       transformer model dimension
      * @param nHeads    number of query heads
      * @param kvHeads   number of key/value heads
-     * @param seqLen    maximum sequence length
      * @param hiddenDim FFN hidden dimension
      */
-    explicit TransformerBlock(size_t kvDim, size_t dim, size_t nHeads, size_t kvHeads, size_t seqLen, size_t hiddenDim)
-        : m_attention(kvDim, dim, nHeads, kvHeads, seqLen), m_feedforward(dim, hiddenDim), m_xh(Shape(dim)), m_xh2(Shape(dim)) {}
+    TransformerBlock(size_t dim, size_t nHeads, size_t kvHeads, size_t hiddenDim)
+        : m_attention(dim, nHeads, kvHeads), m_feedforward(dim, hiddenDim), m_wo(dim, dim), m_w_rms_att(fullTensor<COMPUTE, value_type>(Shape(dim), 1)),
+          m_w_rms_ffn(fullTensor<COMPUTE, value_type>(Shape(dim), 1)) {}
 
-    /**
-     * @brief Bind all weights from the per-layer state dict.
-     *
-     * @param stateDict per-layer StateDict (pre-sliced for this layer)
-     */
-    void initializeLayer(const StateDict<value_type> &stateDict) {
-        m_wo = stateDict.at("attention.wo.weight");
-        m_w_rms_att = stateDict.at("attention_norm.weight");
-        m_w_rms_ffn = stateDict.at("ffn_norm.weight");
-        m_attention.initializeLayer(stateDict.getLayerWeights("attention"));
-        m_feedforward.initializeLayer(stateDict.getLayerWeights("feedforward"));
+    /** @brief Views of all weights by name: "attention.*" (see Attention), "attention.wo.weight", "feedforward.*", "attention_norm.weight" and
+     * "ffn_norm.weight". Valid while this layer exists. */
+    [[nodiscard]] auto stateDict() const -> StateDict<value_type> {
+        StateDict<value_type> weights;
+        weights.addLayerWeights("attention", m_attention.stateDict());
+        weights.addLayerWeights("attention.wo", m_wo.stateDict());
+        weights.addLayerWeights("feedforward", m_feedforward.stateDict());
+        weights["attention_norm.weight"] = m_w_rms_att;
+        weights["ffn_norm.weight"] = m_w_rms_ffn;
+        return weights;
     }
 
     /**
      * @brief Forward pass through the transformer block.
      *
-     * x is never modified. m_x is allocated on the first call and reused after.
+     * x is never modified. Working buffers are allocated on the first call and reused after.
      *
      * @param x     input tensor (dim,)
      * @param cache keys/values of this sequence for this block
@@ -131,8 +131,7 @@ template <template <class> class COMPUTE, class T> class TransformerBlock : publ
         // attention branch
         m_xh = rmsNorm(x, m_w_rms_att);
         auto &attn = m_attention.forward(m_xh, cache, pos);
-        m_xh2 = matmul(attn, m_wo);
-        m_x = x + m_xh2;
+        m_x = x + m_wo.forward(attn);
 
         // FFN branch
         m_xh = rmsNorm(m_x, m_w_rms_ffn);
@@ -142,15 +141,20 @@ template <template <class> class COMPUTE, class T> class TransformerBlock : publ
         return m_x;
     }
 
+    /** @brief Transformer model dimension. */
+    [[nodiscard]] auto dim() const -> size_t { return m_attention.dim(); }
+
+    /** @brief Key/value dimension per position, for creating a KVCache. */
+    [[nodiscard]] auto kvDim() const -> size_t { return m_attention.kvDim(); }
+
  private:
     Attention<COMPUTE, value_type> m_attention;
     FeedForward<COMPUTE, value_type> m_feedforward;
-    Tensor<COMPUTE, value_type> m_xh;        // (dim,) — pre-allocated
-    Tensor<COMPUTE, value_type> m_xh2;       // (dim,) — pre-allocated
-    Tensor<COMPUTE, value_type> m_x;         // (dim,) — lazy allocated on first forward call
-    Tensor<COMPUTE, value_type> m_wo;        // (n_heads * head_size, dim)
+    Linear<COMPUTE, value_type> m_wo;        // n_heads * head_size -> dim
     Tensor<COMPUTE, value_type> m_w_rms_att; // (dim,)
     Tensor<COMPUTE, value_type> m_w_rms_ffn; // (dim,)
+    Tensor<COMPUTE, value_type> m_xh;        // (dim,) — allocated on first forward call
+    Tensor<COMPUTE, value_type> m_x;         // (dim,) — allocated on first forward call
 };
 
 /**
@@ -159,67 +163,67 @@ template <template <class> class COMPUTE, class T> class TransformerBlock : publ
  * @tparam COMPUTE compute backend
  * @tparam T datatype
  */
-template <template <class> class COMPUTE, class T> class Transformer {
+template <template <class> class COMPUTE, class T> class Transformer : public LayerBase<COMPUTE, T, Transformer<COMPUTE, T>> {
+    using Base = LayerBase<COMPUTE, T, Transformer<COMPUTE, T>>;
+
  public:
-    using ptr = std::unique_ptr<Transformer>;
-    using value_type = T;
-    using compute = COMPUTE<T>;
+    using typename Base::compute;
+    using typename Base::ptr;
+    using typename Base::value_type;
     using cache_type = std::vector<KVCache<COMPUTE, value_type>>; ///< one KVCache per layer
 
     /**
-     * @brief Construct from a flat PyTorch-style state dict.
+     * @brief Construct a model that owns randomly initialized weights.
+     *
+     * Embeddings are drawn from a standard normal distribution, as in torch.nn.Embedding; the rest as in TransformerBlock and Linear.
+     *
+     * @param config transformer hyperparameters
+     */
+    explicit Transformer(const TransformerConfig &config)
+        : m_config(config), m_token_embedding(normalTensor<COMPUTE, value_type>(Shape(toSize(config.vocab_size), toSize(config.dim)))),
+          m_rms_final(fullTensor<COMPUTE, value_type>(Shape(toSize(config.dim)), 1)), m_linear(toSize(config.dim), toSize(config.vocab_size)) {
+        m_layers.reserve(toSize(config.n_layers));
+        for (int l = 0; l < config.n_layers; ++l) {
+            m_layers.emplace_back(toSize(config.dim), toSize(config.n_heads), toSize(config.n_kv_heads), toSize(config.hidden_dim));
+        }
+    }
+
+    /**
+     * @brief Construct a model and copy its weights from a state dict, see loadStateDict().
      *
      * @param config transformer hyperparameters
      * @param stateDict flat map of weight name → tensor view
      */
-    Transformer(TransformerConfig &config, const StateDict<value_type> &stateDict) : m_config(config) { initializeLayers(stateDict); }
+    Transformer(const TransformerConfig &config, const StateDict<value_type> &stateDict) : Transformer(config) { this->loadStateDict(stateDict); }
 
     /**
      * @brief Convenience constructor: builds the state dict from a TransformerWeights object.
      *
      * @param config transformer hyperparameters
-     * @param weights pre-loaded model weights (not owned; must outlive this Transformer)
+     * @param weights pre-loaded model weights, which are copied
      */
-    Transformer(TransformerConfig &config, TransformerWeights<COMPUTE, value_type> &weights) : m_config(config) {
-        initializeLayers(weights.stateDict(static_cast<size_t>(config.n_layers)));
-    }
+    Transformer(const TransformerConfig &config, const TransformerWeights<COMPUTE, value_type> &weights)
+        : Transformer(config, weights.stateDict(toSize(config.n_layers))) {}
 
-    /**
-     * @brief Build layers from a flat state dict.
-     *
-     * @param stateDict flat map of weight name → tensor view
-     */
-    void initializeLayers(const StateDict<value_type> &stateDict) {
-        const size_t kv_dim = kvDim();
-        auto dim = static_cast<size_t>(m_config.dim);
-        auto n_heads = static_cast<size_t>(m_config.n_heads);
-        auto hidden_dim = static_cast<size_t>(m_config.hidden_dim);
-        auto n_kv_heads = static_cast<size_t>(m_config.n_kv_heads);
-        auto seq_len = static_cast<size_t>(m_config.seq_len);
-
-        m_token_embedding = stateDict.at("token_embedding_table.weight");
-        m_rms_final = stateDict.at("rms_final.weight");
-
-        m_layers.reserve(static_cast<size_t>(m_config.n_layers));
-        for (size_t l = 0; l < static_cast<size_t>(m_config.n_layers); ++l) {
-            m_layers.emplace_back(kv_dim, dim, n_heads, n_kv_heads, seq_len, hidden_dim);
-            m_layers.back().initializeLayer(stateDict.getLayerWeights("layers." + std::to_string(l)));
+    /** @brief Views of all weights by name: "token_embedding_table.weight", "layers.N.*" (see TransformerBlock), "rms_final.weight" and "output.weight". Valid
+     * while this layer exists. */
+    [[nodiscard]] auto stateDict() const -> StateDict<value_type> {
+        StateDict<value_type> weights;
+        weights["token_embedding_table.weight"] = m_token_embedding;
+        weights["rms_final.weight"] = m_rms_final;
+        weights.addLayerWeights("output", m_linear.stateDict());
+        for (size_t l = 0; l < m_layers.size(); ++l) {
+            weights.addLayerWeights("layers." + std::to_string(l), m_layers[l].stateDict());
         }
-
-        m_linear.initializeLayer(stateDict.getLayerWeights("output"));
-
-        m_x_in.reShape(Shape(dim));   // working buffer for token embedding copy
-        m_x_norm.reShape(Shape(dim)); // output buffer for final RMSNorm
+        return weights;
     }
-
-    ~Transformer() = default;
 
     /** @brief Allocate an empty cache for one sequence, to pass to forward(). */
     [[nodiscard]] auto makeCache() const -> cache_type {
         cache_type caches;
         caches.reserve(m_layers.size());
         for (size_t l = 0; l < m_layers.size(); ++l) {
-            caches.emplace_back(static_cast<size_t>(m_config.seq_len), kvDim());
+            caches.emplace_back(toSize(m_config.seq_len), kvDim(m_config));
         }
         return caches;
     }
@@ -274,12 +278,19 @@ template <template <class> class COMPUTE, class T> class Transformer {
     [[nodiscard]] auto getConfig() const -> const TransformerConfig & { return m_config; }
 
  private:
+    static auto toSize(int value) -> size_t {
+        if (value <= 0) {
+            throw std::invalid_argument("TransformerConfig: all values must be positive, got " + std::to_string(value));
+        }
+        return static_cast<size_t>(value);
+    }
+
     /** @brief Key/value cache dimension per position. */
-    [[nodiscard]] auto kvDim() const -> size_t { return static_cast<size_t>((m_config.dim * m_config.n_kv_heads) / m_config.n_heads); }
+    static auto kvDim(const TransformerConfig &config) -> size_t { return toSize(config.dim) * toSize(config.n_kv_heads) / toSize(config.n_heads); }
 
     TransformerConfig m_config;
-    Tensor<COMPUTE, value_type> m_token_embedding; // borrows from embedding table
-    Tensor<COMPUTE, value_type> m_rms_final;       // borrows from final RMSNorm weights
+    Tensor<COMPUTE, value_type> m_token_embedding; // (vocab_size, dim)
+    Tensor<COMPUTE, value_type> m_rms_final;       // (dim,)
     Linear<COMPUTE, value_type> m_linear;
     Tensor<COMPUTE, value_type> m_x_in;   // (dim,) — token embedding working copy
     Tensor<COMPUTE, value_type> m_x_norm; // (dim,) — final RMSNorm output

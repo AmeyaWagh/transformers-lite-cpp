@@ -35,3 +35,9 @@ def weights_of(module):
 
 def assert_close(actual, expected, atol, rtol=0.0):
     np.testing.assert_allclose(actual.numpy(), expected.detach().numpy(), atol=atol, rtol=rtol)
+
+
+def load(layer, weights, **kwargs):
+    """Load weights into a transformers_lite layer and return the layer."""
+    layer.load_state_dict(weights, **kwargs)
+    return layer
