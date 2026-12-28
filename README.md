@@ -78,7 +78,7 @@ t.transpose(0, 1).narrow(1, 0, 1)                  # tensors sharing memory, as 
 
 layer = tl.Linear(3, 4)                            # random weights, as in PyTorch
 layer.load_state_dict({"weight": np.ones((4, 3), dtype=np.float32)})  # NumPy arrays or CPU torch tensors
-layer.forward(tl.Tensor(np.ones(3, dtype=np.float32)))
+layer(tl.Tensor(np.ones(3, dtype=np.float32)))     # same as layer.forward(...)
 ```
 
 A whole model works the same way:
@@ -91,7 +91,7 @@ model.forward([5, 17, 42], 0, cache)  # logits (3, 100) for positions 0 to 2
 model.forward(7, 3, cache)            # logits (100,) for position 3
 ```
 
-The module also exposes the ops, `FeedForward`, `MultiheadAttention`, `TransformerBlock` and `KVCache`. See `python/tests` for comparisons against PyTorch.
+The module also exposes the ops, `RMSNorm`, `Embedding`, `FeedForward`, `MultiheadAttention`, `TransformerBlock` and `KVCache`. See `python/tests` for comparisons against PyTorch.
 
 ## Usage
 
@@ -138,13 +138,15 @@ Arguments have PyTorch's names and order where there is a counterpart: `embed_di
 | `F.scaled_dot_product_attention(q, k, v, is_causal=True)` | `scaledDotProductAttention(q, k, v, scratch, true)` | `tl.scaled_dot_product_attention(q, k, v, is_causal=True)` |
 | `x.transpose(0, 1)`, `x.narrow(1, 0, 2)`, `x.view(2, 3)` | same, but `x.view(Shape(2, 3))` | same |
 | `nn.Linear(in, out, bias=False)` | `Linear<CPU, float>(in, out)` | `tl.Linear(in, out)` |
+| `nn.RMSNorm(n, eps=1e-5)` | `RMSNorm<CPU, float>(n)` | `tl.RMSNorm(n)` |
+| `nn.Embedding(num, dim)` | `Embedding<CPU, float>(num, dim)` | `tl.Embedding(num, dim)` |
+| `layer(x)` or `layer.forward(x)` | same | same |
 | `nn.MultiheadAttention(embed_dim, num_heads, bias=False, batch_first=True)` | `MultiheadAttention<CPU, float>(embedDim, numHeads)` | `tl.MultiheadAttention(embed_dim, num_heads)` |
 | `layer.load_state_dict(weights)` | `layer.loadStateDict(weights)` | `layer.load_state_dict(weights)` |
 | `torch.manual_seed(42)` | `manualSeed(42)` | `tl.manual_seed(42)` |
 
 The main differences:
 
-- Call `layer.forward(x)`; `layer(x)` isn't supported.
 - `MultiheadAttention` is always causal, applies rotary position embeddings (RoPE), and takes a `KVCache` and a position. Its weights are named `wq`, `wk`, `wv` and `wo`.
 - `TransformerBlock` is a Llama-style decoder block: RMSNorm, attention, RMSNorm, then a SwiGLU `FeedForward`, each half with a residual connection. There is no encoder or cross-attention.
 - There are no gradients, bias, dropout or attention masks.
@@ -260,6 +262,7 @@ An op is a struct that describes the result, plus a function that creates it:
 #include <transformers-lite/core/init.hpp>
 #include <transformers-lite/core/ops.hpp>
 #include <transformers-lite/layers/linear.hpp>
+#include <transformers-lite/layers/rms_norm.hpp>
 
 using namespace transformers_lite;
 
@@ -323,35 +326,33 @@ class Adapter : public Module<Device, T> {
     // Short names, so that the rest reads without template arguments
     using Tensor = transformers_lite::Tensor<Device, T>;
     using Linear = transformers_lite::Linear<Device, T>;
+    using RMSNorm = transformers_lite::RMSNorm<Device, T>;
 
  public:
-    Adapter(size_t embedDim, size_t hiddenDim) : m_norm(fullTensor<Device, T>(Shape(embedDim), 1)), m_down(embedDim, hiddenDim), m_up(hiddenDim, embedDim) {}
+    Adapter(size_t embedDim, size_t hiddenDim) : m_norm(embedDim), m_down(embedDim, hiddenDim), m_up(hiddenDim, embedDim) {}
 
     // All weights by name, which is what loadStateDict() uses
     StateDict<T> stateDict() const override {
         StateDict<T> weights;
-        weights["norm.weight"] = m_norm;                     // a weight of this layer
+        weights.addLayerWeights("norm", m_norm.stateDict()); // adds "norm.weight"
         weights.addLayerWeights("down", m_down.stateDict()); // adds "down.weight"
         weights.addLayerWeights("up", m_up.stateDict());     // adds "up.weight"
         return weights;
     }
 
     Tensor &forward(const Tensor &x) {
-        m_normed = rmsNorm(x, m_norm);
-        Tensor &hidden = m_down.forward(m_normed);
+        Tensor &hidden = m_down(m_norm(x));
         hidden = leakyRelu(hidden, T(0.1));
-        m_out = x + m_up.forward(hidden);
+        m_out = x + m_up(hidden);
         return m_out;
     }
+    Tensor &operator()(const Tensor &x) { return forward(x); } // so that adapter(x) works
 
  private:
-    Tensor m_norm; // (embed_dim,)
+    RMSNorm m_norm;
     Linear m_down; // embedDim -> hiddenDim
     Linear m_up;   // hiddenDim -> embedDim
-
-    // Working buffers, allocated by the first forward()
-    Tensor m_normed;
-    Tensor m_out;
+    Tensor m_out;  // working buffer, allocated by the first forward()
 };
 ```
 
@@ -360,8 +361,10 @@ It works like the built-in layers, including `loadStateDict`, sequences and batc
 ```cpp
 Adapter<CPU, float> adapter(16, 4); // random weights
 Tensor<CPU, float> input = normalTensor<CPU, float>(Shape(2, 5, 16)); // (batch, seq, embed_dim)
-Tensor<CPU, float> &output = adapter.forward(input);                  // (2, 5, 16)
+Tensor<CPU, float> &output = adapter(input);                          // (2, 5, 16)
 ```
+
+If your layer has a weight of its own, store it as a `Tensor` member and add it in `stateDict()` with `weights["scale"] = m_scale;`. [`linear.hpp`](include/transformers-lite/layers/linear.hpp) is a short example.
 
 `forward` returns a reference to a buffer that the next call overwrites. Copy the result if you need to keep it. For a layer with a key/value cache, see [`attention.hpp`](include/transformers-lite/layers/attention.hpp).
 

@@ -49,6 +49,7 @@ class Linear : public Module<Device, T> {
         m_out = linear(input, m_weight);
         return m_out;
     }
+    Tensor &operator()(const Tensor &input) { return forward(input); }
 
     /** @brief Weight matrix (out_features, in_features). */
     [[nodiscard]] auto weight() const -> const Tensor & { return m_weight; }

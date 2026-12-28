@@ -220,6 +220,21 @@ class Shape {
         return result;
     }
 
+    /**
+     * @brief The same dimensions followed by one more, with contiguous row-major strides.
+     *
+     * @throws std::invalid_argument if the shape already has kMaxDims dimensions
+     */
+    [[nodiscard]] auto withExtraDim(size_t size) const -> Shape {
+        if (m_num_dims == kMaxDims) {
+            throw std::invalid_argument("Shape: at most " + std::to_string(kMaxDims) + " dimensions are supported");
+        }
+        Shape result(*this);
+        result.m_shape[result.m_num_dims++] = size;
+        result.setPackedStrides();
+        return result;
+    }
+
     /** @brief The same dimensions with contiguous row-major strides. */
     [[nodiscard]] auto packed() const -> Shape {
         Shape result(*this);
@@ -632,7 +647,7 @@ class Tensor : public TensorView<T> {
     /**
      * @brief Construct a non-owning Tensor that borrows from an existing TensorView.
      *
-     * m_memory stays empty; the caller (e.g. TransformerWeights) retains ownership.
+     * m_memory stays empty; the caller retains ownership.
      * The source TensorView must outlive this Tensor.
      *
      * @param view the TensorView to borrow from

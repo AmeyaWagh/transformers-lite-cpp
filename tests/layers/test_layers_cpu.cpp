@@ -457,6 +457,30 @@ TEST(SequenceTest, PromptAndBatchMatchOneTokenAtATime) {
         EXPECT_EQ(rest[i], expected[(4 * vocab) + i]);
 }
 
+TEST(SequenceTest, PromptAndBatchMatchForManySizes) {
+    const size_t batch = 2, seq = 12;
+    for (const int head_dim : {2, 4, 6, 16, 18, 34}) {
+        for (int repeat = 0; repeat < 5; ++repeat) { // other random weights each time
+            Transformer<CPU, float> model(TransformerConfig{2 * head_dim, 21, 2, 2, 1, 11, seq});
+            std::vector<int> ids(batch * seq);
+            for (size_t i = 0; i < ids.size(); ++i)
+                ids[i] = static_cast<int>((i * 7 + repeat) % 11);
+            const TensorView<int> tokens(ids.data(), Shape(batch, seq));
+            const Tensor<CPU, float> all(model.forward(tokens, 0));
+            for (size_t b = 0; b < batch; ++b) {
+                const Tensor<CPU, float> prompt(model.forward(tokens.slice(b), 0));
+                for (size_t pos = 0; pos < seq; ++pos) {
+                    const auto &logits = model.forward(tokens(b, pos), static_cast<int>(pos));
+                    for (size_t i = 0; i < logits.size(); ++i) {
+                        ASSERT_EQ(logits[i], all(b, pos, i)) << "batch, head_dim " << head_dim << ", pos " << pos;
+                        ASSERT_EQ(logits[i], prompt(pos, i)) << "prompt, head_dim " << head_dim << ", pos " << pos;
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST(SequenceTest, RejectsInputsThatDoNotFitTheCache) {
     MultiheadAttention<CPU, float> attn(DIM, N_HEADS);
     KVCache<CPU, float> cache(SEQ_LEN, KV_DIM, 2);
@@ -469,4 +493,59 @@ TEST(SequenceTest, RejectsInputsThatDoNotFitTheCache) {
     EXPECT_THROW(run(Shape(3, 1, DIM), 0), std::invalid_argument);
     EXPECT_THROW(run(Shape(1, DIM), 0), std::invalid_argument);
     EXPECT_THROW(run(Shape(2, 1, DIM + 1), 0), std::invalid_argument);
+}
+
+// ── RMSNorm, Embedding and calling layers ─────────────────────────────────────
+
+TEST(RMSNormTest, StartsWithOnesAndNormalizesEachRow) {
+    RMSNorm<CPU, float> norm(2);
+    std::vector<float> values{3.f, 3.f, -5.f, 5.f};
+    const Tensor<CPU, float> x(Shape(2, 2), values);
+    const auto &out = norm.forward(x);
+    ASSERT_EQ(out.shape(), Shape(2, 2));
+    for (size_t i = 0; i < 4; ++i)
+        EXPECT_NEAR(out[i], x[i] > 0 ? 1.f : -1.f, 1e-5f);
+}
+
+TEST(EmbeddingTest, LooksUpTokensOfAnyShape) {
+    Embedding<CPU, float> embedding(10, 4);
+    const Tensor<CPU, float> weight(embedding.stateDict().at("weight"));
+    std::vector<int> ids{3, 0, 9, 3, 1, 2};
+    for (const Shape &shape : {Shape(6), Shape(2, 3), Shape(1, 2, 3)}) {
+        const auto &out = embedding.forward(TensorView<int>(ids.data(), shape));
+        ASSERT_EQ(out.shape(), shape.withExtraDim(4));
+        for (size_t i = 0; i < out.size(); ++i)
+            ASSERT_EQ(out[i], weight(ids[i / 4], i % 4));
+    }
+    EXPECT_EQ(embedding.forward(TensorView<int>(ids.data(), Shape())).shape(), Shape(4));
+
+    for (int bad : {-1, 10})
+        EXPECT_THROW(embedding.forward(TensorView<int>(&bad, Shape())), std::out_of_range);
+}
+
+TEST(CallOperatorTest, IsForward) {
+    const auto x = normalTensor<CPU, float>(Shape(8));
+    const auto expectSame = [](const Tensor<CPU, float> &expected, const Tensor<CPU, float> &actual) {
+        ASSERT_EQ(expected.shape(), actual.shape());
+        for (size_t i = 0; i < expected.size(); ++i)
+            ASSERT_EQ(expected[i], actual[i]);
+    };
+    // The copies are needed because both calls return the same buffer.
+    Linear<CPU, float> linear(8, 4);
+    expectSame(Tensor<CPU, float>(linear.forward(x)), linear(x));
+    RMSNorm<CPU, float> norm(8);
+    expectSame(Tensor<CPU, float>(norm.forward(x)), norm(x));
+    FeedForward<CPU, float> feedforward(8, 12);
+    expectSame(Tensor<CPU, float>(feedforward.forward(x)), feedforward(x));
+
+    KVCache<CPU, float> cache(4, 8);
+    MultiheadAttention<CPU, float> attention(8, 2);
+    expectSame(Tensor<CPU, float>(attention.forward(x, x, x, cache, 0)), attention(x, x, x, cache, 0));
+    TransformerBlock<CPU, float> block(8, 2, 2, 12);
+    expectSame(Tensor<CPU, float>(block.forward(x, cache, 0)), block(x, cache, 0));
+
+    Transformer<CPU, float> model(TransformerConfig{8, 12, 1, 2, 2, 10, 4});
+    auto caches = model.makeCache();
+    expectSame(Tensor<CPU, float>(model.forward(3, 0)), model(3, 0));
+    expectSame(Tensor<CPU, float>(model.forward(3, 0, caches)), model(3, 0, caches));
 }

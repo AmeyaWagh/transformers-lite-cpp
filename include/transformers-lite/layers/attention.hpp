@@ -75,7 +75,7 @@ class MultiheadAttention : public Module<Device, T> {
         checkInputs(query, key, value, cache, pos);
         resizeBuffers(query.shape(), cache);
 
-        Tensor &q = m_wq.forward(query);
+        Tensor &q = m_wq(query);
         addToCache(q, key, value, cache, pos);
 
         const auto past = static_cast<size_t>(pos);
@@ -86,8 +86,9 @@ class MultiheadAttention : public Module<Device, T> {
 
         View out = splitHeads(m_out, m_num_heads); // writing the heads through this view concatenates them in m_out
         scaledDotProductAttention(queries, keys, values, m_att, /*isCausal=*/true, past).evalInto(out);
-        return m_wo.forward(m_out);
+        return m_wo(m_out);
     }
+    Tensor &operator()(const Tensor &query, const Tensor &key, const Tensor &value, KVCache &cache, int pos) { return forward(query, key, value, cache, pos); }
 
     /** @brief Transformer model dimension. */
     [[nodiscard]] auto embedDim() const -> size_t { return m_wq.inFeatures(); }
@@ -119,8 +120,8 @@ class MultiheadAttention : public Module<Device, T> {
             return;
         }
 
-        Tensor &k = m_wk.forward(key);
-        const Tensor &v = m_wv.forward(value);
+        Tensor &k = m_wk(key);
+        const Tensor &v = m_wv(value);
         q = rope(q, k, pos, m_head_dim);
         for (size_t b = 0; b < batch_size; ++b) {
             const View k_rows = k.slice(b);

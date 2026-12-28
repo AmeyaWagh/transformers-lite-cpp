@@ -134,6 +134,15 @@ struct Ops<CPU, T> {
         }
     }
 
+    /** @brief a * b + c. Always fused in AVX-512 builds, so that the result doesn't depend on what the compiler chooses, see avx512_ops.hpp. */
+    [[nodiscard]] static T mulAdd(T a, T b, T c) {
+        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512) {
+            return std::fma(a, b, c);
+        } else {
+            return (a * b) + c;
+        }
+    }
+
     /** @brief Rotate one query row and one key row, each with all heads concatenated. */
     static void rope(T *query, T *key, int pos, size_t headDim, size_t embedDim, size_t kvDim) {
         for (size_t index = 0; index < headDim; index += 2) {
@@ -146,8 +155,8 @@ struct Ops<CPU, T> {
                 for (size_t i = index; i < len; i += headDim) {
                     const T real = vec[i];
                     const T imag = vec[i + 1];
-                    vec[i] = (real * fcr) - (imag * fci);
-                    vec[i + 1] = (real * fci) + (imag * fcr);
+                    vec[i] = mulAdd(real, fcr, -(imag * fci));
+                    vec[i + 1] = mulAdd(real, fci, imag * fcr);
                 }
             };
             rotateHeads(query, embedDim);

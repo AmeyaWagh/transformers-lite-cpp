@@ -7,6 +7,15 @@
 
 namespace transformers_lite {
 
+// Kernels that multiply and add handle the end of an array with a mask instead of a plain loop. A compiler may or may not
+// fuse a * b + c in a plain loop, depending on where it is inlined, and then the last digit of a result would differ
+// between, for example, one token and a batch.
+
+/** @brief Mask that selects the first min(count, 16) floats of a vector, for the end of an array. */
+inline __mmask16 firstAVX512(size_t count) {
+    return count >= 16 ? __mmask16(0xFFFF) : static_cast<__mmask16>((1U << count) - 1U);
+}
+
 /** @brief Element-wise addition of two float arrays using AVX-512. */
 inline void addAVX512(float *out, const float *lhs, const float *rhs, size_t len) {
     size_t i = 0;
@@ -70,16 +79,11 @@ inline float dotAVX512(const float *lhs, const float *rhs, size_t len) {
     for (; i + 16 <= len; i += 16) {
         sum = _mm512_fmadd_ps(_mm512_loadu_ps(lhs + i), _mm512_loadu_ps(rhs + i), sum);
     }
-    float val = _mm512_reduce_add_ps(sum);
-    for (; i < len; ++i) {
-        val += lhs[i] * rhs[i];
+    if (i < len) {
+        const __mmask16 mask = firstAVX512(len - i);
+        sum = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(mask, lhs + i), _mm512_maskz_loadu_ps(mask, rhs + i), sum);
     }
-    return val;
-}
-
-/** @brief Mask that selects the first min(count, 16) floats of a vector, for the end of an array. */
-inline __mmask16 firstAVX512(size_t count) {
-    return count >= 16 ? __mmask16(0xFFFF) : static_cast<__mmask16>((1U << count) - 1U);
+    return _mm512_reduce_add_ps(sum);
 }
 
 /**
@@ -150,8 +154,10 @@ inline void addScaledAVX512(float *out, const float *src, float scalar, size_t l
     for (; i + 16 <= len; i += 16) {
         _mm512_storeu_ps(out + i, _mm512_fmadd_ps(vecScale, _mm512_loadu_ps(src + i), _mm512_loadu_ps(out + i)));
     }
-    for (; i < len; ++i) {
-        out[i] += src[i] * scalar;
+    if (i < len) {
+        const __mmask16 mask = firstAVX512(len - i);
+        const __m512 val = _mm512_fmadd_ps(vecScale, _mm512_maskz_loadu_ps(mask, src + i), _mm512_maskz_loadu_ps(mask, out + i));
+        _mm512_mask_storeu_ps(out + i, mask, val);
     }
 }
 
