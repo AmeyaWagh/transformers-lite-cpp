@@ -10,7 +10,7 @@
 namespace transformers_lite {
 
 /**
- * @brief Linear (fully-connected) layer without bias: out = W * x.
+ * @brief Linear (fully-connected) layer without bias: out = input @ weight^T.
  *
  * @tparam Device where to store and compute, e.g. CPU
  * @tparam T datatype
@@ -38,15 +38,15 @@ class Linear : public Module<Device, T> {
     }
 
     /**
-     * @brief Forward pass: out = weight * x.
+     * @brief Forward pass: out = input @ weight^T.
      *
      * Allocates the output buffer on the first call; subsequent calls reuse it.
      *
-     * @param x input tensor (..., in_features)
+     * @param input input tensor (..., in_features)
      * @return reference to the layer-owned output buffer (..., out_features)
      */
-    Tensor &forward(const Tensor &x) {
-        m_out = matmul(x, m_weight);
+    Tensor &forward(const Tensor &input) {
+        m_out = linear(input, m_weight);
         return m_out;
     }
 
@@ -54,10 +54,10 @@ class Linear : public Module<Device, T> {
     [[nodiscard]] auto weight() const -> const Tensor & { return m_weight; }
 
     /** @brief Input dimension (number of columns in the weight matrix). */
-    [[nodiscard]] auto inDim() const -> size_t { return m_weight.shape()[1]; }
+    [[nodiscard]] auto inFeatures() const -> size_t { return m_weight.shape()[1]; }
 
     /** @brief Output dimension (number of rows in the weight matrix). */
-    [[nodiscard]] auto outDim() const -> size_t { return m_weight.shape()[0]; }
+    [[nodiscard]] auto outFeatures() const -> size_t { return m_weight.shape()[0]; }
 
  private:
     Tensor m_weight; // (out_features, in_features)

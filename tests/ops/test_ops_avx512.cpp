@@ -11,18 +11,18 @@ using namespace transformers_lite;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-static void refScaledDotProductAttention(float *out, const float *q, const float *key_cache, const float *val_cache, float *att_buf, int pos, size_t n_heads,
-                                         size_t kv_heads, size_t head_size, size_t kv_dim, size_t seq_len) {
-    const size_t kv_mul = n_heads / kv_heads;
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
-    for (size_t h = 0; h < n_heads; h++) {
-        const float *q_h = q + h * head_size;
+static void refScaledDotProductAttention(float *out, const float *q, const float *key_cache, const float *val_cache, float *att_buf, int pos, size_t num_heads,
+                                         size_t num_kv_heads, size_t head_dim, size_t kv_dim, size_t seq_len) {
+    const size_t kv_mul = num_heads / num_kv_heads;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    for (size_t h = 0; h < num_heads; h++) {
+        const float *q_h = q + h * head_dim;
         float *att_h = att_buf + h * seq_len;
-        const size_t kv_off = (h / kv_mul) * head_size;
+        const size_t kv_off = (h / kv_mul) * head_dim;
 
         for (size_t t = 0; t <= static_cast<size_t>(pos); t++) {
             float dot = 0.f;
-            for (size_t i = 0; i < head_size; i++)
+            for (size_t i = 0; i < head_dim; i++)
                 dot += q_h[i] * key_cache[t * kv_dim + kv_off + i];
             att_h[t] = dot * scale;
         }
@@ -40,34 +40,34 @@ static void refScaledDotProductAttention(float *out, const float *q, const float
         for (size_t i = 0; i < n; i++)
             att_h[i] /= sum;
 
-        float *out_h = out + h * head_size;
-        for (size_t i = 0; i < head_size; i++)
+        float *out_h = out + h * head_dim;
+        for (size_t i = 0; i < head_dim; i++)
             out_h[i] = 0.f;
         for (size_t t = 0; t <= static_cast<size_t>(pos); t++) {
             const float *v_t = val_cache + t * kv_dim + kv_off;
-            for (size_t i = 0; i < head_size; i++)
+            for (size_t i = 0; i < head_dim; i++)
                 out_h[i] += att_h[t] * v_t[i];
         }
     }
 }
 
-// Configuration: head_size=32 (2 AVX512 registers), n_heads=2, kv_heads=2
+// Configuration: head_dim=32 (2 AVX512 registers), num_heads=2, num_kv_heads=2
 static constexpr size_t HEAD_SIZE = 32;
 static constexpr size_t N_HEADS = 2;
 static constexpr size_t KV_HEADS = 2;
-static constexpr size_t KV_DIM = N_HEADS * HEAD_SIZE; // MHA: kv_heads == n_heads
+static constexpr size_t KV_DIM = N_HEADS * HEAD_SIZE; // MHA: num_kv_heads == num_heads
 static constexpr size_t SEQ_LEN = 64;
 
 // Call the op on (seq_len, kv_dim) caches, the way the MultiheadAttention layer does.
 static void runAttention(std::vector<float> &out, std::vector<float> &q, std::vector<float> &key_cache, std::vector<float> &val_cache, size_t pos,
-                         size_t n_heads, size_t kv_heads, size_t head_size) {
+                         size_t num_heads, size_t num_kv_heads, size_t head_dim) {
     using View = TensorView<float>;
     const auto split = [&](std::vector<float> &cache) {
-        return Tensor<CPU, float>(View(cache.data(), Shape(SEQ_LEN, kv_heads, head_size)).transpose(0, 1).narrow(1, 0, pos + 1));
+        return Tensor<CPU, float>(View(cache.data(), Shape(SEQ_LEN, num_kv_heads, head_dim)).transpose(0, 1).narrow(1, 0, pos + 1));
     };
-    Tensor<CPU, float> att(Shape(n_heads, SEQ_LEN));
-    Tensor<CPU, float> result(View(out.data(), Shape(n_heads, 1, head_size)));
-    result = scaledDotProductAttention(Tensor<CPU, float>(View(q.data(), Shape(n_heads, 1, head_size))), split(key_cache), split(val_cache), att);
+    Tensor<CPU, float> att(Shape(num_heads, SEQ_LEN));
+    Tensor<CPU, float> result(View(out.data(), Shape(num_heads, 1, head_dim)));
+    result = scaledDotProductAttention(Tensor<CPU, float>(View(q.data(), Shape(num_heads, 1, head_dim))), split(key_cache), split(val_cache), att);
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────
@@ -119,18 +119,18 @@ TEST(ScaledDotProductAttentionAVX512, MatchesScalarReference) {
 }
 
 TEST(ScaledDotProductAttentionAVX512, GQAHalvedKVHeads) {
-    // kv_heads = n_heads/2 — two query heads share one KV head
-    const size_t n_heads = 4;
-    const size_t kv_heads = 2;
-    const size_t kv_dim = kv_heads * HEAD_SIZE;
+    // num_kv_heads = num_heads/2 — two query heads share one KV head
+    const size_t num_heads = 4;
+    const size_t num_kv_heads = 2;
+    const size_t kv_dim = num_kv_heads * HEAD_SIZE;
     const size_t pos = 3;
 
-    std::vector<float> q(n_heads * HEAD_SIZE);
+    std::vector<float> q(num_heads * HEAD_SIZE);
     std::vector<float> key_cache(SEQ_LEN * kv_dim);
     std::vector<float> val_cache(SEQ_LEN * kv_dim);
-    std::vector<float> att_ref(n_heads * SEQ_LEN, 0.f);
-    std::vector<float> out_avx(n_heads * HEAD_SIZE, 0.f);
-    std::vector<float> out_ref(n_heads * HEAD_SIZE, 0.f);
+    std::vector<float> att_ref(num_heads * SEQ_LEN, 0.f);
+    std::vector<float> out_avx(num_heads * HEAD_SIZE, 0.f);
+    std::vector<float> out_ref(num_heads * HEAD_SIZE, 0.f);
 
     for (size_t i = 0; i < q.size(); i++)
         q[i] = static_cast<float>(i % 5) - 2.f;
@@ -139,8 +139,8 @@ TEST(ScaledDotProductAttentionAVX512, GQAHalvedKVHeads) {
     for (size_t i = 0; i < val_cache.size(); i++)
         val_cache[i] = static_cast<float>(i % 3);
 
-    runAttention(out_avx, q, key_cache, val_cache, pos, n_heads, kv_heads, HEAD_SIZE);
-    refScaledDotProductAttention(out_ref.data(), q.data(), key_cache.data(), val_cache.data(), att_ref.data(), static_cast<int>(pos), n_heads, kv_heads,
+    runAttention(out_avx, q, key_cache, val_cache, pos, num_heads, num_kv_heads, HEAD_SIZE);
+    refScaledDotProductAttention(out_ref.data(), q.data(), key_cache.data(), val_cache.data(), att_ref.data(), static_cast<int>(pos), num_heads, num_kv_heads,
                                  HEAD_SIZE, kv_dim, SEQ_LEN);
 
     for (size_t i = 0; i < out_avx.size(); i++)
@@ -148,19 +148,19 @@ TEST(ScaledDotProductAttentionAVX512, GQAHalvedKVHeads) {
 }
 
 TEST(ScaledDotProductAttentionAVX512, NonMultipleOf16HeadSize) {
-    // head_size=12 (not a multiple of 16) exercises the scalar tail paths
-    const size_t head_size = 12;
-    const size_t n_heads = 2;
-    const size_t kv_heads = 2;
-    const size_t kv_dim = kv_heads * head_size;
+    // head_dim=12 (not a multiple of 16) exercises the scalar tail paths
+    const size_t head_dim = 12;
+    const size_t num_heads = 2;
+    const size_t num_kv_heads = 2;
+    const size_t kv_dim = num_kv_heads * head_dim;
     const size_t pos = 5;
 
-    std::vector<float> q(n_heads * head_size);
+    std::vector<float> q(num_heads * head_dim);
     std::vector<float> key_cache(SEQ_LEN * kv_dim);
     std::vector<float> val_cache(SEQ_LEN * kv_dim);
-    std::vector<float> att_ref(n_heads * SEQ_LEN, 0.f);
-    std::vector<float> out_avx(n_heads * head_size, 0.f);
-    std::vector<float> out_ref(n_heads * head_size, 0.f);
+    std::vector<float> att_ref(num_heads * SEQ_LEN, 0.f);
+    std::vector<float> out_avx(num_heads * head_dim, 0.f);
+    std::vector<float> out_ref(num_heads * head_dim, 0.f);
 
     for (size_t i = 0; i < q.size(); i++)
         q[i] = static_cast<float>(i % 5) - 2.f;
@@ -169,9 +169,9 @@ TEST(ScaledDotProductAttentionAVX512, NonMultipleOf16HeadSize) {
     for (size_t i = 0; i < val_cache.size(); i++)
         val_cache[i] = static_cast<float>(i % 4) - 2.f;
 
-    runAttention(out_avx, q, key_cache, val_cache, pos, n_heads, kv_heads, head_size);
-    refScaledDotProductAttention(out_ref.data(), q.data(), key_cache.data(), val_cache.data(), att_ref.data(), static_cast<int>(pos), n_heads, kv_heads,
-                                 head_size, kv_dim, SEQ_LEN);
+    runAttention(out_avx, q, key_cache, val_cache, pos, num_heads, num_kv_heads, head_dim);
+    refScaledDotProductAttention(out_ref.data(), q.data(), key_cache.data(), val_cache.data(), att_ref.data(), static_cast<int>(pos), num_heads, num_kv_heads,
+                                 head_dim, kv_dim, SEQ_LEN);
 
     for (size_t i = 0; i < out_avx.size(); i++)
         EXPECT_NEAR(out_avx[i], out_ref[i], 1e-4f) << "tail mismatch at index " << i;

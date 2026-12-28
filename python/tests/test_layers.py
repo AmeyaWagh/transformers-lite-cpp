@@ -22,31 +22,31 @@ def test_linear():
     assert_close(actual.forward(to_tl(x)), layer.double()(x.double()), atol=1e-5)
 
 
-@pytest.mark.parametrize("dim,hidden_dim", [(8, 16), (16, 40), (33, 17)])
-def test_feedforward(dim, hidden_dim):
-    layer = randomize(reference.FeedForward(dim, hidden_dim))
-    actual = load(tl.FeedForward(dim, hidden_dim), layer.state_dict())
-    x = randn(dim)
+@pytest.mark.parametrize("embed_dim,hidden_dim", [(8, 16), (16, 40), (33, 17)])
+def test_feedforward(embed_dim, hidden_dim):
+    layer = randomize(reference.FeedForward(embed_dim, hidden_dim))
+    actual = load(tl.FeedForward(embed_dim, hidden_dim), layer.state_dict())
+    x = randn(embed_dim)
     assert_close(actual.forward(to_tl(x)), layer.double()(x.double()), atol=1e-5)
 
 
-@pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
-def test_attention(dim, n_heads, n_kv_heads):
-    layer = randomize(reference.Attention(dim, n_heads, n_kv_heads))
-    actual = load(tl.MultiheadAttention(dim, n_heads, n_kv_heads), weights_of(layer))
-    cache = tl.KVCache(SEQ_LEN, dim // n_heads * n_kv_heads)
-    x = randn(SEQ_LEN, dim)
+@pytest.mark.parametrize("embed_dim,num_heads,num_kv_heads", HEAD_CONFIGS)
+def test_attention(embed_dim, num_heads, num_kv_heads):
+    layer = randomize(reference.Attention(embed_dim, num_heads, num_kv_heads))
+    actual = load(tl.MultiheadAttention(embed_dim, num_heads, num_kv_heads), weights_of(layer))
+    cache = tl.KVCache(SEQ_LEN, embed_dim // num_heads * num_kv_heads)
+    x = randn(SEQ_LEN, embed_dim)
     expected = layer.double()(x.double())
     for pos in range(SEQ_LEN):
         assert_close(attend(actual, to_tl(x[pos]), cache, pos), expected[pos], atol=2e-5)
 
 
-@pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
-def test_transformer_block(dim, n_heads, n_kv_heads):
-    layer = randomize(reference.TransformerBlock(dim, 3 * dim, n_heads, n_kv_heads))
-    actual = load(tl.TransformerBlock(dim, n_heads, n_kv_heads, 3 * dim), weights_of(layer))
-    cache = tl.KVCache(SEQ_LEN, dim // n_heads * n_kv_heads)
-    x = randn(SEQ_LEN, dim)
+@pytest.mark.parametrize("embed_dim,num_heads,num_kv_heads", HEAD_CONFIGS)
+def test_transformer_block(embed_dim, num_heads, num_kv_heads):
+    layer = randomize(reference.TransformerBlock(embed_dim, 3 * embed_dim, num_heads, num_kv_heads))
+    actual = load(tl.TransformerBlock(embed_dim, num_heads, num_kv_heads, 3 * embed_dim), weights_of(layer))
+    cache = tl.KVCache(SEQ_LEN, embed_dim // num_heads * num_kv_heads)
+    x = randn(SEQ_LEN, embed_dim)
     expected = layer.double()(x.double())
     for pos in range(SEQ_LEN):
         assert_close(actual.forward(to_tl(x[pos]), cache, pos), expected[pos], atol=5e-5)
@@ -252,7 +252,7 @@ def test_failed_load_changes_nothing(weights, kwargs, message):
         lambda: tl.FeedForward(4, -1),
         lambda: tl.MultiheadAttention(16, 3),
         lambda: tl.MultiheadAttention(16, 4, 3),
-        lambda: tl.MultiheadAttention(6, 2),  # odd head size
+        lambda: tl.MultiheadAttention(6, 2),  # odd head_dim
     ],
 )
 def test_invalid_sizes(create):
@@ -274,13 +274,13 @@ def run_in_chunks(forward, chunks):
 
 @pytest.mark.parametrize("leading", [(), (1,), (3,)])
 @pytest.mark.parametrize("chunks", CHUNKS)
-@pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
-def test_sequences_and_batches(dim, n_heads, n_kv_heads, chunks, leading):
-    attention = randomize(reference.Attention(dim, n_heads, n_kv_heads))
-    block = randomize(reference.TransformerBlock(dim, 3 * dim, n_heads, n_kv_heads))
-    tl_attention = load(tl.MultiheadAttention(dim, n_heads, n_kv_heads), weights_of(attention))
-    tl_block = load(tl.TransformerBlock(dim, n_heads, n_kv_heads, 3 * dim), weights_of(block))
-    x = randn(*leading, SEQ_LEN, dim)
+@pytest.mark.parametrize("embed_dim,num_heads,num_kv_heads", HEAD_CONFIGS)
+def test_sequences_and_batches(embed_dim, num_heads, num_kv_heads, chunks, leading):
+    attention = randomize(reference.Attention(embed_dim, num_heads, num_kv_heads))
+    block = randomize(reference.TransformerBlock(embed_dim, 3 * embed_dim, num_heads, num_kv_heads))
+    tl_attention = load(tl.MultiheadAttention(embed_dim, num_heads, num_kv_heads), weights_of(attention))
+    tl_block = load(tl.TransformerBlock(embed_dim, num_heads, num_kv_heads, 3 * embed_dim), weights_of(block))
+    x = randn(*leading, SEQ_LEN, embed_dim)
     for actual, layer, copies in ((tl_attention, attention, 3), (tl_block, block, 1)):
         cache = tl.KVCache(SEQ_LEN, actual.kv_dim, *leading)
         result = run_in_chunks(lambda pos, n: actual.forward(*[to_tl(x.narrow(-2, pos, n))] * copies, cache, pos), chunks)

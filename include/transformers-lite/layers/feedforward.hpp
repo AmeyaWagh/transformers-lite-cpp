@@ -11,7 +11,7 @@ namespace transformers_lite {
 /**
  * @brief Feed-forward network layer with SwiGLU activation.
  *
- * Implements: w2(silu(w1(x)) * w3(x))
+ * Implements: w2(silu(w1(input)) * w3(input))
  *
  * @tparam Device where to store and compute, e.g. CPU
  * @tparam T datatype
@@ -25,10 +25,10 @@ class FeedForward : public Module<Device, T> {
     /**
      * @brief Construct a layer that owns randomly initialized weights, see Linear.
      *
-     * @param dim transformer model dimension
+     * @param embedDim transformer model dimension
      * @param hiddenDim hidden layer dimension
      */
-    FeedForward(size_t dim, size_t hiddenDim) : m_w1(dim, hiddenDim), m_w2(hiddenDim, dim), m_w3(dim, hiddenDim) {}
+    FeedForward(size_t embedDim, size_t hiddenDim) : m_w1(embedDim, hiddenDim), m_w2(hiddenDim, embedDim), m_w3(embedDim, hiddenDim) {}
 
     /** @brief Views of all weights by name: "w1.weight", "w2.weight" and "w3.weight". Valid while this layer exists. */
     [[nodiscard]] auto stateDict() const -> StateDict<T> override {
@@ -40,12 +40,12 @@ class FeedForward : public Module<Device, T> {
     }
 
     /**
-     * @brief Forward pass: out = w2(silu(w1(x)) * w3(x))
+     * @brief Forward pass: out = w2(silu(w1(input)) * w3(input))
      *
      * Allocates the working buffers on the first call; subsequent calls reuse them.
      *
-     * @param input input tensor (..., dim)
-     * @return reference to the layer-owned output buffer (..., dim)
+     * @param input input tensor (..., embed_dim)
+     * @return reference to the layer-owned output buffer (..., embed_dim)
      */
     Tensor &forward(const Tensor &input) {
         // Works in place in w1's output buffer.
@@ -56,12 +56,12 @@ class FeedForward : public Module<Device, T> {
     }
 
     /** @brief Transformer model dimension. */
-    [[nodiscard]] auto dim() const -> size_t { return m_w1.inDim(); }
+    [[nodiscard]] auto embedDim() const -> size_t { return m_w1.inFeatures(); }
 
  private:
-    Linear m_w1; // dim -> hidden_dim
-    Linear m_w2; // hidden_dim -> dim
-    Linear m_w3; // dim -> hidden_dim
+    Linear m_w1; // embed_dim -> hidden_dim
+    Linear m_w2; // hidden_dim -> embed_dim
+    Linear m_w3; // embed_dim -> hidden_dim
 };
 
 } // namespace transformers_lite

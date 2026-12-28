@@ -28,9 +28,9 @@ def test_result_does_not_depend_on_operand_lifetime():
 
 @pytest.mark.parametrize("n", SIZES)
 @pytest.mark.parametrize("m", [1, 7, 40])
-def test_matmul(m, n):
+def test_linear(m, n):
     x, w = randn(n, seed=1), randn(m, n, seed=2)
-    assert_close(tl.matmul(to_tl(x), to_tl(w)), w.double() @ x.double(), atol=1e-5)
+    assert_close(tl.linear(to_tl(x), to_tl(w)), w.double() @ x.double(), atol=1e-5)
 
 
 @pytest.mark.parametrize("n", SIZES)
@@ -56,15 +56,15 @@ def test_softmax(n, shift):
     np.testing.assert_allclose(result.numpy().sum(), 1, rtol=1e-6)
 
 
-@pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
+@pytest.mark.parametrize("embed_dim,num_heads,num_kv_heads", HEAD_CONFIGS)
 @pytest.mark.parametrize("pos", [0, 1, 7, 100])
-def test_rope(dim, n_heads, n_kv_heads, pos):
-    head_size = dim // n_heads
-    q, k = randn(dim, seed=1), randn(n_kv_heads * head_size, seed=2)
-    q_out, k_out = tl.rope(to_tl(q), to_tl(k), pos, head_size)
+def test_rope(embed_dim, num_heads, num_kv_heads, pos):
+    head_dim = embed_dim // num_heads
+    q, k = randn(embed_dim, seed=1), randn(num_kv_heads * head_dim, seed=2)
+    q_out, k_out = tl.rope(to_tl(q), to_tl(k), pos, head_dim)
     position = torch.tensor([pos])
     for actual, source in [(q_out, q), (k_out, k)]:
-        expected = apply_rope(source.double().view(-1, 1, head_size), position).flatten()
+        expected = apply_rope(source.double().view(-1, 1, head_dim), position).flatten()
         assert_close(actual, expected, atol=2e-5)  # float32 angles lose precision as pos grows
 
 
@@ -76,13 +76,13 @@ def test_rope_leaves_inputs_unchanged():
     assert_close(tl_k, k, atol=0)
 
 
-@pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
+@pytest.mark.parametrize("embed_dim,num_heads,num_kv_heads", HEAD_CONFIGS)
 @pytest.mark.parametrize("queries,keys", [(1, 1), (1, 15), (1, 16), (1, 40), (17, 17), (3, 20), (20, 3)])
 @pytest.mark.parametrize("is_causal", [False, True])
-def test_scaled_dot_product_attention(dim, n_heads, n_kv_heads, queries, keys, is_causal):
-    head_size = dim // n_heads
-    q = randn(queries, n_heads, head_size, seed=1)
-    k, v = (randn(keys + 2, n_kv_heads, head_size, seed=s) for s in (2, 3))
+def test_scaled_dot_product_attention(embed_dim, num_heads, num_kv_heads, queries, keys, is_causal):
+    head_dim = embed_dim // num_heads
+    q = randn(queries, num_heads, head_dim, seed=1)
+    k, v = (randn(keys + 2, num_kv_heads, head_dim, seed=s) for s in (2, 3))
 
     def heads_first(x, length):  # the same calls work on both libraries' tensors
         return x.transpose(0, 1).narrow(1, 0, length)
@@ -92,16 +92,16 @@ def test_scaled_dot_product_attention(dim, n_heads, n_kv_heads, queries, keys, i
         heads_first(to_tl(k), keys),
         heads_first(to_tl(v), keys),
         is_causal=is_causal,
-        enable_gqa=n_kv_heads != n_heads,
+        enable_gqa=num_kv_heads != num_heads,
     )
-    repeats = n_heads // n_kv_heads
+    repeats = num_heads // num_kv_heads
     expected = F.scaled_dot_product_attention(
         heads_first(q.double(), queries),
         heads_first(k.double(), keys).repeat_interleave(repeats, 0),
         heads_first(v.double(), keys).repeat_interleave(repeats, 0),
         is_causal=is_causal,
     )
-    assert result.shape == (n_heads, queries, head_size)
+    assert result.shape == (num_heads, queries, head_dim)
     assert_close(result, expected, atol=1e-5)
 
 
@@ -114,9 +114,12 @@ def attention(query, key, value, **kwargs):
     [
         lambda: to_tl(randn(3)) + to_tl(randn(4)),
         lambda: to_tl(randn(4)) * to_tl(randn(2, 2)),
-        lambda: tl.matmul(to_tl(randn(3)), to_tl(randn(3, 4))),
+        lambda: tl.linear(to_tl(randn(3)), to_tl(randn(3, 4))),
+        lambda: tl.matmul(to_tl(randn(3)), to_tl(randn(4, 3))),
         lambda: tl.matmul(to_tl(randn()), to_tl(randn(3, 3))),
-        lambda: tl.matmul(to_tl(randn(3)), to_tl(randn(3))),
+        lambda: tl.matmul(to_tl(randn(2, 3)), to_tl(randn(2, 3, 4))),
+        lambda: tl.linear(to_tl(randn()), to_tl(randn(3, 3))),
+        lambda: tl.linear(to_tl(randn(3)), to_tl(randn(3))),
         lambda: tl.rope(to_tl(randn(3, 8)), to_tl(randn(2, 8)), 0, 4),
         lambda: attention((2, 2, 3, 4), (3, 2, 3, 4), (3, 2, 3, 4)),
         lambda: attention((1, 2, 2, 3, 4), (1, 2, 2, 3, 4), (1, 2, 2, 3, 4)),
@@ -149,9 +152,9 @@ LEADING = [(5,), (1,), (3, 5), (2, 3, 5)]
 
 
 @pytest.mark.parametrize("leading", LEADING)
-def test_matmul_and_rms_norm_with_leading_dims(leading):
+def test_linear_and_rms_norm_with_leading_dims(leading):
     x, w, norm = randn(*leading, 33, seed=1), randn(20, 33, seed=2), randn(33, seed=3)
-    assert_close(tl.matmul(to_tl(x), to_tl(w)), F.linear(x.double(), w.double()), atol=1e-5)
+    assert_close(tl.linear(to_tl(x), to_tl(w)), F.linear(x.double(), w.double()), atol=1e-5)
     assert_close(tl.rms_norm(to_tl(x), to_tl(norm)), F.rms_norm(x.double(), (33,), norm.double(), eps=EPS), atol=1e-5)
 
 
@@ -165,9 +168,18 @@ def test_rope_with_leading_dims(leading):
 
 
 @pytest.mark.parametrize("is_causal", [False, True])
-@pytest.mark.parametrize("n_kv_heads", [1, 2, 4])
-def test_batched_scaled_dot_product_attention(n_kv_heads, is_causal):
-    q, k, v = randn(3, 7, 4, 18, seed=1), randn(3, 9, n_kv_heads, 18, seed=2), randn(3, 9, n_kv_heads, 18, seed=3)
+@pytest.mark.parametrize("num_kv_heads", [1, 2, 4])
+def test_batched_scaled_dot_product_attention(num_kv_heads, is_causal):
+    q, k, v = randn(3, 7, 4, 18, seed=1), randn(3, 9, num_kv_heads, 18, seed=2), randn(3, 9, num_kv_heads, 18, seed=3)
     result = tl.scaled_dot_product_attention(*(to_tl(x).transpose(1, 2) for x in (q, k, v)), is_causal=is_causal, enable_gqa=True)
-    k, v = (x.double().transpose(1, 2).repeat_interleave(4 // n_kv_heads, 1) for x in (k, v))
+    k, v = (x.double().transpose(1, 2).repeat_interleave(4 // num_kv_heads, 1) for x in (k, v))
     assert_close(result, F.scaled_dot_product_attention(q.double().transpose(1, 2), k, v, is_causal=is_causal), atol=1e-5)
+
+
+@pytest.mark.parametrize("leading", [(), *LEADING])
+@pytest.mark.parametrize("n,m", [(1, 1), (3, 5), (16, 1), (33, 20), (1, 7)])
+def test_matmul(n, m, leading):
+    x, packed, flipped = randn(*leading, n, seed=1), randn(n, m, seed=2), randn(m, n, seed=3)
+    assert_close(tl.matmul(to_tl(x), to_tl(packed)), x.double() @ packed.double(), atol=1e-5)
+    # A transposed view uses the other kernel
+    assert_close(tl.matmul(to_tl(x), to_tl(flipped).transpose(0, 1)), x.double() @ flipped.double().T, atol=1e-5)

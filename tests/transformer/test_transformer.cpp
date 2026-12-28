@@ -34,19 +34,19 @@ class TransformerFixture : public ::testing::Test {
 
         int cfg[7];
         std::fread(cfg, sizeof(int), 7, f);
-        config.dim = cfg[0];
+        config.embed_dim = cfg[0];
         config.hidden_dim = cfg[1];
-        config.n_layers = cfg[2];
-        config.n_heads = cfg[3];
-        config.n_kv_heads = cfg[4];
+        config.num_layers = cfg[2];
+        config.num_heads = cfg[3];
+        config.num_kv_heads = cfg[4];
         config.vocab_size = cfg[5];
         config.seq_len = cfg[6];
 
-        const size_t L = static_cast<size_t>(config.n_layers);
-        const size_t D = static_cast<size_t>(config.dim);
+        const size_t L = static_cast<size_t>(config.num_layers);
+        const size_t D = static_cast<size_t>(config.embed_dim);
         const size_t H = static_cast<size_t>(config.hidden_dim);
-        const size_t Nh = static_cast<size_t>(config.n_heads);
-        const size_t Nk = static_cast<size_t>(config.n_kv_heads);
+        const size_t Nh = static_cast<size_t>(config.num_heads);
+        const size_t Nk = static_cast<size_t>(config.num_kv_heads);
         const size_t V = static_cast<size_t>(config.vocab_size);
         const size_t hs = D / Nh;
         (void)hs;

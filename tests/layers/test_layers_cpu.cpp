@@ -99,7 +99,7 @@ TEST(LinearTest, OutDimMatchesWeightRows) {
     auto w = zeros(Shape(5, DIM));
     Linear<CPU, float> layer(w.shape()[1], w.shape()[0]);
     layer.loadStateDict({{"weight", w}});
-    EXPECT_EQ(layer.outDim(), 5u);
+    EXPECT_EQ(layer.outFeatures(), 5u);
 }
 
 // ── FeedForward ───────────────────────────────────────────────────────────────
@@ -149,7 +149,7 @@ TEST(FeedForwardTest, ZeroW1GivesZeroOutput) {
 }
 
 TEST(FeedForwardTest, KnownArithmetic) {
-    // dim=2, hidden_dim=2, w1=w2=w3=I(2×2), in=[1,1]
+    // embed_dim=2, hidden_dim=2, w1=w2=w3=I(2×2), in=[1,1]
     // hb  = I @ [1,1] = [1,1]
     // hb2 = I @ [1,1] = [1,1]
     // silu(hb) = [silu(1), silu(1)]
@@ -350,7 +350,7 @@ TEST(RandomInitTest, LinearOwnsBoundedWeightsAndIsReproducible) {
 }
 
 TEST(RandomInitTest, ModelRunsAndCanBeMoved) {
-    const TransformerConfig config{.dim = 8, .hidden_dim = 12, .n_layers = 2, .n_heads = 2, .n_kv_heads = 1, .vocab_size = 11, .seq_len = 6};
+    const TransformerConfig config{.embed_dim = 8, .hidden_dim = 12, .num_layers = 2, .num_heads = 2, .num_kv_heads = 1, .vocab_size = 11, .seq_len = 6};
     Transformer<CPU, float> model(config);
     const Tensor<CPU, float> before(model.forward(3, 0));
     Transformer<CPU, float> moved(std::move(model));
@@ -361,10 +361,10 @@ TEST(RandomInitTest, ModelRunsAndCanBeMoved) {
         EXPECT_EQ(after[i], before[i]);
     }
     EXPECT_THROW((MultiheadAttention<CPU, float>(8, 3)), std::invalid_argument);
-    EXPECT_THROW((MultiheadAttention<CPU, float>(6, 2)), std::invalid_argument); // odd head size
+    EXPECT_THROW((MultiheadAttention<CPU, float>(6, 2)), std::invalid_argument); // odd head_dim
 }
 
-static const TransformerConfig kConfig{.dim = 8, .hidden_dim = 12, .n_layers = 2, .n_heads = 2, .n_kv_heads = 1, .vocab_size = 11, .seq_len = 6};
+static const TransformerConfig kConfig{.embed_dim = 8, .hidden_dim = 12, .num_layers = 2, .num_heads = 2, .num_kv_heads = 1, .vocab_size = 11, .seq_len = 6};
 
 static void expectSameLogits(Transformer<CPU, float> &actual, Transformer<CPU, float> &expected) {
     for (int pos = 0; pos < 3; ++pos) {

@@ -88,14 +88,30 @@ struct Ops<CPU, T> {
         }
     }
 
-    /** @brief out[r] = weights (outDim, inDim) * input[r] for each of numRows rows. */
-    static void matmul(T *out, const T *input, const T *weights, size_t inDim, size_t outDim, size_t numRows) {
-        size_t i;
-#pragma omp parallel for private(i)
-        for (i = 0; i < outDim; i++) {
-            // All rows for one weight row, so that the weights are read from memory only once.
+    // Both compute out (numRows, cols) = input (numRows, inner) @ other (inner, cols). They give the same result, and
+    // differ in how other is stored.
+
+    /** @brief For other stored column by column: each output is one dot product. */
+    static void matmulByColumn(T *out, const T *input, const T *other, size_t inner, size_t cols, size_t numRows) {
+        size_t c;
+#pragma omp parallel for private(c)
+        for (c = 0; c < cols; c++) {
+            // All input rows for one column, so that other is read from memory only once.
             for (size_t r = 0; r < numRows; r++) {
-                out[(r * outDim) + i] = dot(weights + (i * inDim), input + (r * inDim), inDim);
+                out[(r * cols) + c] = dot(other + (c * inner), input + (r * inner), inner);
+            }
+        }
+    }
+
+    /** @brief For other stored row by row: each output row is a weighted sum of the rows of other. */
+    static void matmulByRow(T *out, const T *input, const T *other, size_t inner, size_t cols, size_t numRows) {
+        size_t r;
+#pragma omp parallel for private(r) if (numRows > 1)
+        for (r = 0; r < numRows; r++) {
+            T *out_row = out + (r * cols);
+            std::fill_n(out_row, cols, T(0));
+            for (size_t i = 0; i < inner; i++) {
+                addScaled(out_row, other + (i * cols), input[(r * inner) + i], cols);
             }
         }
     }
@@ -114,16 +130,16 @@ struct Ops<CPU, T> {
         }
     }
 
-    static void rope(T *query, T *keys, int pos, size_t headSize, size_t dim, size_t kvDim) {
-        for (size_t i = 0; i < dim; i += 2) {
-            size_t head_dim = i % headSize;
-            T freq = static_cast<T>(1) / std::pow(static_cast<T>(10000), head_dim / static_cast<T>(headSize));
+    static void rope(T *query, T *key, int pos, size_t headDim, size_t embedDim, size_t kvDim) {
+        for (size_t i = 0; i < embedDim; i += 2) {
+            size_t index = i % headDim; // within the head
+            T freq = static_cast<T>(1) / std::pow(static_cast<T>(10000), index / static_cast<T>(headDim));
             T theta = static_cast<T>(pos) * freq;
             T fcr = std::cos(theta);
             T fci = std::sin(theta);
             size_t rotn = i < kvDim ? 2 : 1;
             for (size_t r = 0; r < rotn; r++) {
-                T *vec = r == 0 ? query : keys;
+                T *vec = r == 0 ? query : key;
                 T real = vec[i];
                 T imag = vec[i + 1];
                 vec[i] = (real * fcr) - (imag * fci);
@@ -162,12 +178,12 @@ struct Ops<CPU, T> {
                                           TensorView<T> &attBuf, bool isCausal, size_t pastKeys) {
         const size_t rank = query.shape().numDims();
         const size_t batch_size = rank == 4 ? query.shape()[0] : 1;
-        const size_t n_heads = query.shape()[rank - 3];
+        const size_t num_heads = query.shape()[rank - 3];
         const size_t n_queries = query.shape()[rank - 2];
-        const size_t head_size = query.shape()[rank - 1];
+        const size_t head_dim = query.shape()[rank - 1];
         const size_t n_keys = key.shape()[rank - 2];
-        const size_t queries_per_kv = n_heads / key.shape()[rank - 3];
-        const T scale = static_cast<T>(1) / std::sqrt(static_cast<T>(head_size));
+        const size_t queries_per_kv = num_heads / key.shape()[rank - 3];
+        const T scale = static_cast<T>(1) / std::sqrt(static_cast<T>(head_dim));
 
         // Offset of the first row of one head.
         const auto headOffset = [rank](const Shape &shape, size_t batch, size_t head) {
@@ -180,9 +196,9 @@ struct Ops<CPU, T> {
 
         size_t i;
 #pragma omp parallel for private(i)
-        for (i = 0; i < batch_size * n_heads; i++) {
-            const size_t batch = i / n_heads;
-            const size_t head = i % n_heads;
+        for (i = 0; i < batch_size * num_heads; i++) {
+            const size_t batch = i / num_heads;
+            const size_t head = i % num_heads;
             const T *query_h = query.data() + headOffset(query.shape(), batch, head);
             const T *key_h = key.data() + headOffset(key.shape(), batch, head / queries_per_kv);
             const T *value_h = value.data() + headOffset(value.shape(), batch, head / queries_per_kv);
@@ -195,13 +211,13 @@ struct Ops<CPU, T> {
                 const size_t visible = isCausal ? std::min(pastKeys + q + 1, n_keys) : n_keys;
 
                 for (size_t t = 0; t < visible; t++) {
-                    att[t] = dot(query_row, key_h + (t * key_stride), head_size) * scale;
+                    att[t] = dot(query_row, key_h + (t * key_stride), head_dim) * scale;
                 }
                 softmax(att, visible);
 
-                std::fill_n(out_row, head_size, T(0));
+                std::fill_n(out_row, head_dim, T(0));
                 for (size_t t = 0; t < visible; t++) {
-                    addScaled(out_row, value_h + (t * value_stride), att[t], head_size);
+                    addScaled(out_row, value_h + (t * value_stride), att[t], head_dim);
                 }
             }
         }

@@ -15,9 +15,9 @@ static Tensor<CPU, float> makeTensor(std::initializer_list<float> vals) {
     return Tensor<CPU, float>(Shape(v.size()), v);
 }
 
-// ── matmul ───────────────────────────────────────────────────────────────────
+// ── linear ───────────────────────────────────────────────────────────────────
 
-TEST(MatmulCPU, SquareMatrix) {
+TEST(LinearCPU, SquareMatrix) {
     // W(2,2) @ x(2) -> out(2)
     // W = [[1,2],[3,4]], x = [1,1] -> out = [3, 7]
     Tensor<CPU, float> w(Shape(2, 2));
@@ -28,13 +28,13 @@ TEST(MatmulCPU, SquareMatrix) {
     auto x = makeTensor({1.f, 1.f});
     Tensor<CPU, float> out(Shape(2));
 
-    out = matmul(x, w);
+    out = linear(x, w);
 
     EXPECT_FLOAT_EQ(out(0), 3.f);
     EXPECT_FLOAT_EQ(out(1), 7.f);
 }
 
-TEST(MatmulCPU, RectangularMatrix) {
+TEST(LinearCPU, RectangularMatrix) {
     // W(2,3) @ x(3) -> out(2)
     // W = [[1,2,3],[4,5,6]], x = [1,1,1] -> out = [6, 15]
     Tensor<CPU, float> w(Shape(2, 3));
@@ -47,13 +47,13 @@ TEST(MatmulCPU, RectangularMatrix) {
     auto x = makeTensor({1.f, 1.f, 1.f});
     Tensor<CPU, float> out(Shape(2));
 
-    out = matmul(x, w);
+    out = linear(x, w);
 
     EXPECT_FLOAT_EQ(out(0), 6.f);
     EXPECT_FLOAT_EQ(out(1), 15.f);
 }
 
-TEST(MatmulCPU, ZeroVector) {
+TEST(LinearCPU, ZeroVector) {
     Tensor<CPU, float> w(Shape(2, 2));
     w(0, 0) = 1.f;
     w(0, 1) = 2.f;
@@ -62,10 +62,61 @@ TEST(MatmulCPU, ZeroVector) {
     auto x = makeTensor({0.f, 0.f});
     Tensor<CPU, float> out(Shape(2));
 
-    out = matmul(x, w);
+    out = linear(x, w);
 
     EXPECT_FLOAT_EQ(out(0), 0.f);
     EXPECT_FLOAT_EQ(out(1), 0.f);
+}
+
+// ── matmul ───────────────────────────────────────────────────────────────────
+
+TEST(MatmulCPU, MultipliesByColumnsOfOther) {
+    const auto x = makeTensor({1.f, 1.f});
+    std::vector<float> values{1.f, 2.f, 3.f, 4.f};
+    const Tensor<CPU, float> w(Shape(2, 2), values);
+    Tensor<CPU, float> out;
+    out = matmul(x, w);
+    EXPECT_EQ(std::vector<float>(out.data(), out.data() + 2), (std::vector<float>{4.f, 6.f}));
+    out = linear(x, w); // multiplies by the rows instead
+    EXPECT_EQ(std::vector<float>(out.data(), out.data() + 2), (std::vector<float>{3.f, 7.f}));
+}
+
+TEST(MatmulCPU, MatchesReferenceForEveryLayout) {
+    constexpr size_t rows = 3, inner = 18, cols = 20; // longer than one AVX-512 vector, plus a tail
+    auto numbered = [](const Shape &shape) {
+        Tensor<CPU, float> t(shape);
+        for (size_t i = 0; i < t.size(); ++i)
+            t[i] = static_cast<float>((i * 7) % 11) - 5.f; // small integers, so the results are exact
+        return t;
+    };
+    const auto input = numbered(Shape(rows, inner));
+    const auto packed = numbered(Shape(inner, cols));
+    const auto flipped = numbered(Shape(cols, inner));
+    const Tensor<CPU, float> others[] = {Tensor<CPU, float>(packed.view(packed.shape())), Tensor<CPU, float>(flipped.transpose(0, 1))};
+    ASSERT_FALSE(TensorView<float>(flipped.transpose(0, 1)).isContiguous());
+    for (const auto &other : others) {
+        Tensor<CPU, float> out;
+        out = matmul(input, other);
+        ASSERT_EQ(out.shape(), Shape(rows, cols));
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t c = 0; c < cols; ++c) {
+                float expected = 0.f;
+                for (size_t i = 0; i < inner; ++i)
+                    expected += input(r, i) * other(i, c);
+                ASSERT_EQ(out(r, c), expected) << r << " " << c;
+            }
+    }
+}
+
+TEST(MatmulCPU, RejectsBadShapesAndLayouts) {
+    const Tensor<CPU, float> x(Shape(3)), w(Shape(4, 3));
+    EXPECT_NO_THROW((void)linear(x, w));
+    EXPECT_THROW((void)matmul(x, w), std::invalid_argument);
+    EXPECT_NO_THROW((void)matmul(x, Tensor<CPU, float>(w.transpose(0, 1))));
+    EXPECT_THROW((void)matmul(x, x), std::invalid_argument);
+    const Tensor<CPU, float> wide(Shape(3, 5));
+    const Tensor<CPU, float> gaps(wide.narrow(1, 0, 4)); // (3, 4), part of a wider matrix
+    EXPECT_THROW((void)matmul(x, gaps), std::invalid_argument);
 }
 
 // ── add ───────────────────────────────────────────────────────────────────────
@@ -182,14 +233,14 @@ TEST(RopeCPU, ZeroPosIsIdentity) {
 }
 
 TEST(RopeCPU, MatchesScalarReference) {
-    // Reference: apply rotation manually for pos=3, head_size=4
+    // Reference: apply rotation manually for pos=3, head_dim=4
     const int pos = 3;
-    const size_t head_size = 4;
+    const size_t head_dim = 4;
     auto q = makeTensor({1.f, 0.f, 0.f, 1.f});
     auto k = makeTensor({1.f, 0.f, 0.f, 1.f});
 
-    auto ref_rotate = [&](float v0, float v1, size_t head_dim) -> std::pair<float, float> {
-        float freq = 1.f / std::pow(10000.f, head_dim / static_cast<float>(head_size));
+    auto ref_rotate = [&](float v0, float v1, size_t index) -> std::pair<float, float> {
+        float freq = 1.f / std::pow(10000.f, index / static_cast<float>(head_dim));
         float theta = pos * freq;
         return {v0 * std::cos(theta) - v1 * std::sin(theta), v0 * std::sin(theta) + v1 * std::cos(theta)};
     };
@@ -198,7 +249,7 @@ TEST(RopeCPU, MatchesScalarReference) {
     auto [q2, q3] = ref_rotate(0.f, 1.f, 2);
     auto [k0, k1] = ref_rotate(1.f, 0.f, 0);
 
-    q = rope(q, k, pos, head_size);
+    q = rope(q, k, pos, head_dim);
 
     EXPECT_NEAR(q[0], q0, 1e-5f);
     EXPECT_NEAR(q[1], q1, 1e-5f);
@@ -211,16 +262,16 @@ TEST(RopeCPU, MatchesScalarReference) {
 TEST(RopeCPU, KRotatedAsKVDimSideEffect) {
     // k is rotated in-place as a side effect; original q tensor also picks up the rotation
     const int pos = 1;
-    const size_t head_size = 2;
+    const size_t head_dim = 2;
     auto q = makeTensor({1.f, 0.f});
     auto k = makeTensor({0.f, 1.f});
 
-    float freq = 1.f / std::pow(10000.f, 0.f / 2.f); // head_dim=0
+    float freq = 1.f / std::pow(10000.f, 0.f / 2.f); // index=0
     float theta = pos * freq;                        // = 1.0
     float expected_k0 = 0.f * std::cos(theta) - 1.f * std::sin(theta);
     float expected_k1 = 0.f * std::sin(theta) + 1.f * std::cos(theta);
 
-    q = rope(q, k, pos, head_size);
+    q = rope(q, k, pos, head_dim);
 
     EXPECT_NEAR(k[0], expected_k0, 1e-5f);
     EXPECT_NEAR(k[1], expected_k1, 1e-5f);
@@ -265,12 +316,12 @@ static Tensor<CPU, float> refAttention(const Tensor<CPU, float> &q, const Tensor
 TEST(ScaledDotProductAttentionCPU, MatchesReferenceForPackedAndStridedInputs) {
     constexpr size_t heads = 4;
     for (const size_t size : {1, 6, 16, 35}) {
-        for (const size_t kvHeads : {1, 2, 4}) {
+        for (const size_t numKvHeads : {1, 2, 4}) {
             for (const auto &[queries, keys] : {std::pair<size_t, size_t>{1, 1}, {1, 20}, {5, 5}, {3, 20}, {20, 3}}) {
                 // (seq, heads, size) in memory, seen as (heads, seq, size); one spare row must stay unused
                 auto qSeq = makeWave(Shape(queries, heads, size), 0.7f);
-                auto kSeq = makeWave(Shape(keys + 1, kvHeads, size), 1.3f);
-                auto vSeq = makeWave(Shape(keys + 1, kvHeads, size), 2.1f);
+                auto kSeq = makeWave(Shape(keys + 1, numKvHeads, size), 1.3f);
+                auto vSeq = makeWave(Shape(keys + 1, numKvHeads, size), 2.1f);
                 const Tensor<CPU, float> q(qSeq.transpose(0, 1));
                 const Tensor<CPU, float> k(kSeq.transpose(0, 1).narrow(1, 0, keys));
                 const Tensor<CPU, float> v(vSeq.transpose(0, 1).narrow(1, 0, keys));
@@ -282,7 +333,7 @@ TEST(ScaledDotProductAttentionCPU, MatchesReferenceForPackedAndStridedInputs) {
                     packed = scaledDotProductAttention(q.contiguous(), k.contiguous(), v.contiguous(), att, causal);
                     ASSERT_EQ(strided.shape(), Shape(heads, queries, size));
                     for (size_t i = 0; i < expected.size(); ++i) {
-                        ASSERT_NEAR(strided[i], expected[i], 1e-5f) << "size " << size << " kvHeads " << kvHeads << " causal " << causal << " at " << i;
+                        ASSERT_NEAR(strided[i], expected[i], 1e-5f) << "size " << size << " numKvHeads " << numKvHeads << " causal " << causal << " at " << i;
                         ASSERT_EQ(strided[i], packed[i]);
                     }
                 }
