@@ -87,6 +87,102 @@ inline float dotAVX512(const float *lhs, const float *rhs, size_t len) {
 }
 
 /**
+ * @brief Dot products of each of Rows input rows with each of Cols columns of other, computed together.
+ *
+ * A multiply-add takes a few cycles, but the CPU can start a new one in each. dotAVX512 has one sum, so it mostly waits
+ * for the previous step; here there are Rows * Cols independent sums to work on. Each one adds up in the same order as in
+ * dotAVX512, so the results are identical.
+ *
+ * @param out Rows rows, outStride apart
+ * @param input Rows rows of inner values
+ * @param other Cols columns of inner values, stored one after another
+ * @param prefetchNext start loading the next Cols columns from memory, because the CPU doesn't predict this access pattern well
+ */
+template <size_t Rows, size_t Cols>
+inline void dotBlockAVX512(float *out, size_t outStride, const float *input, const float *other, size_t inner, bool prefetchNext) {
+    __m512 sums[Rows][Cols];
+    for (auto &row : sums) {
+        for (auto &sum : row) {
+            sum = _mm512_setzero_ps();
+        }
+    }
+
+    // Add the products of the next 16 values to each sum. load reads them, given a pointer to the start of a row or column.
+    const auto addProducts = [&](auto load) {
+        __m512 columns[Cols];
+#pragma GCC unroll 8
+        for (size_t c = 0; c < Cols; ++c) {
+            columns[c] = load(other + (c * inner));
+        }
+#pragma GCC unroll 8
+        for (size_t r = 0; r < Rows; ++r) {
+            const __m512 row = load(input + (r * inner));
+#pragma GCC unroll 8
+            for (size_t c = 0; c < Cols; ++c) {
+                sums[r][c] = _mm512_fmadd_ps(columns[c], row, sums[r][c]);
+            }
+        }
+    };
+    size_t i = 0;
+    for (; i + 16 <= inner; i += 16) {
+        if (prefetchNext) {
+#pragma GCC unroll 8
+            for (size_t c = Cols; c < 2 * Cols; ++c) {
+                _mm_prefetch(reinterpret_cast<const char *>(other + (c * inner) + i), _MM_HINT_T0);
+            }
+        }
+        addProducts([i](const float *start) { return _mm512_loadu_ps(start + i); });
+    }
+    if (i < inner) {
+        const __mmask16 mask = firstAVX512(inner - i);
+        addProducts([i, mask](const float *start) { return _mm512_maskz_loadu_ps(mask, start + i); });
+    }
+
+    for (size_t r = 0; r < Rows; ++r) {
+        for (size_t c = 0; c < Cols; ++c) {
+            out[(r * outStride) + c] = _mm512_reduce_add_ps(sums[r][c]);
+        }
+    }
+}
+
+/** @brief Dot products of all input rows with Cols columns of other: blocks of Rows rows, then one smaller block for the rest. */
+template <size_t Rows, size_t Cols>
+inline void dotRowsAVX512(float *out, size_t outStride, const float *input, const float *other, size_t inner, size_t numRows, bool prefetchNext) {
+    size_t r = 0;
+    for (; r + Rows <= numRows; r += Rows) {
+        dotBlockAVX512<Rows, Cols>(out + (r * outStride), outStride, input + (r * inner), other, inner, prefetchNext && r == 0);
+    }
+    if constexpr (Rows > 1) {
+        dotRowsAVX512<Rows - 1, Cols>(out + (r * outStride), outStride, input + (r * inner), other, inner, numRows - r, prefetchNext && r == 0);
+    }
+}
+
+/**
+ * @brief Ops::matmulByColumn for several input rows, in blocks of 6 rows by 4 columns.
+ *
+ * The 24 sums, 4 columns and a row fit in the 32 AVX-512 registers. With fewer than 6 rows, most of the time goes to loading
+ * other from memory, and it is faster to read one column at a time.
+ */
+inline void matmulByColumnAVX512(float *out, const float *input, const float *other, size_t inner, size_t cols, size_t numRows) {
+    constexpr size_t block_rows = 6;
+    constexpr size_t block_cols = 4;
+    const size_t num_blocks = (cols + block_cols - 1) / block_cols;
+    size_t b;
+#pragma omp parallel for private(b)
+    for (b = 0; b < num_blocks; b++) {
+        const size_t begin = b * block_cols;
+        const size_t end = std::min(begin + block_cols, cols);
+        if (numRows >= block_rows && end - begin == block_cols) {
+            dotRowsAVX512<block_rows, block_cols>(out + begin, cols, input, other + (begin * inner), inner, numRows, /*prefetchNext=*/true);
+            continue;
+        }
+        for (size_t c = begin; c < end; ++c) {
+            dotRowsAVX512<block_rows, 1>(out + c, cols, input, other + (c * inner), inner, numRows, /*prefetchNext=*/false);
+        }
+    }
+}
+
+/**
  * @brief e^x for 16 floats, accurate to within one unit in the last place.
  *
  * Splits x into n * ln(2) + r with |r| <= ln(2) / 2, so that e^x = 2^n * e^r, and approximates e^r with a polynomial

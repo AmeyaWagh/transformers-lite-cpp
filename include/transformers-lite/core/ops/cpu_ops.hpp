@@ -93,6 +93,12 @@ struct Ops<CPU, T> {
 
     /** @brief For other stored column by column: each output is one dot product. */
     static void matmulByColumn(T *out, const T *input, const T *other, size_t inner, size_t cols, size_t numRows) {
+        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
+            if (numRows > 1) {
+                matmulByColumnAVX512(out, input, other, inner, cols, numRows);
+                return;
+            }
+        }
         size_t c;
 #pragma omp parallel for private(c)
         for (c = 0; c < cols; c++) {
