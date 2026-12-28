@@ -1,4 +1,7 @@
+#include <algorithm>
+#include <cmath>
 #include <gtest/gtest.h>
+#include <utility>
 
 #include <transformers-lite/core/ops.hpp>
 #include <transformers-lite/core/tensor.hpp>
@@ -12,9 +15,9 @@ static Tensor<CPU, float> makeTensor(std::initializer_list<float> vals) {
     return Tensor<CPU, float>(Shape(v.size()), v);
 }
 
-// ── matmul ───────────────────────────────────────────────────────────────────
+// ── linear ───────────────────────────────────────────────────────────────────
 
-TEST(MatmulCPU, SquareMatrix) {
+TEST(LinearCPU, SquareMatrix) {
     // W(2,2) @ x(2) -> out(2)
     // W = [[1,2],[3,4]], x = [1,1] -> out = [3, 7]
     Tensor<CPU, float> w(Shape(2, 2));
@@ -25,13 +28,13 @@ TEST(MatmulCPU, SquareMatrix) {
     auto x = makeTensor({1.f, 1.f});
     Tensor<CPU, float> out(Shape(2));
 
-    out = matmul(x, w);
+    out = linear(x, w);
 
     EXPECT_FLOAT_EQ(out(0), 3.f);
     EXPECT_FLOAT_EQ(out(1), 7.f);
 }
 
-TEST(MatmulCPU, RectangularMatrix) {
+TEST(LinearCPU, RectangularMatrix) {
     // W(2,3) @ x(3) -> out(2)
     // W = [[1,2,3],[4,5,6]], x = [1,1,1] -> out = [6, 15]
     Tensor<CPU, float> w(Shape(2, 3));
@@ -44,13 +47,13 @@ TEST(MatmulCPU, RectangularMatrix) {
     auto x = makeTensor({1.f, 1.f, 1.f});
     Tensor<CPU, float> out(Shape(2));
 
-    out = matmul(x, w);
+    out = linear(x, w);
 
     EXPECT_FLOAT_EQ(out(0), 6.f);
     EXPECT_FLOAT_EQ(out(1), 15.f);
 }
 
-TEST(MatmulCPU, ZeroVector) {
+TEST(LinearCPU, ZeroVector) {
     Tensor<CPU, float> w(Shape(2, 2));
     w(0, 0) = 1.f;
     w(0, 1) = 2.f;
@@ -59,10 +62,61 @@ TEST(MatmulCPU, ZeroVector) {
     auto x = makeTensor({0.f, 0.f});
     Tensor<CPU, float> out(Shape(2));
 
-    out = matmul(x, w);
+    out = linear(x, w);
 
     EXPECT_FLOAT_EQ(out(0), 0.f);
     EXPECT_FLOAT_EQ(out(1), 0.f);
+}
+
+// ── matmul ───────────────────────────────────────────────────────────────────
+
+TEST(MatmulCPU, MultipliesByColumnsOfOther) {
+    const auto x = makeTensor({1.f, 1.f});
+    std::vector<float> values{1.f, 2.f, 3.f, 4.f};
+    const Tensor<CPU, float> w(Shape(2, 2), values);
+    Tensor<CPU, float> out;
+    out = matmul(x, w);
+    EXPECT_EQ(std::vector<float>(out.data(), out.data() + 2), (std::vector<float>{4.f, 6.f}));
+    out = linear(x, w); // multiplies by the rows instead
+    EXPECT_EQ(std::vector<float>(out.data(), out.data() + 2), (std::vector<float>{3.f, 7.f}));
+}
+
+TEST(MatmulCPU, MatchesReferenceForEveryLayout) {
+    constexpr size_t rows = 3, inner = 18, cols = 20; // longer than one AVX-512 vector, plus a tail
+    auto numbered = [](const Shape &shape) {
+        Tensor<CPU, float> t(shape);
+        for (size_t i = 0; i < t.size(); ++i)
+            t[i] = static_cast<float>((i * 7) % 11) - 5.f; // small integers, so the results are exact
+        return t;
+    };
+    const auto input = numbered(Shape(rows, inner));
+    const auto packed = numbered(Shape(inner, cols));
+    const auto flipped = numbered(Shape(cols, inner));
+    const Tensor<CPU, float> others[] = {Tensor<CPU, float>(packed.view(packed.shape())), Tensor<CPU, float>(flipped.transpose(0, 1))};
+    ASSERT_FALSE(TensorView<float>(flipped.transpose(0, 1)).isContiguous());
+    for (const auto &other : others) {
+        Tensor<CPU, float> out;
+        out = matmul(input, other);
+        ASSERT_EQ(out.shape(), Shape(rows, cols));
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t c = 0; c < cols; ++c) {
+                float expected = 0.f;
+                for (size_t i = 0; i < inner; ++i)
+                    expected += input(r, i) * other(i, c);
+                ASSERT_EQ(out(r, c), expected) << r << " " << c;
+            }
+    }
+}
+
+TEST(MatmulCPU, RejectsBadShapesAndLayouts) {
+    const Tensor<CPU, float> x(Shape(3)), w(Shape(4, 3));
+    EXPECT_NO_THROW((void)linear(x, w));
+    EXPECT_THROW((void)matmul(x, w), std::invalid_argument);
+    EXPECT_NO_THROW((void)matmul(x, Tensor<CPU, float>(w.transpose(0, 1))));
+    EXPECT_THROW((void)matmul(x, x), std::invalid_argument);
+    const Tensor<CPU, float> wide(Shape(3, 5));
+    const Tensor<CPU, float> gaps(wide.narrow(1, 0, 4)); // (3, 4), part of a wider matrix
+    EXPECT_THROW((void)matmul(x, gaps), std::invalid_argument);
 }
 
 // ── add ───────────────────────────────────────────────────────────────────────
@@ -117,6 +171,21 @@ TEST(HadamardProdCPU, WithZero) {
     EXPECT_FLOAT_EQ(result(2), 0.f);
 }
 
+// ── elementwise shapes ───────────────────────────────────────────────────────
+
+TEST(ElementwiseCPU, RejectsDifferentShapes) {
+    const Tensor<CPU, float> a(Shape(2, 3));
+    // Smaller, larger, broadcastable, and two with the same number of elements.
+    for (const Shape &shape : {Shape(2, 2), Shape(3, 3), Shape(3), Shape(3, 2), Shape(6)}) {
+        const Tensor<CPU, float> b(shape);
+        EXPECT_THROW((void)(a + b), std::invalid_argument) << shape;
+        EXPECT_THROW((void)(a - b), std::invalid_argument) << shape;
+        EXPECT_THROW((void)(a * b), std::invalid_argument) << shape;
+        EXPECT_THROW((void)(a / b), std::invalid_argument) << shape;
+    }
+    EXPECT_NO_THROW((void)(a + a));
+}
+
 // ── silu ─────────────────────────────────────────────────────────────────────
 
 TEST(SiluCPU, ZeroIsZero) {
@@ -164,14 +233,14 @@ TEST(RopeCPU, ZeroPosIsIdentity) {
 }
 
 TEST(RopeCPU, MatchesScalarReference) {
-    // Reference: apply rotation manually for pos=3, head_size=4
+    // Reference: apply rotation manually for pos=3, head_dim=4
     const int pos = 3;
-    const size_t head_size = 4;
+    const size_t head_dim = 4;
     auto q = makeTensor({1.f, 0.f, 0.f, 1.f});
     auto k = makeTensor({1.f, 0.f, 0.f, 1.f});
 
-    auto ref_rotate = [&](float v0, float v1, size_t head_dim) -> std::pair<float, float> {
-        float freq = 1.f / std::pow(10000.f, head_dim / static_cast<float>(head_size));
+    auto ref_rotate = [&](float v0, float v1, size_t index) -> std::pair<float, float> {
+        float freq = 1.f / std::pow(10000.f, index / static_cast<float>(head_dim));
         float theta = pos * freq;
         return {v0 * std::cos(theta) - v1 * std::sin(theta), v0 * std::sin(theta) + v1 * std::cos(theta)};
     };
@@ -180,7 +249,7 @@ TEST(RopeCPU, MatchesScalarReference) {
     auto [q2, q3] = ref_rotate(0.f, 1.f, 2);
     auto [k0, k1] = ref_rotate(1.f, 0.f, 0);
 
-    q = rope(q, k, pos, head_size);
+    q = rope(q, k, pos, head_dim);
 
     EXPECT_NEAR(q[0], q0, 1e-5f);
     EXPECT_NEAR(q[1], q1, 1e-5f);
@@ -190,20 +259,126 @@ TEST(RopeCPU, MatchesScalarReference) {
     EXPECT_NEAR(k[1], k1, 1e-5f);
 }
 
+TEST(RopeCPU, EveryHeadIsRotatedTheSame) {
+    // 3 query heads and 2 key heads, all holding the same values
+    auto q = makeTensor({1.f, 2.f, 3.f, 4.f, 1.f, 2.f, 3.f, 4.f, 1.f, 2.f, 3.f, 4.f});
+    auto k = makeTensor({1.f, 2.f, 3.f, 4.f, 1.f, 2.f, 3.f, 4.f});
+    auto one_q = makeTensor({1.f, 2.f, 3.f, 4.f});
+    auto one_k = makeTensor({1.f, 2.f, 3.f, 4.f});
+    q = rope(q, k, 5, 4);
+    one_q = rope(one_q, one_k, 5, 4);
+    EXPECT_NE(one_q[0], 1.f);
+    for (size_t i = 0; i < q.size(); ++i)
+        EXPECT_EQ(q[i], one_q[i % 4]) << i;
+    for (size_t i = 0; i < k.size(); ++i)
+        EXPECT_EQ(k[i], one_q[i % 4]) << i;
+}
+
 TEST(RopeCPU, KRotatedAsKVDimSideEffect) {
     // k is rotated in-place as a side effect; original q tensor also picks up the rotation
     const int pos = 1;
-    const size_t head_size = 2;
+    const size_t head_dim = 2;
     auto q = makeTensor({1.f, 0.f});
     auto k = makeTensor({0.f, 1.f});
 
-    float freq = 1.f / std::pow(10000.f, 0.f / 2.f); // head_dim=0
+    float freq = 1.f / std::pow(10000.f, 0.f / 2.f); // index=0
     float theta = pos * freq;                        // = 1.0
     float expected_k0 = 0.f * std::cos(theta) - 1.f * std::sin(theta);
     float expected_k1 = 0.f * std::sin(theta) + 1.f * std::cos(theta);
 
-    q = rope(q, k, pos, head_size);
+    q = rope(q, k, pos, head_dim);
 
     EXPECT_NEAR(k[0], expected_k0, 1e-5f);
     EXPECT_NEAR(k[1], expected_k1, 1e-5f);
+}
+
+// ── scaledDotProductAttention ────────────────────────────────────────────────
+
+static Tensor<CPU, float> makeWave(const Shape &shape, float step) {
+    Tensor<CPU, float> t(shape);
+    for (size_t i = 0; i < t.size(); ++i)
+        t[i] = std::sin(step * static_cast<float>(i + 1));
+    return t;
+}
+
+// Straight from the definition, using only element access.
+static Tensor<CPU, float> refAttention(const Tensor<CPU, float> &q, const Tensor<CPU, float> &k, const Tensor<CPU, float> &v, bool causal) {
+    const size_t heads = q.shape()[0], queries = q.shape()[1], size = q.shape()[2], keys = k.shape()[1];
+    Tensor<CPU, float> out(q.shape());
+    for (size_t h = 0; h < heads; ++h) {
+        const size_t kv = h * k.shape()[0] / heads;
+        for (size_t i = 0; i < queries; ++i) {
+            std::vector<double> weight(causal ? std::min(i + 1, keys) : keys);
+            double sum = 0;
+            for (size_t t = 0; t < weight.size(); ++t) {
+                double score = 0;
+                for (size_t e = 0; e < size; ++e)
+                    score += static_cast<double>(q(h, i, e)) * k(kv, t, e);
+                weight[t] = std::exp(score / std::sqrt(static_cast<double>(size)));
+                sum += weight[t];
+            }
+            for (size_t e = 0; e < size; ++e) {
+                double result = 0;
+                for (size_t t = 0; t < weight.size(); ++t)
+                    result += weight[t] / sum * v(kv, t, e);
+                out(h, i, e) = static_cast<float>(result);
+            }
+        }
+    }
+    return out;
+}
+
+TEST(ScaledDotProductAttentionCPU, MatchesReferenceForPackedAndStridedInputs) {
+    constexpr size_t heads = 4;
+    for (const size_t size : {1, 6, 16, 35}) {
+        for (const size_t numKvHeads : {1, 2, 4}) {
+            for (const auto &[queries, keys] : {std::pair<size_t, size_t>{1, 1}, {1, 20}, {5, 5}, {3, 20}, {20, 3}}) {
+                // (seq, heads, size) in memory, seen as (heads, seq, size); one spare row must stay unused
+                auto qSeq = makeWave(Shape(queries, heads, size), 0.7f);
+                auto kSeq = makeWave(Shape(keys + 1, numKvHeads, size), 1.3f);
+                auto vSeq = makeWave(Shape(keys + 1, numKvHeads, size), 2.1f);
+                const Tensor<CPU, float> q(qSeq.transpose(0, 1));
+                const Tensor<CPU, float> k(kSeq.transpose(0, 1).narrow(1, 0, keys));
+                const Tensor<CPU, float> v(vSeq.transpose(0, 1).narrow(1, 0, keys));
+                Tensor<CPU, float> att(Shape(heads, keys));
+                for (const bool causal : {false, true}) {
+                    const auto expected = refAttention(q, k, v, causal);
+                    Tensor<CPU, float> strided, packed;
+                    strided = scaledDotProductAttention(q, k, v, att, causal);
+                    packed = scaledDotProductAttention(q.contiguous(), k.contiguous(), v.contiguous(), att, causal);
+                    ASSERT_EQ(strided.shape(), Shape(heads, queries, size));
+                    for (size_t i = 0; i < expected.size(); ++i) {
+                        ASSERT_NEAR(strided[i], expected[i], 1e-5f) << "size " << size << " numKvHeads " << numKvHeads << " causal " << causal << " at " << i;
+                        ASSERT_EQ(strided[i], packed[i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(ScaledDotProductAttentionCPU, RejectsBadShapesAndLayouts) {
+    const Tensor<CPU, float> q(Shape(4, 1, 8)), kv(Shape(2, 5, 8));
+    Tensor<CPU, float> att(Shape(4, 5));
+    const auto rejects = [&](const Tensor<CPU, float> &query, const Tensor<CPU, float> &key, const Tensor<CPU, float> &value, Tensor<CPU, float> &buf) {
+        EXPECT_THROW((void)scaledDotProductAttention(query, key, value, buf), std::invalid_argument);
+    };
+    EXPECT_NO_THROW((void)scaledDotProductAttention(q, kv, kv, att));
+
+    const Tensor<CPU, float> flat(Shape(32)), shortValue(Shape(2, 4, 8)), smallHead(Shape(2, 5, 4)), threeHeads(Shape(3, 5, 8)), empty(Shape(2, 0, 8));
+    rejects(flat, kv, kv, att);
+    rejects(q, kv, shortValue, att);
+    rejects(q, smallHead, smallHead, att);
+    rejects(q, threeHeads, threeHeads, att);
+    rejects(q, empty, empty, att);
+
+    Tensor<CPU, float> smallBuf(Shape(4, 4)), wideBuf(Shape(5, 4));
+    Tensor<CPU, float> stridedBuf(wideBuf.transpose(0, 1));
+    rejects(q, kv, kv, smallBuf);
+    rejects(q, kv, kv, stridedBuf);
+
+    const Tensor<CPU, float> columns(Shape(2, 8, 5));
+    const Tensor<CPU, float> badRows(columns.transpose(1, 2)); // right shape, but rows are not contiguous
+    rejects(q, badRows, kv, att);
+    rejects(q, kv, badRows, att);
 }

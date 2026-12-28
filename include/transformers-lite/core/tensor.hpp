@@ -1,8 +1,12 @@
 #pragma once
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <concepts>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "memory.hpp"
@@ -15,41 +19,37 @@ class Shape;
 std::ostream &operator<<(std::ostream &os, const Shape &shape);
 
 /**
- * @brief Stores the Shape information of a tensor.
+ * @brief Dimensions and strides of a tensor. Strides are in elements, not bytes.
  *
  */
 class Shape {
  public:
+    /** @brief Largest supported number of dimensions. Storage is inline, so copying a Shape never allocates. */
+    static constexpr size_t kMaxDims = 8;
+
     /** @brief Construct a scalar (0-dimensional) shape. */
-    Shape() : m_shape(), m_stride(), m_num_dims(0), m_dim_names() {}
+    Shape() = default;
 
     /**
      * @brief Construct a shape from an initializer list of dimensions.
      *
      * @param shape initializer list of dimension sizes
      */
-    Shape(std::initializer_list<size_t> shape) : m_shape(shape), m_stride(), m_num_dims(0), m_dim_names() { initialize(); }
+    Shape(std::initializer_list<size_t> shape) { initialize(shape.begin(), shape.size()); }
 
     /**
      * @brief Construct a shape from a vector of dimensions.
      *
      * @param shape vector of dimension sizes
      */
-    Shape(std::vector<size_t> shape) : m_shape(shape), m_stride(), m_num_dims(0) { initialize(); }
-
-    /**
-     * @brief Copy construct a Shape.
-     *
-     * @param shape shape to copy from
-     */
-    Shape(const Shape &shape) : m_shape(shape.shapeVec()), m_stride(shape.strideVec()), m_num_dims(shape.numDims()), m_dim_names() {}
+    Shape(const std::vector<size_t> &shape) { initialize(shape.data(), shape.size()); }
 
     /**
      * @brief Construct a 1-dimensional shape.
      *
      * @param dim size of the single dimension
      */
-    Shape(const size_t dim) : m_shape({dim}), m_stride(), m_num_dims(1), m_dim_names() { initialize(); }
+    Shape(const size_t dim) { initialize(&dim, 1); }
 
     /**
      * @brief Construct a shape from variadic dimension arguments.
@@ -57,127 +57,202 @@ class Shape {
      * @tparam ARGS dimension types (must be convertible to size_t)
      * @param args dimension sizes
      */
-    template <std::integral... ARGS> Shape(ARGS... args) : m_shape({static_cast<size_t>(args)...}), m_stride(), m_num_dims(sizeof...(args)), m_dim_names() {
-        initialize();
+    template <std::integral... ARGS>
+        requires(sizeof...(ARGS) > 0)
+    Shape(ARGS... args) {
+        const std::array<size_t, sizeof...(ARGS)> dims{static_cast<size_t>(args)...};
+        initialize(dims.data(), dims.size());
     }
 
     /**
      * @brief Get the memory offset from the tensor indices.
      *
-     * @tparam ARGS
+     * @tparam ARGS index types
      * @param idx tensor index
-     * @param args tensor indices
-     * @return const size_t - offset of the element in the memory.
+     * @param args remaining tensor indices
+     * @return size_t - offset of the element in the memory.
      */
-    template <typename... ARGS> [[nodiscard]] auto operator()(size_t idx, ARGS... args) const -> const size_t {
-        assert(sizeof...(args) < m_shape.size());
-        assert(idx < m_shape[(m_num_dims - 1 - sizeof...(ARGS))]);
-        return idx * m_stride[(m_num_dims - 1 - sizeof...(ARGS))] + this->operator()(args...);
-    }
-
-    /**
-     * @brief Get the memory offset from the tensor index.
-     *
-     * @param idx tensor index
-     * @return const size_t - offset of the element in the memory.
-     */
-    [[nodiscard]] auto operator()(size_t idx) const -> const size_t {
+    template <typename... ARGS>
+    [[nodiscard]] auto operator()(size_t idx, ARGS... args) const -> size_t {
+        const std::array<size_t, 1 + sizeof...(ARGS)> index{idx, static_cast<size_t>(args)...};
         if (isScalar()) {
-            assert(idx == 0);
+            assert(index.size() == 1 && idx == 0);
             return 0;
         }
-        assert(idx < m_shape[m_num_dims - 1]);
-        return idx * m_stride[m_num_dims - 1];
+        assert(index.size() <= m_num_dims);
+        const size_t first = m_num_dims - index.size(); // fewer indices address the trailing dimensions
+        size_t result = 0;
+        for (size_t i = 0; i < index.size(); ++i) {
+            assert(index[i] < m_shape[first + i]);
+            result += index[i] * m_stride[first + i];
+        }
+        return result;
     }
 
     /**
      * @brief Get shape at given dimension index
      *
      * @param idx dimension index
-     * @return const size_t - shape of the given dimension.
+     * @return size_t - shape of the given dimension.
      */
-    [[nodiscard]] auto operator[](size_t idx) const -> const size_t { return m_shape.at(idx); }
-
-    /**
-     * @brief Get slice of multidimensional shape
-     *
-     * @tparam ARGS index types
-     * @param idx index of the shape dimension.
-     * @param args other indices of the shape dimension.
-     * @return Shape sliced shape Shape[nDIM - 1 + sizeof...(args)]
-     */
-    template <typename... ARGS> [[nodiscard]] auto slice(size_t idx, ARGS... args) const -> Shape {
-        /**
-         * Let Original shape of a tensor be Shape(2,3,5) stride = {15,5,1} nDIM=3 and names = (C,H,W)
-         *
-         * shape.slice(0)       -> Shape(3,5),  stride = {5,1}      nDIM=2 (H,W)
-         * shape.slice(1)       -> Shape(3,5),  stride = {5,1}      nDIM=2 (H,W)
-         * shape.slice(1,0)     -> Shape(5),    stride = {1}        nDIM=1 (W)
-         * shape.slice(1,1)     -> Shape(5),    stride = {1}        nDIM=1 (W)
-         * shape.slice(1,1,2)   -> Shape(None), stride = {1}        nDIM=0 (None)
-         *
-         */
-
-        if constexpr (sizeof...(ARGS) == 0) {
-            // Special case shape.slice(arg0) -> Shape[nDIM-1]
-            std::vector<size_t> new_shape = this->shapeVec();
-            new_shape.erase(new_shape.begin());
-            return Shape(new_shape);
-        } else {
-            // General case shape.slice(arg0, arg1)         -> Shape[nDIM-2]
-            // General case shape.slice(arg0, arg1, arg2)   -> Shape[nDIM-3]
-            // General case shape.slice(arg0, arg...n)      -> Shape[nDIM-n]
-            std::vector<size_t> new_shape = this->shapeVec();
-            new_shape.erase(new_shape.begin());
-            return Shape(new_shape).slice(args...);
-        }
+    [[nodiscard]] auto operator[](size_t idx) const -> size_t {
+        requireDim(idx);
+        return m_shape[idx];
     }
 
     /**
-     * @brief Offset is used to get the offset of the tensor memory pointer for different slices.
+     * @brief Distance in elements between neighbours along the given dimension.
      *
-     * @tparam ARGS index types
-     * @param idx index of the shape dimension.
-     * @param args other indices of the shape dimension.
-     * @return size_t - offset value from the beginning of the original tensor.
+     * @param idx dimension index
      */
-    template <typename... ARGS> [[nodiscard]] auto offset(size_t idx, ARGS... args) const -> size_t {
-        /**
-         * Lets take the same example
-         * Let Original shape of a tensor be Shape(2,3,5) stride = {15,5,1} nDIM=3
-         *
-         * tensor               -> Shape(2,3,5) stride = {15,5,1}   offset {0}                  = 0
-         * shape.slice(0)       -> Shape(3,5),  stride = {5,1}      offset {0*15}               = 0
-         * shape.slice(1)       -> Shape(3,5),  stride = {5,1}      offset {1*15}               = 15
-         * shape.slice(1,0)     -> Shape(5),    stride = {1}        offset {1*15 + 0*5}         = 15
-         * shape.slice(1,1)     -> Shape(5),    stride = {1}        offset {1*15 + 1*5}         = 20
-         * shape.slice(1,1,2)   -> Shape(None), stride = {1}        offset {1*15 + 1*5 + 2*1}   = 22
-         *
-         */
-
-        if constexpr (sizeof...(ARGS) == 0) {
-            if (isScalar()) {
-                return idx * 1;
-            }
-            return idx * m_stride[0];
-        } else {
-            std::vector<size_t> new_shape_ = this->shapeVec();
-            new_shape_.erase(new_shape_.begin());
-            Shape new_shape(new_shape_);
-            return idx * m_stride[0] + new_shape.offset(args...);
-        }
+    [[nodiscard]] auto stride(size_t idx) const -> size_t {
+        requireDim(idx);
+        return m_stride[idx];
     }
 
     /**
-     * @brief Total number of elements in the shape.
+     * @brief Shape of the sub-tensor at the given leading indices. Strides are preserved.
+     *
+     * For Shape(2,3,5) with stride = {15,5,1}:
+     *   slice(1)     -> Shape(3,5), stride = {5,1}
+     *   slice(1,1)   -> Shape(5),   stride = {1}
+     *   slice(1,1,2) -> scalar
+     *
+     * @tparam ARGS index types
+     * @param idx index of the first dimension
+     * @param args indices of the following dimensions
+     * @return Shape with 1 + sizeof...(args) fewer dimensions
+     */
+    template <typename... ARGS>
+    [[nodiscard]] auto slice([[maybe_unused]] size_t idx, [[maybe_unused]] ARGS... args) const -> Shape {
+        constexpr size_t dropped = 1 + sizeof...(ARGS);
+        assert(dropped <= m_num_dims);
+        Shape result;
+        result.m_num_dims = m_num_dims - dropped;
+        for (size_t i = 0; i < result.m_num_dims; ++i) {
+            result.m_shape[i] = m_shape[i + dropped];
+            result.m_stride[i] = m_stride[i + dropped];
+        }
+        result.updateContiguous();
+        return result;
+    }
+
+    /**
+     * @brief Memory offset of the sub-tensor at the given leading indices, see slice().
+     *
+     * For Shape(2,3,5) with stride = {15,5,1}: offset(1) = 15, offset(1,1) = 20, offset(1,1,2) = 22.
+     *
+     * @tparam ARGS index types
+     * @param idx index of the first dimension
+     * @param args indices of the following dimensions
+     * @return size_t - offset in elements from the beginning of the original tensor.
+     */
+    template <typename... ARGS>
+    [[nodiscard]] auto offset(size_t idx, ARGS... args) const -> size_t {
+        const std::array<size_t, 1 + sizeof...(ARGS)> index{idx, static_cast<size_t>(args)...};
+        assert(index.size() <= m_num_dims);
+        size_t result = 0;
+        for (size_t i = 0; i < index.size(); ++i) {
+            assert(index[i] < m_shape[i]);
+            result += index[i] * m_stride[i];
+        }
+        return result;
+    }
+
+    /**
+     * @brief Memory offset of the element at a row-major position, whatever the strides.
+     *
+     * @param index position in row-major order, below numElements()
+     */
+    [[nodiscard]] auto flatOffset(size_t index) const -> size_t {
+        if (m_contiguous) {
+            return index;
+        }
+        size_t result = 0;
+        for (size_t i = m_num_dims; i-- > 0;) {
+            result += (index % m_shape[i]) * m_stride[i];
+            index /= m_shape[i];
+        }
+        return result;
+    }
+
+    /**
+     * @brief Swap two dimensions.
+     *
+     * @throws std::out_of_range if a dimension does not exist
+     */
+    [[nodiscard]] auto transpose(size_t dim0, size_t dim1) const -> Shape {
+        requireDim(dim0);
+        requireDim(dim1);
+        Shape result(*this);
+        std::swap(result.m_shape[dim0], result.m_shape[dim1]);
+        std::swap(result.m_stride[dim0], result.m_stride[dim1]);
+        result.updateContiguous();
+        return result;
+    }
+
+    /**
+     * @brief Keep only `length` entries of one dimension.
+     *
+     * @throws std::out_of_range if the dimension does not exist or is smaller than length
+     */
+    [[nodiscard]] auto narrow(size_t dim, size_t length) const -> Shape {
+        requireDim(dim);
+        if (length > m_shape[dim]) {
+            throw std::out_of_range("Shape::narrow: length " + std::to_string(length) + " exceeds dimension size " + std::to_string(m_shape[dim]));
+        }
+        Shape result(*this);
+        result.m_shape[dim] = length;
+        result.updateContiguous();
+        return result;
+    }
+
+    /**
+     * @brief The same dimensions except for the last one, with contiguous row-major strides.
+     *
+     * @throws std::out_of_range for a scalar shape
+     */
+    [[nodiscard]] auto withLastDim(size_t size) const -> Shape {
+        requireDim(0);
+        Shape result(*this);
+        result.m_shape[m_num_dims - 1] = size;
+        result.setPackedStrides();
+        return result;
+    }
+
+    /**
+     * @brief The same dimensions followed by one more, with contiguous row-major strides.
+     *
+     * @throws std::invalid_argument if the shape already has kMaxDims dimensions
+     */
+    [[nodiscard]] auto withExtraDim(size_t size) const -> Shape {
+        if (m_num_dims == kMaxDims) {
+            throw std::invalid_argument("Shape: at most " + std::to_string(kMaxDims) + " dimensions are supported");
+        }
+        Shape result(*this);
+        result.m_shape[result.m_num_dims++] = size;
+        result.setPackedStrides();
+        return result;
+    }
+
+    /** @brief The same dimensions with contiguous row-major strides. */
+    [[nodiscard]] auto packed() const -> Shape {
+        Shape result(*this);
+        result.setPackedStrides();
+        return result;
+    }
+
+    /**
+     * @brief Total number of elements in the shape (1 for scalars).
      *
      * @return size_t total element count
      */
-    [[nodiscard]] auto size() const -> const size_t {
-        if (isScalar()) {
-            return 1;
+    [[nodiscard]] auto size() const -> size_t {
+        size_t result = 1;
+        for (size_t i = 0; i < m_num_dims; ++i) {
+            result *= m_shape[i];
         }
-        return m_shape[0] * m_stride[0];
+        return result;
     }
 
     /**
@@ -185,86 +260,78 @@ class Shape {
      *
      * @return size_t dimension count
      */
-    [[nodiscard]] auto numDims() const -> const size_t { return m_num_dims; }
+    [[nodiscard]] auto numDims() const -> size_t { return m_num_dims; }
+
+    /** @brief Total number of elements, same as size(). */
+    [[nodiscard]] auto numElements() const -> size_t { return size(); }
+
+    /** @brief Get the dimension sizes as a vector. Allocates; prefer operator[] in hot code. */
+    [[nodiscard]] auto shapeVec() const -> std::vector<size_t> { return {m_shape.begin(), m_shape.begin() + m_num_dims}; }
+
+    /** @brief Get the stride values as a vector. Allocates; prefer stride() in hot code. */
+    [[nodiscard]] auto strideVec() const -> std::vector<size_t> { return {m_stride.begin(), m_stride.begin() + m_num_dims}; }
 
     /**
-     * @brief Total number of elements (same as size, but returns 1 for scalars).
-     *
-     * @return size_t element count
-     */
-    [[nodiscard]] auto numElements() const -> const size_t {
-        if (isScalar()) {
-            return 1UL;
-        }
-        // If we have a tensor of shape (C,H,W) stride (H*W,W,1),
-        // then num elements i.e. C*H*W is simple shape[0]*stride[0]
-        return m_shape[0] * m_stride[0];
-    }
-
-    /** @brief Get the dimension sizes as a vector. */
-    [[nodiscard]] auto shapeVec() const -> const std::vector<size_t> { return m_shape; }
-
-    /** @brief Get the stride values as a vector. */
-    [[nodiscard]] auto strideVec() const -> const std::vector<size_t> { return m_stride; }
-
-    /** @brief Get the dimension names as a vector. */
-    [[nodiscard]] auto getNamesVec() const -> const std::vector<std::string> { return m_dim_names; }
-
-    /**
-     * @brief Equality comparison between two shapes.
+     * @brief Compare dimensions. Strides are ignored: use isContiguous() to check the memory layout.
      *
      * @param other shape to compare against
-     * @return true if both shapes have the same dimensions and sizes
+     * @return true if both shapes have the same dimensions
      */
-    [[nodiscard]] bool operator==(Shape const &other) const {
-        bool check = true;
-        check &= other.numDims() == this->numDims();
-        check &= other.isScalar() == this->isScalar();
-        if (this->isScalar()) {
-            return check;
-        }
-        for (auto i = 0; i < m_shape.size(); ++i) {
-            check &= m_shape[i] == other.m_shape[i];
-        }
-        return check;
-    };
+    [[nodiscard]] bool operator==(const Shape &other) const {
+        return m_num_dims == other.m_num_dims && std::equal(m_shape.begin(), m_shape.begin() + m_num_dims, other.m_shape.begin());
+    }
 
-    /** @brief Check if the tensor memory layout is contiguous. Always true for now. */
-    [[nodiscard]] bool isContiguous() const { return true; }
+    /** @brief Check if the elements are laid out in row-major order without gaps. */
+    [[nodiscard]] bool isContiguous() const { return m_contiguous; }
 
     /** @brief Check if this shape represents a scalar (0 dimensions). */
     [[nodiscard]] bool isScalar() const { return m_num_dims == 0; }
 
  private:
-    /**
-     * @brief Computes the stride information.
-     * Currently only supports contiguous tensors.
-     *
-     */
-    void initialize() {
-        /**
-         * A 1D tensor of shape 5 has stride = 1
-         * 2D tensor (matrix) let say of shape (3,5) will have inner stride 1 and outer stride = 5
-         * 3D tensor of shape (2,3,5) will have stride (5*3,5,1)
-         *
-         * Generalizing shape(C,H,W) will have stride (H*W, W, 1)
-         *
-         * This assumes tensor is contiguous.
-         */
+    void initialize(const size_t *dims, size_t numDims) {
+        if (numDims > kMaxDims) {
+            throw std::invalid_argument("Shape supports at most " + std::to_string(kMaxDims) + " dimensions, got " + std::to_string(numDims));
+        }
+        m_num_dims = numDims;
+        std::copy(dims, dims + numDims, m_shape.begin());
+        setPackedStrides();
+    }
 
-        m_num_dims = m_shape.size();
-        if (!isScalar()) {
-            m_stride.resize(m_num_dims, 1);
-            m_stride[m_num_dims - 1] = 1;
-            for (auto i = m_num_dims - 1; i >= 1; --i) {
-                m_stride[i - 1] = m_shape[i] * m_stride[i];
+    /** @brief Row-major strides, e.g. Shape(C,H,W) has strides (H*W, W, 1). */
+    void setPackedStrides() {
+        size_t stride = 1;
+        for (size_t i = m_num_dims; i-- > 0;) {
+            m_stride[i] = stride;
+            stride *= m_shape[i];
+        }
+        m_contiguous = true;
+    }
+
+    void updateContiguous() {
+        m_contiguous = true;
+        size_t expected = 1;
+        for (size_t i = m_num_dims; i-- > 0;) {
+            // The stride of a dimension of size 1 is never used, so it doesn't matter.
+            if (m_shape[i] != 1 && m_stride[i] != expected) {
+                m_contiguous = false;
             }
+            expected *= m_shape[i];
+        }
+        if (expected == 0) {
+            m_contiguous = true; // no elements
         }
     }
-    std::vector<size_t> m_shape;
-    std::vector<size_t> m_stride;
-    size_t m_num_dims;
-    std::vector<std::string> m_dim_names;
+
+    void requireDim(size_t dim) const {
+        if (dim >= m_num_dims) {
+            throw std::out_of_range("Shape: dimension " + std::to_string(dim) + " is out of range for " + std::to_string(m_num_dims) + " dimensions");
+        }
+    }
+
+    std::array<size_t, kMaxDims> m_shape{};
+    std::array<size_t, kMaxDims> m_stride{};
+    size_t m_num_dims = 0;
+    bool m_contiguous = true;
 };
 
 /**
@@ -279,11 +346,10 @@ inline std::ostream &operator<<(std::ostream &os, const Shape &shape) {
     if (shape.isScalar()) {
         os << "scalar";
     } else {
-        const auto &vec = shape.shapeVec();
-        for (size_t i = 0; i < vec.size(); ++i) {
+        for (size_t i = 0; i < shape.numDims(); ++i) {
             if (i)
                 os << ", ";
-            os << vec[i];
+            os << shape[i];
         }
     }
     os << "]";
@@ -297,7 +363,8 @@ inline std::ostream &operator<<(std::ostream &os, const Shape &shape) {
  *
  * @tparam T datatype
  */
-template <class T> class TensorView {
+template <class T>
+class TensorView {
  public:
     using value_type = T;                                       ///< datatype
     using reference = value_type &;                             ///< reference type
@@ -346,7 +413,8 @@ template <class T> class TensorView {
      * @param args tensor indices
      * @return reference to the element
      */
-    template <typename... ARGS> auto operator()(ARGS... args) -> reference {
+    template <typename... ARGS>
+    auto operator()(ARGS... args) -> reference {
         assert(m_data != nullptr);
         return *(m_data + m_shape(args...));
     }
@@ -358,31 +426,32 @@ template <class T> class TensorView {
      * @param args tensor indices
      * @return const reference to the element
      */
-    template <typename... ARGS> auto operator()(ARGS... args) const -> const_reference {
+    template <typename... ARGS>
+    auto operator()(ARGS... args) const -> const_reference {
         assert(m_data != nullptr);
         return *(m_data + m_shape(args...));
     }
 
     /**
-     * @brief Access an element by flat (linear) index.
+     * @brief Access an element by its row-major position, following strides.
      *
-     * @param index flat index into the underlying data
+     * @param index row-major position
      * @return reference to the element
      */
     auto operator[](size_t index) -> reference {
         assert(index < m_shape.numElements());
-        return *(m_data + index);
+        return *(m_data + m_shape.flatOffset(index));
     }
 
     /**
-     * @brief Const access an element by flat (linear) index.
+     * @brief Const access an element by its row-major position, following strides.
      *
-     * @param index flat index into the underlying data
+     * @param index row-major position
      * @return const reference to the element
      */
     auto operator[](size_t index) const -> const_reference {
         assert(index < m_shape.numElements());
-        return *(m_data + index);
+        return *(m_data + m_shape.flatOffset(index));
     }
 
     /**
@@ -393,14 +462,16 @@ template <class T> class TensorView {
      * @param args remaining dimension indices
      * @return TensorView<T> a view into the sliced region
      */
-    template <typename... ARGS> [[nodiscard]] auto slice(size_t idx, ARGS... args) -> TensorView<T> {
+    template <typename... ARGS>
+    [[nodiscard]] auto slice(size_t idx, ARGS... args) -> TensorView<T> {
         pointer begin = data();
         size_t offset = m_shape.offset(idx, args...);
         Shape new_shape = m_shape.slice(idx, args...);
         return {begin + offset, new_shape};
     }
 
-    template <typename... ARGS> auto slice(size_t idx, ARGS... args) const -> TensorView<T> {
+    template <typename... ARGS>
+    auto slice(size_t idx, ARGS... args) const -> TensorView<T> {
         size_t offset = m_shape.offset(idx, args...);
         Shape new_shape = m_shape.slice(idx, args...);
         return {const_cast<pointer>(data()) + offset, new_shape};
@@ -411,10 +482,42 @@ template <class T> class TensorView {
      *
      * @param shape new shape (must have the same number of elements)
      * @return TensorView<T> reshaped view
+     * @throws std::invalid_argument if this view is not contiguous or the element counts differ
      */
-    [[nodiscard]] auto view(const Shape &shape) {
-        assert(m_shape.numElements() == shape.numElements());
-        return TensorView(this->data(), shape);
+    [[nodiscard]] auto view(const Shape &shape) const -> TensorView<T> {
+        if (!isContiguous()) {
+            throw std::invalid_argument("view: tensor is not contiguous, make a packed copy with contiguous() first");
+        }
+        if (numElements() != shape.numElements()) {
+            throw std::invalid_argument("view: cannot view " + std::to_string(numElements()) + " elements as " + std::to_string(shape.numElements()));
+        }
+        return {const_cast<pointer>(data()), shape.packed()};
+    }
+
+    /**
+     * @brief Return a view of the same data with two dimensions swapped. Usually not contiguous.
+     *
+     * @param dim0 first dimension
+     * @param dim1 second dimension
+     * @throws std::out_of_range if a dimension does not exist
+     */
+    [[nodiscard]] auto transpose(size_t dim0, size_t dim1) const -> TensorView<T> { return {const_cast<pointer>(data()), m_shape.transpose(dim0, dim1)}; }
+
+    /**
+     * @brief Return a view of entries start .. start + length - 1 of one dimension.
+     *
+     * @param dim dimension to restrict
+     * @param start first entry to keep
+     * @param length number of entries to keep
+     * @throws std::out_of_range if the range does not fit in the dimension
+     */
+    [[nodiscard]] auto narrow(size_t dim, size_t start, size_t length) const -> TensorView<T> {
+        const size_t available = m_shape[dim];
+        if (start > available || length > available - start) {
+            throw std::out_of_range("narrow: range [" + std::to_string(start) + ", " + std::to_string(start) + " + " + std::to_string(length) +
+                                    ") does not fit in a dimension of size " + std::to_string(available));
+        }
+        return {const_cast<pointer>(data()) + (start * m_shape.stride(dim)), m_shape.narrow(dim, length)};
     }
 
     /** @brief Get the shape of this tensor view. */
@@ -450,7 +553,7 @@ template <class T> class TensorView {
     [[nodiscard]] auto numBytes() const -> const size_t { return numElements() * sizeof(value_type); }
 
     /** @brief Check if the tensor memory layout is contiguous. */
-    [[nodiscard]] auto isContiguous() -> bool { return m_shape.isContiguous(); }
+    [[nodiscard]] auto isContiguous() const -> bool { return m_shape.isContiguous(); }
 
     /**
      * @brief Extract the scalar value from a rank-0 view.
@@ -492,15 +595,29 @@ template <class T> class TensorView {
 };
 
 /**
+ * @brief Throw unless every view is contiguous. Kernels read raw pointers and ignore strides, so ops call this first.
+ *
+ * @param where name of the operation, for the error message
+ * @param views views to check
+ * @throws std::invalid_argument if a view is not contiguous
+ */
+template <typename... T>
+void requireContiguous(const char *where, const TensorView<T> &...views) {
+    if (!(views.isContiguous() && ...)) {
+        throw std::invalid_argument(std::string(where) + ": tensor is not contiguous, make a packed copy with contiguous() first");
+    }
+}
+
+/**
  * @brief Concept satisfied by any lazy expression that can be evaluated into a
- * Tensor<COMPUTE, T>. An expression must expose:
+ * Tensor<Device, T>. An expression must expose:
  *   - outputShape() -> Shape  (determines allocation size)
  *   - evalInto(TensorView<T>&) -> void  (writes the result)
  *
  * Used by Tensor::operator=(const E&) to accept expression templates while
  * rejecting arbitrary types with a clear error at the call site.
  */
-template <typename E, template <class> class COMPUTE, typename T>
+template <typename E, class Device, typename T>
 concept TensorExpr = requires(const E &expr, TensorView<T> &out) {
     { expr.outputShape() } -> std::convertible_to<Shape>;
     { expr.evalInto(out) } -> std::same_as<void>;
@@ -509,19 +626,20 @@ concept TensorExpr = requires(const E &expr, TensorView<T> &out) {
 /**
  * @brief N Dimensional tensor.
  *
- * @tparam COMPUTE device on which the tensor memory is stored.
+ * @tparam Device device on which the tensor memory is stored.
  * @tparam T datatype.
  */
-template <template <class> class COMPUTE, class T> class Tensor : public TensorView<T> {
+template <class Device, class T>
+class Tensor : public TensorView<T> {
  public:
     using super = TensorView<T>;
-    using value_type = typename super::value_type;                   ///< datatype
-    using reference = value_type &;                                  ///< reference type
-    using const_reference = const value_type &;                      ///< const reference type
-    using pointer = value_type *;                                    ///< pointer type
-    using size_type = size_t;                                        ///< size type
-    using ptr = typename std::shared_ptr<Tensor<COMPUTE, T>>;        ///< shared pointer type
-    using unique_ptr = typename std::unique_ptr<Tensor<COMPUTE, T>>; ///< unique pointer type
+    using value_type = typename super::value_type;                  ///< datatype
+    using reference = value_type &;                                 ///< reference type
+    using const_reference = const value_type &;                     ///< const reference type
+    using pointer = value_type *;                                   ///< pointer type
+    using size_type = size_t;                                       ///< size type
+    using ptr = typename std::shared_ptr<Tensor<Device, T>>;        ///< shared pointer type
+    using unique_ptr = typename std::unique_ptr<Tensor<Device, T>>; ///< unique pointer type
 
     /** @brief Construct an empty tensor with no shape or data. */
     Tensor() : TensorView<T>(nullptr, Shape()), m_memory({}) {}
@@ -529,7 +647,7 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
     /**
      * @brief Construct a non-owning Tensor that borrows from an existing TensorView.
      *
-     * m_memory stays empty; the caller (e.g. TransformerWeights) retains ownership.
+     * m_memory stays empty; the caller retains ownership.
      * The source TensorView must outlive this Tensor.
      *
      * @param view the TensorView to borrow from
@@ -566,32 +684,34 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
      *
      * Allocates (or re-allocates) only when the tensor has no data or the output shape changes; subsequent
      * calls with the same shape are allocation-free — just computation.
-     * COMPUTE is checked at the call site via the requires clause, so the
+     * Device is checked at the call site via the requires clause, so the
      * right backend kernel is always selected.
      *
-     * @param expr expression with outputShape() and evalInto(Tensor<COMPUTE,T>&)
+     * @param expr expression with outputShape() and evalInto(Tensor<Device,T>&)
+     * @throws std::invalid_argument if this tensor borrows a non-contiguous view of the output shape
      */
     template <typename E>
-        requires TensorExpr<E, COMPUTE, T>
+        requires TensorExpr<E, Device, T>
     Tensor &operator=(const E &expr) {
         // An empty tensor already has a scalar's shape, so also check that there is memory to write to.
         if (this->data() == nullptr || this->shape() != expr.outputShape()) {
             reShape(expr.outputShape());
         }
+        requireContiguous("assignment", *this);
         expr.evalInto(*this);
         return *this;
     }
     /**
      * @brief Copy construct a Tensor, deep-copying the data.
      *
-     * The copy always owns its buffer, even when `other` borrows from a TensorView.
+     * The copy always owns its buffer and is contiguous, even when `other` borrows from a strided TensorView.
      *
      * @param other tensor to copy from
      */
-    Tensor(const Tensor &other) : TensorView<T>(nullptr, other.shape()), m_memory(other.data() != nullptr ? other.size() : 0) {
+    Tensor(const Tensor &other) : TensorView<T>(nullptr, other.shape().packed()), m_memory(other.data() != nullptr ? other.size() : 0) {
         if (other.data() != nullptr) {
-            m_memory.copyFrom(other.data(), other.size());
             this->setData(m_memory.data());
+            pack(other);
         }
     }
 
@@ -610,7 +730,7 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
      * @param ptr pointer to source data
      * @param shape shape of the tensor
      */
-    Tensor(const pointer ptr, const Shape &shape) : TensorView<T>(nullptr, shape), m_memory(shape.size()) {
+    Tensor(const pointer ptr, const Shape &shape) : TensorView<T>(nullptr, shape.packed()), m_memory(shape.size()) {
         this->setData(m_memory.data());
         copyFrom(ptr, this->numElements());
     }
@@ -620,7 +740,7 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
      *
      * @param shape shape of the tensor
      */
-    Tensor(const Shape &shape) : TensorView<T>(nullptr, shape), m_memory(shape.size()) { this->setData(m_memory.data()); }
+    Tensor(const Shape &shape) : TensorView<T>(nullptr, shape.packed()), m_memory(shape.size()) { this->setData(m_memory.data()); }
 
     /**
      * @brief Construct a Tensor with the given shape and initial values.
@@ -628,7 +748,7 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
      * @param shape shape of the tensor
      * @param values vector of initial values (size must match shape)
      */
-    Tensor(const Shape &shape, std::vector<value_type> &values) : TensorView<T>(nullptr, shape), m_memory(values) { this->setData(m_memory.data()); }
+    Tensor(const Shape &shape, std::vector<value_type> &values) : TensorView<T>(nullptr, shape.packed()), m_memory(values) { this->setData(m_memory.data()); }
 
     /**
      * @brief Construct a scalar Tensor holding a single value.
@@ -646,43 +766,62 @@ template <template <class> class COMPUTE, class T> class Tensor : public TensorV
      * @param shape new shape
      */
     void reShape(const Shape &shape) {
-        this->setShape(shape);
+        this->setShape(shape.packed());
         m_memory.resize(shape.size());
         this->setData(m_memory.data());
     }
 
-    /**
-     * @brief Copy data from a raw pointer into this tensor.
-     *
-     * @param p source pointer
-     * @param num_elements number of elements to copy
-     */
-    void copyFrom(const pointer src, size_t numElements) { m_memory.copyFrom(src, numElements); }
+    /** @brief Return a packed, owning copy, e.g. to pass a strided view to an op. */
+    [[nodiscard]] auto contiguous() const -> Tensor { return Tensor(*this); }
 
     /**
-     * @brief Copy data and shape from a TensorView into this tensor.
+     * @brief Copy data from a raw pointer into this tensor's elements, including borrowed ones.
      *
-     * @param tensor source tensor view
+     * @param src source pointer
+     * @param numElements number of elements to copy, at most size()
+     * @throws std::invalid_argument if this tensor is not contiguous or too small
      */
-    void copyFrom(const TensorView<value_type> &tensor) {
-        m_memory.copyFrom(tensor.data(), tensor.size());
-        this->setShape(tensor.shape());
+    void copyFrom(const value_type *src, size_t numElements) {
+        requireContiguous("copyFrom", *this);
+        if (numElements > this->size()) {
+            throw std::invalid_argument("copyFrom: " + std::to_string(numElements) + " elements do not fit in a tensor of " + std::to_string(this->size()));
+        }
+        Device::copy(src, this->data(), numElements);
     }
 
     /**
-     * @brief Copy data and shape from another Tensor (possibly on a different backend).
+     * @brief Copy data and shape from a TensorView into memory owned by this tensor. The result is contiguous.
      *
-     * @tparam COMPUTE_OTHER compute backend of the source tensor
-     * @tparam T_OTHER data type of the source tensor
-     * @param other source tensor to copy from
+     * A tensor that was borrowing stops doing so; the memory it borrowed is left unchanged.
+     *
+     * @param tensor source tensor view; must not point into this tensor's own memory
      */
-    template <template <class> class COMPUTE_OTHER, class T_OTHER> void copyFrom(Tensor<COMPUTE_OTHER, T_OTHER> &other) {
-        m_memory.copyFrom(other.m_memory);
-        this->setShape(other.shape());
+    void copyFrom(const TensorView<value_type> &tensor) {
+        reShape(tensor.shape());
+        pack(tensor);
     }
 
  private:
-    Memory<COMPUTE, value_type> m_memory; // a memory buffer owned by the tensor.
+    /** @brief Copy the elements of a view of the same shape into this contiguous tensor. */
+    void pack(const TensorView<value_type> &source) {
+        const Shape &from = source.shape();
+        const size_t count = from.size();
+        if (count == 0) {
+            return;
+        }
+        // Copy the longest contiguous runs: everything, one row at a time, or single elements.
+        size_t run = 1;
+        if (from.isContiguous()) {
+            run = count;
+        } else if (from.stride(from.numDims() - 1) == 1) {
+            run = from[from.numDims() - 1];
+        }
+        for (size_t i = 0; i < count; i += run) {
+            Device::copy(source.data() + from.flatOffset(i), this->data() + i, run);
+        }
+    }
+
+    Memory<Device, value_type> m_memory; // a memory buffer owned by the tensor.
 };
 
 } // namespace transformers_lite

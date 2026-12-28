@@ -3,7 +3,7 @@ import torch
 
 import transformers_lite as tl
 
-# (dim, n_heads, n_kv_heads). Head sizes fall on both sides of the 16-wide AVX-512 vectors,
+# (embed_dim, num_heads, num_kv_heads). Head dimensions fall on both sides of the 16-wide AVX-512 vectors,
 # and the heads cover full, grouped and multi-query attention.
 HEAD_CONFIGS = [(8, 2, 2), (32, 2, 2), (36, 2, 1), (64, 4, 2), (48, 8, 1), (16, 1, 1)]
 
@@ -35,3 +35,9 @@ def weights_of(module):
 
 def assert_close(actual, expected, atol, rtol=0.0):
     np.testing.assert_allclose(actual.numpy(), expected.detach().numpy(), atol=atol, rtol=rtol)
+
+
+def load(layer, weights, **kwargs):
+    """Load weights into a transformers_lite layer and return the layer."""
+    layer.load_state_dict(weights, **kwargs)
+    return layer

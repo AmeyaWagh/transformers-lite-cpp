@@ -1,7 +1,6 @@
 """PyTorch reference model whose state_dict keys match transformers-lite.
 
-It processes whole sequences with a causal mask, whereas the library processes one token at a
-time with a KV cache. Tests run it in float64 so that differences measure the library's error.
+It has no KV cache: it processes whole sequences with a causal mask. Tests run it in float64 so that differences measure the library's error.
 """
 
 import torch
@@ -12,9 +11,9 @@ EPS = 1e-5  # hard-coded in the library's RMSNorm
 
 
 def apply_rope(x, positions):
-    """Rotate adjacent pairs of x (..., seq, head_size), as in Meta's Llama code."""
-    head_size = x.shape[-1]
-    freqs = 10000.0 ** (-torch.arange(0, head_size, 2, dtype=torch.float64) / head_size)
+    """Rotate adjacent pairs of x (..., seq, head_dim), as in Meta's Llama code."""
+    head_dim = x.shape[-1]
+    freqs = 10000.0 ** (-torch.arange(0, head_dim, 2, dtype=torch.float64) / head_dim)
     angles = torch.outer(positions.double(), freqs)
     pairs = torch.view_as_complex(x.double().reshape(*x.shape[:-1], -1, 2))
     rotated = pairs * torch.polar(torch.ones_like(angles), angles)
@@ -22,48 +21,48 @@ def apply_rope(x, positions):
 
 
 class Attention(nn.Module):
-    def __init__(self, dim, n_heads, n_kv_heads):
+    def __init__(self, embed_dim, num_heads, num_kv_heads):
         super().__init__()
-        self.n_heads, self.n_kv_heads, self.head_size = n_heads, n_kv_heads, dim // n_heads
-        kv_dim = n_kv_heads * self.head_size
-        self.wq = nn.Linear(dim, dim, bias=False)
-        self.wk = nn.Linear(dim, kv_dim, bias=False)
-        self.wv = nn.Linear(dim, kv_dim, bias=False)
-        self.wo = nn.Linear(dim, dim, bias=False)
-
-    def heads(self, x):
-        """Attention output before the wo projection, which is what tl.Attention returns."""
-        seq = x.shape[0]
-        positions = torch.arange(seq)
-        q = apply_rope(self.wq(x).view(seq, self.n_heads, -1).transpose(0, 1), positions)
-        k = apply_rope(self.wk(x).view(seq, self.n_kv_heads, -1).transpose(0, 1), positions)
-        v = self.wv(x).view(seq, self.n_kv_heads, -1).transpose(0, 1)
-        repeats = self.n_heads // self.n_kv_heads
-        k, v = k.repeat_interleave(repeats, 0), v.repeat_interleave(repeats, 0)
-        return F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(0, 1).reshape(seq, -1)
+        self.num_heads, self.num_kv_heads, self.head_dim = num_heads, num_kv_heads, embed_dim // num_heads
+        kv_dim = num_kv_heads * self.head_dim
+        self.wq = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.wk = nn.Linear(embed_dim, kv_dim, bias=False)
+        self.wv = nn.Linear(embed_dim, kv_dim, bias=False)
+        self.wo = nn.Linear(embed_dim, embed_dim, bias=False)
 
     def forward(self, x):
-        return self.wo(self.heads(x))
+        """x is (seq, embed_dim) or (batch, seq, embed_dim)."""
+        positions = torch.arange(x.shape[-2])
+
+        def heads(projected, n):
+            return projected.unflatten(-1, (n, self.head_dim)).transpose(-3, -2)
+
+        q = apply_rope(heads(self.wq(x), self.num_heads), positions)
+        k = apply_rope(heads(self.wk(x), self.num_kv_heads), positions)
+        v = heads(self.wv(x), self.num_kv_heads)
+        repeats = self.num_heads // self.num_kv_heads
+        k, v = k.repeat_interleave(repeats, -3), v.repeat_interleave(repeats, -3)
+        return self.wo(F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(-3, -2).flatten(-2))
 
 
 class FeedForward(nn.Module):
-    def __init__(self, dim, hidden_dim):
+    def __init__(self, embed_dim, hidden_dim):
         super().__init__()
-        self.w1 = nn.Linear(dim, hidden_dim, bias=False)
-        self.w2 = nn.Linear(hidden_dim, dim, bias=False)
-        self.w3 = nn.Linear(dim, hidden_dim, bias=False)
+        self.w1 = nn.Linear(embed_dim, hidden_dim, bias=False)
+        self.w2 = nn.Linear(hidden_dim, embed_dim, bias=False)
+        self.w3 = nn.Linear(embed_dim, hidden_dim, bias=False)
 
     def forward(self, x):
         return self.w2(F.silu(self.w1(x)) * self.w3(x))
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, dim, hidden_dim, n_heads, n_kv_heads):
+    def __init__(self, embed_dim, hidden_dim, num_heads, num_kv_heads):
         super().__init__()
-        self.attention = Attention(dim, n_heads, n_kv_heads)
-        self.feedforward = FeedForward(dim, hidden_dim)
-        self.attention_norm = nn.RMSNorm(dim, eps=EPS)
-        self.ffn_norm = nn.RMSNorm(dim, eps=EPS)
+        self.attention = Attention(embed_dim, num_heads, num_kv_heads)
+        self.feedforward = FeedForward(embed_dim, hidden_dim)
+        self.attention_norm = nn.RMSNorm(embed_dim, eps=EPS)
+        self.ffn_norm = nn.RMSNorm(embed_dim, eps=EPS)
 
     def forward(self, x):
         x = x + self.attention(self.attention_norm(x))
@@ -71,12 +70,12 @@ class TransformerBlock(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len):
+    def __init__(self, embed_dim, hidden_dim, num_layers, num_heads, num_kv_heads, vocab_size, seq_len):
         super().__init__()
-        self.token_embedding_table = nn.Embedding(vocab_size, dim)
-        self.layers = nn.ModuleList(TransformerBlock(dim, hidden_dim, n_heads, n_kv_heads) for _ in range(n_layers))
-        self.rms_final = nn.RMSNorm(dim, eps=EPS)
-        self.output = nn.Linear(dim, vocab_size, bias=False)
+        self.token_embedding_table = nn.Embedding(vocab_size, embed_dim)
+        self.layers = nn.ModuleList(TransformerBlock(embed_dim, hidden_dim, num_heads, num_kv_heads) for _ in range(num_layers))
+        self.rms_final = nn.RMSNorm(embed_dim, eps=EPS)
+        self.output = nn.Linear(embed_dim, vocab_size, bias=False)
 
     def forward(self, tokens):
         x = self.token_embedding_table(tokens)

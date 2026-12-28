@@ -12,3 +12,4 @@ PointerAlignment: Right
 SortIncludes: CaseSensitive
 SpaceBeforeParens: ControlStatements
 Standard: c++20
+AlwaysBreakTemplateDeclarations: Yes

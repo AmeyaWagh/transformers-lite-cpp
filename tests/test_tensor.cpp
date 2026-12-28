@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -62,7 +64,7 @@ TEST(TensorTest, TwoDimensionalAccess) {
     EXPECT_FLOAT_EQ(t(1, 2), 5.0f);
 }
 
-TEST(OpsTest, Matmul) {
+TEST(OpsTest, Linear) {
     // W (2,3) @ x (3,) -> xout (2,)
     // W = [[1,2,3],[4,5,6]], x = [1,1,1]
     // xout = [6, 15]
@@ -81,7 +83,7 @@ TEST(OpsTest, Matmul) {
 
     Tensor<CPU, float> xout(Shape(2));
 
-    xout = matmul(x, w);
+    xout = linear(x, w);
 
     EXPECT_FLOAT_EQ(xout(0), 6.0f);
     EXPECT_FLOAT_EQ(xout(1), 15.0f);
@@ -187,4 +189,156 @@ TEST(TensorExprTest, ResultIntoMovedFromTensor) {
 
     ASSERT_NE(out.data(), nullptr);
     EXPECT_FLOAT_EQ(out(2), 6.0f);
+}
+
+TEST(TensorCopyMoveTest, CopyFromIntoBorrowedTensor) {
+    std::vector<float> buffer{1.0f, 2.0f, 3.0f};
+    const std::vector<float> values{7.0f, 8.0f, 9.0f};
+
+    // From a pointer: writes to the borrowed elements.
+    Tensor<CPU, float> borrowed(TensorView<float>(buffer.data(), Shape(3)));
+    borrowed.copyFrom(values.data(), 3);
+    EXPECT_EQ(buffer, values);
+    EXPECT_THROW(borrowed.copyFrom(values.data(), 4), std::invalid_argument);
+
+    // From a view: takes its data and shape, and stops borrowing.
+    std::vector<float> other{1.0f, 2.0f, 3.0f, 4.0f};
+    borrowed.copyFrom(TensorView<float>(other.data(), Shape(2, 2)));
+    EXPECT_EQ(borrowed.shape(), Shape(2, 2));
+    EXPECT_FLOAT_EQ(borrowed(1, 1), 4.0f);
+    EXPECT_EQ(buffer, values);
+}
+
+// ── Strided views ─────────────────────────────────────────────────────────────
+
+// Shape(2, 3, 4) holding 0, 1, 2, ... so that element (i, j, k) is 12i + 4j + k
+static Tensor<CPU, float> makeCube() {
+    Tensor<CPU, float> t(Shape(2, 3, 4));
+    for (size_t i = 0; i < t.size(); ++i) {
+        t[i] = static_cast<float>(i);
+    }
+    return t;
+}
+
+TEST(ShapeTest, MaxDimensions) {
+    EXPECT_EQ(Shape(std::vector<size_t>(8, 2)).size(), 256);
+    EXPECT_THROW(Shape(std::vector<size_t>(9, 2)), std::invalid_argument);
+}
+
+TEST(ShapeTest, Contiguity) {
+    EXPECT_TRUE(Shape().isContiguous());
+    EXPECT_TRUE(Shape(2, 3, 4).isContiguous());
+    EXPECT_FALSE(Shape(2, 3).transpose(0, 1).isContiguous());
+    EXPECT_TRUE(Shape(2, 3).transpose(0, 1).packed().isContiguous());
+    EXPECT_TRUE(Shape(1, 3).transpose(0, 1).isContiguous()); // moving a dimension of size 1 moves no data
+    EXPECT_TRUE(Shape(4, 3).narrow(0, 2).isContiguous());
+    EXPECT_FALSE(Shape(4, 3).narrow(1, 2).isContiguous());
+    EXPECT_TRUE(Shape(4, 3).narrow(1, 2).slice(0).isContiguous());
+}
+
+TEST(StridedViewTest, Transpose) {
+    auto t = makeCube();
+    auto v = t.transpose(0, 2);
+    EXPECT_EQ(v.shape(), Shape(4, 3, 2));
+    EXPECT_EQ(v.size(), 24);
+    size_t flat = 0;
+    for (size_t k = 0; k < 4; ++k) {
+        for (size_t j = 0; j < 3; ++j) {
+            for (size_t i = 0; i < 2; ++i, ++flat) {
+                EXPECT_EQ(v(k, j, i), t(i, j, k));
+                EXPECT_EQ(v[flat], t(i, j, k));
+                EXPECT_EQ(v.slice(k, j)(i), t(i, j, k));
+                EXPECT_EQ(v.slice(k)(j, i), t(i, j, k));
+                EXPECT_EQ(v.slice(k, j, i).item(), t(i, j, k));
+            }
+        }
+    }
+    EXPECT_TRUE(v.transpose(0, 2).isContiguous());
+    EXPECT_THROW((void)t.transpose(0, 3), std::out_of_range);
+}
+
+TEST(StridedViewTest, Narrow) {
+    auto t = makeCube();
+    auto v = t.narrow(1, 1, 2);
+    EXPECT_EQ(v.shape(), Shape(2, 2, 4));
+    EXPECT_EQ(v.size(), 16);
+    EXPECT_EQ(v(0, 0, 0), t(0, 1, 0));
+    EXPECT_EQ(v(1, 1, 3), t(1, 2, 3));
+
+    EXPECT_EQ(t.narrow(2, 4, 0).size(), 0);
+    EXPECT_THROW((void)t.narrow(1, 2, 2), std::out_of_range);
+    EXPECT_THROW((void)t.narrow(1, 4, 0), std::out_of_range);
+    EXPECT_THROW((void)t.narrow(3, 0, 1), std::out_of_range);
+    EXPECT_THROW((void)t.narrow(1, 1, SIZE_MAX), std::out_of_range);
+}
+
+TEST(StridedViewTest, WritesReachTheOriginal) {
+    auto t = makeCube();
+    auto v = t.transpose(0, 1).narrow(0, 2, 1);
+    v *= -1.0f;
+    for (size_t i = 0; i < 2; ++i) {
+        for (size_t k = 0; k < 4; ++k) {
+            EXPECT_EQ(t(i, 2, k), -static_cast<float>((12 * i) + 8 + k));
+            EXPECT_EQ(t(i, 1, k), static_cast<float>((12 * i) + 4 + k));
+        }
+    }
+}
+
+TEST(StridedViewTest, CopiesArePacked) {
+    auto t = makeCube();
+    // Rows stay contiguous in the first view but not in the second, which take different copy paths.
+    for (const auto &view : {t.transpose(0, 1), t.transpose(1, 2), t.narrow(1, 1, 2)}) {
+        Tensor<CPU, float> strided(view);
+        ASSERT_FALSE(strided.isContiguous());
+        EXPECT_EQ(strided.data(), view.data()); // borrows
+
+        Tensor<CPU, float> assigned;
+        assigned.copyFrom(view);
+        const Tensor<CPU, float> copied(strided);
+        const auto packed = strided.contiguous();
+        for (const auto *copy : {&std::as_const(assigned), &copied, &packed}) {
+            ASSERT_TRUE(copy->isContiguous());
+            ASSERT_EQ(copy->shape(), view.shape());
+            for (size_t i = 0; i < view.size(); ++i) {
+                EXPECT_EQ(copy->data()[i], view[i]);
+            }
+        }
+        EXPECT_TRUE((Tensor<CPU, float>(view.shape()).isContiguous())); // allocates packed memory
+    }
+}
+
+TEST(StridedViewTest, ViewsForAttentionNeedNoCopy) {
+    // A (seq_len, kv_dim) cache seen as (heads, pos + 1, head_dim)
+    constexpr size_t seqLen = 5, heads = 2, headDim = 3;
+    Tensor<CPU, float> cache(Shape(seqLen, heads * headDim));
+    auto v = cache.view(Shape(seqLen, heads, headDim)).transpose(0, 1).narrow(1, 0, 4);
+    EXPECT_EQ(v.shape(), Shape(heads, 4, headDim));
+    EXPECT_EQ(v.shape().strideVec(), (std::vector<size_t>{headDim, heads * headDim, 1}));
+    EXPECT_EQ(&v(1, 3, 2), &cache(3, 5));
+}
+
+TEST(StridedViewTest, NonContiguousTensorsAreRejected) {
+    Tensor<CPU, float> square(Shape(3, 3));
+    Tensor<CPU, float> bad(square.transpose(0, 1));
+    Tensor<CPU, float> column(square.transpose(0, 1).slice(0)); // 1-D with stride 3
+    Tensor<CPU, float> x(Shape(3));
+    ASSERT_FALSE(column.isContiguous());
+
+    EXPECT_THROW((void)(bad + square), std::invalid_argument);
+    EXPECT_THROW((void)(square - bad), std::invalid_argument);
+    EXPECT_THROW((void)(bad * square), std::invalid_argument);
+    EXPECT_THROW((void)(square / bad), std::invalid_argument);
+    EXPECT_THROW((void)linear(x, bad), std::invalid_argument);
+    EXPECT_NO_THROW((void)matmul(x, bad)); // the transpose of a contiguous matrix is fine here
+    EXPECT_THROW((void)matmul(column, square), std::invalid_argument);
+    EXPECT_THROW((void)linear(column, square), std::invalid_argument);
+    EXPECT_THROW((void)rmsNorm(column, x), std::invalid_argument);
+    EXPECT_THROW((void)rmsNorm(x, column), std::invalid_argument);
+    EXPECT_THROW((void)silu(bad), std::invalid_argument);
+    EXPECT_THROW((void)rope(column, x, 0, 2), std::invalid_argument);
+    EXPECT_THROW((void)rope(x, column, 0, 2), std::invalid_argument);
+    EXPECT_THROW((void)bad.view(Shape(9)), std::invalid_argument);
+    EXPECT_THROW((void)square.view(Shape(8)), std::invalid_argument);
+    EXPECT_THROW(bad = square + square, std::invalid_argument); // would scramble the borrowed memory
+    EXPECT_THROW(bad.copyFrom(square.data(), 9), std::invalid_argument);
 }

@@ -1,8 +1,10 @@
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <type_traits>
 
 #include "../compute/cpu.hpp"
+#include "../tensor.hpp"
 #include "ops_dispatch.hpp"
 
 #ifdef __AVX512F__
@@ -11,7 +13,8 @@
 
 namespace transformers_lite {
 
-template <typename T> struct Ops<CPU, T> {
+template <typename T>
+struct Ops<CPU, T> {
     static void add(T *out, const T *lhs, const T *rhs, size_t len) {
         if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
             addAVX512(out, lhs, rhs, len);
@@ -74,44 +77,90 @@ template <typename T> struct Ops<CPU, T> {
         }
     }
 
-    static void matmul(T *out, const T *input, const T *weights, int inDim, int outDim) {
+    /** @brief out[i] += src[i] * scalar */
+    static void addScaled(T *out, const T *src, T scalar, size_t len) {
         if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            matmulAVX512(out, input, weights, inDim, outDim);
+            addScaledAVX512(out, src, scalar, len);
         } else {
-            int i;
-#pragma omp parallel for private(i)
-            for (i = 0; i < outDim; i++) {
-                T val = T(0);
-                for (int j = 0; j < inDim; j++) {
-                    val += weights[(i * inDim) + j] * input[j];
-                }
-                out[i] = val;
+            for (size_t i = 0; i < len; ++i) {
+                out[i] += src[i] * scalar;
             }
         }
+    }
+
+    // Both compute out (numRows, cols) = input (numRows, inner) @ other (inner, cols). They give the same result, and
+    // differ in how other is stored.
+
+    /** @brief For other stored column by column: each output is one dot product. */
+    static void matmulByColumn(T *out, const T *input, const T *other, size_t inner, size_t cols, size_t numRows) {
+        size_t c;
+#pragma omp parallel for private(c)
+        for (c = 0; c < cols; c++) {
+            // All input rows for one column, so that other is read from memory only once.
+            for (size_t r = 0; r < numRows; r++) {
+                out[(r * cols) + c] = dot(other + (c * inner), input + (r * inner), inner);
+            }
+        }
+    }
+
+    /** @brief For other stored row by row: each output row is a weighted sum of the rows of other. */
+    static void matmulByRow(T *out, const T *input, const T *other, size_t inner, size_t cols, size_t numRows) {
+        size_t r;
+#pragma omp parallel for private(r) if (numRows > 1)
+        for (r = 0; r < numRows; r++) {
+            T *out_row = out + (r * cols);
+            std::fill_n(out_row, cols, T(0));
+            for (size_t i = 0; i < inner; i++) {
+                addScaled(out_row, other + (i * cols), input[(r * inner) + i], cols);
+            }
+        }
+    }
+
+    /** @brief RMS normalization of one row. */
+    static void rmsNorm(T *out, const T *src, const T *weight, size_t len) {
+        const T mean_square = (dot(src, src, len) / static_cast<T>(len)) + static_cast<T>(1e-5);
+        scale(out, src, static_cast<T>(1) / std::sqrt(mean_square), len);
+        mul(out, out, weight, len);
     }
 
     static void silu(T *out, const T *src, size_t len) {
-        for (size_t i = 0; i < len; ++i) {
-            T val = src[i];
-            out[i] = val / (static_cast<T>(1) + std::exp(-val));
+        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
+            siluAVX512(out, src, len);
+        } else {
+            for (size_t i = 0; i < len; ++i) {
+                T val = src[i];
+                out[i] = val / (static_cast<T>(1) + std::exp(-val));
+            }
         }
     }
 
-    static void rope(T *query, T *keys, int pos, size_t headSize, size_t dim, size_t kvDim) {
-        for (size_t i = 0; i < dim; i += 2) {
-            size_t head_dim = i % headSize;
-            T freq = static_cast<T>(1) / std::pow(static_cast<T>(10000), head_dim / static_cast<T>(headSize));
-            T theta = static_cast<T>(pos) * freq;
-            T fcr = std::cos(theta);
-            T fci = std::sin(theta);
-            size_t rotn = i < kvDim ? 2 : 1;
-            for (size_t r = 0; r < rotn; r++) {
-                T *vec = r == 0 ? query : keys;
-                T real = vec[i];
-                T imag = vec[i + 1];
-                vec[i] = (real * fcr) - (imag * fci);
-                vec[i + 1] = (real * fci) + (imag * fcr);
-            }
+    /** @brief a * b + c. Always fused in AVX-512 builds, so that the result doesn't depend on what the compiler chooses, see avx512_ops.hpp. */
+    [[nodiscard]] static T mulAdd(T a, T b, T c) {
+        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512) {
+            return std::fma(a, b, c);
+        } else {
+            return (a * b) + c;
+        }
+    }
+
+    /** @brief Rotate one query row and one key row, each with all heads concatenated. */
+    static void rope(T *query, T *key, int pos, size_t headDim, size_t embedDim, size_t kvDim) {
+        for (size_t index = 0; index < headDim; index += 2) {
+            // The angle depends only on the index within the head, so all heads share it.
+            const T freq = static_cast<T>(1) / std::pow(static_cast<T>(10000), index / static_cast<T>(headDim));
+            const T theta = static_cast<T>(pos) * freq;
+            const T fcr = std::cos(theta);
+            const T fci = std::sin(theta);
+            const auto rotateHeads = [&](T *vec, size_t len) {
+                for (size_t i = index; i < len; i += headDim) {
+                    const T real = vec[i];
+                    const T imag = vec[i + 1];
+                    vec[i] = mulAdd(real, fcr, -(imag * fci));
+                    vec[i + 1] = mulAdd(real, fci, imag * fcr);
+                }
+            };
+            rotateHeads(query, embedDim);
+            rotateHeads(key, kvDim);
         }
     }
 
@@ -136,37 +185,55 @@ template <typename T> struct Ops<CPU, T> {
         }
     }
 
-    static void scaledDotProductAttention(T *out, const T *query, const T *keyCache, const T *valCache, T *attBuf, int pos, size_t nHeads, size_t kvHeads,
-                                          size_t headSize, size_t kvDim, size_t seqLen) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            scaledDotProductAttentionAVX512(out, query, keyCache, valCache, attBuf, pos, nHeads, kvHeads, headSize, kvDim, seqLen);
-            return;
-        }
-        const size_t kv_mul = nHeads / kvHeads;
-        const T scale = static_cast<T>(1) / std::sqrt(static_cast<T>(headSize));
-        size_t h;
-#pragma omp parallel for private(h)
-        for (h = 0; h < nHeads; h++) {
-            const T *q_h = query + (h * headSize);
-            T *att_h = attBuf + (h * seqLen);
-            const size_t kv_off = (h / kv_mul) * headSize;
+    /**
+     * @brief Attention over views whose rows (last dimension) are contiguous; the other strides are free.
+     *
+     * Shapes are documented and checked in the scaledDotProductAttention() factory function.
+     */
+    static void scaledDotProductAttention(TensorView<T> &out, const TensorView<T> &query, const TensorView<T> &key, const TensorView<T> &value,
+                                          TensorView<T> &attBuf, bool isCausal, size_t pastKeys) {
+        const size_t rank = query.shape().numDims();
+        const size_t batch_size = rank == 4 ? query.shape()[0] : 1;
+        const size_t num_heads = query.shape()[rank - 3];
+        const size_t n_queries = query.shape()[rank - 2];
+        const size_t head_dim = query.shape()[rank - 1];
+        const size_t n_keys = key.shape()[rank - 2];
+        const size_t queries_per_kv = num_heads / key.shape()[rank - 3];
+        const T scale = static_cast<T>(1) / std::sqrt(static_cast<T>(head_dim));
 
-            for (size_t t = 0; t <= static_cast<size_t>(pos); t++) {
-                const T *k_t = keyCache + (t * kvDim) + kv_off;
-                att_h[t] = dot(q_h, k_t, headSize) * scale;
-            }
+        // Offset of the first row of one head.
+        const auto headOffset = [rank](const Shape &shape, size_t batch, size_t head) {
+            return (rank == 4 ? batch * shape.stride(0) : 0) + (head * shape.stride(rank - 3));
+        };
+        const size_t query_stride = query.shape().stride(rank - 2);
+        const size_t key_stride = key.shape().stride(rank - 2);
+        const size_t value_stride = value.shape().stride(rank - 2);
+        const size_t out_stride = out.shape().stride(rank - 2);
 
-            softmax(att_h, static_cast<size_t>(pos) + 1);
+        size_t i;
+#pragma omp parallel for private(i)
+        for (i = 0; i < batch_size * num_heads; i++) {
+            const size_t batch = i / num_heads;
+            const size_t head = i % num_heads;
+            const T *query_h = query.data() + headOffset(query.shape(), batch, head);
+            const T *key_h = key.data() + headOffset(key.shape(), batch, head / queries_per_kv);
+            const T *value_h = value.data() + headOffset(value.shape(), batch, head / queries_per_kv);
+            T *out_h = out.data() + headOffset(out.shape(), batch, head);
+            T *att = attBuf.data() + (i * attBuf.shape().stride(0)); // reused for every query of this head
 
-            T *out_h = out + (h * headSize);
-            for (size_t i = 0; i < headSize; i++) {
-                out_h[i] = T(0);
-            }
-            for (size_t t = 0; t <= static_cast<size_t>(pos); t++) {
-                const T *v_t = valCache + (t * kvDim) + kv_off;
-                T att = att_h[t];
-                for (size_t i = 0; i < headSize; i++) {
-                    out_h[i] += att * v_t[i];
+            for (size_t q = 0; q < n_queries; q++) {
+                const T *query_row = query_h + (q * query_stride);
+                T *out_row = out_h + (q * out_stride);
+                const size_t visible = isCausal ? std::min(pastKeys + q + 1, n_keys) : n_keys;
+
+                for (size_t t = 0; t < visible; t++) {
+                    att[t] = dot(query_row, key_h + (t * key_stride), head_dim) * scale;
+                }
+                softmax(att, visible);
+
+                std::fill_n(out_row, head_dim, T(0));
+                for (size_t t = 0; t < visible; t++) {
+                    addScaled(out_row, value_h + (t * value_stride), att[t], head_dim);
                 }
             }
         }

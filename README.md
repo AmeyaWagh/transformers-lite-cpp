@@ -2,9 +2,11 @@
 
 [![CI](https://github.com/AmeyaWagh/transformers-lite-cpp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AmeyaWagh/transformers-lite-cpp/actions/workflows/ci.yml?query=branch%3Amain)
 
-Transformer inference in C++. A header-only library providing tensor operations and transformer building blocks.
+Transformer inference in C++. A header-only library providing tensor operations and transformer building blocks, with names and behavior that [follow PyTorch](#coming-from-pytorch).
 
 The library has **zero external dependencies** — it relies only on the C++ standard library. OpenMP `#pragma` directives are used in a few hot loops for optional parallelism but are silently ignored by compilers without OpenMP support.
+
+See the [changelog](Changelog.md) for what changed in each version.
 
 ## Requirements
 
@@ -37,7 +39,7 @@ cd build && ctest --output-on-failure
 | `BUILD_TESTS` | `OFF` | Build the C++ tests (fetches GoogleTest) |
 | `BUILD_PYTHON` | `OFF` | Build the Python bindings (fetches pybind11); requires `ENABLE_ASAN=OFF` |
 | `ENABLE_ASAN` | `ON` | Build this project's targets with AddressSanitizer |
-| `ENABLE_AVX512` | `OFF` | Use the AVX-512 kernels; the CPU must support AVX-512F |
+| `ENABLE_AVX512` | `OFF` | Use the [AVX-512 kernels](#avx-512); the CPU must support AVX-512F |
 | `ENABLE_CUDA` | `OFF` | CUDA backend, not implemented yet |
 
 ## Python bindings (optional)
@@ -74,12 +76,24 @@ import transformers_lite as tl
 
 t = tl.Tensor(np.ones((2, 3), dtype=np.float32))  # copies the input
 t.numpy()                                          # view sharing the tensor's memory
+t.transpose(0, 1).narrow(1, 0, 1)                  # tensors sharing memory, as in PyTorch
 
-layer = tl.Linear({"weight": np.ones((4, 3), dtype=np.float32)})  # state dict of NumPy arrays or CPU torch tensors
-layer.forward(tl.Tensor(np.ones(3, dtype=np.float32)))
+layer = tl.Linear(3, 4)                            # random weights, as in PyTorch
+layer.load_state_dict({"weight": np.ones((4, 3), dtype=np.float32)})  # NumPy arrays or CPU torch tensors
+layer(tl.Tensor(np.ones(3, dtype=np.float32)))     # same as layer.forward(...)
 ```
 
-The module also exposes the ops, `FeedForward`, `Attention`, `TransformerBlock` and `Transformer`. See `python/tests` for comparisons against PyTorch.
+A whole model works the same way:
+
+```python
+config = tl.TransformerConfig(embed_dim=32, hidden_dim=64, num_layers=2, num_heads=4, num_kv_heads=2, vocab_size=100, seq_len=16)
+model = tl.Transformer(config)
+cache = model.make_cache()
+model.forward([5, 17, 42], 0, cache)  # logits (3, 100) for positions 0 to 2
+model.forward(7, 3, cache)            # logits (100,) for position 3
+```
+
+The module also exposes the ops, `RMSNorm`, `Embedding`, `FeedForward`, `MultiheadAttention`, `TransformerBlock` and `KVCache`. See `python/tests` for comparisons against PyTorch.
 
 ## Usage
 
@@ -112,61 +126,254 @@ int main() {
 }
 ```
 
-## Adding custom ops
+### Coming from PyTorch
 
-Most custom ops only require a new **expression struct** — no changes to the library internals.
+Arguments have PyTorch's names and order where there is a counterpart: `embed_dim`, `num_heads` and `input` in Python, and the same in camelCase in C++ (`embedDim`).
 
-An expression must satisfy the `TensorExpr<E, COMPUTE, T>` concept:
+| PyTorch | C++ | Python |
+|---|---|---|
+| `a + b`, `a - b`, `a * b`, `a / b` | same, for equal shapes (no broadcasting) | same |
+| `torch.matmul(input, other)` | `matmul(input, other)`, `other` must be 2-D | `tl.matmul(input, other)` |
+| `F.linear(input, weight)` | `linear(input, weight)` | `tl.linear(input, weight)` |
+| `F.silu(input)` | `silu(input)` | `tl.silu(input)` |
+| `F.rms_norm(input, (n,), weight, eps=1e-5)` | `rmsNorm(input, weight)` | `tl.rms_norm(input, weight)` |
+| `F.scaled_dot_product_attention(q, k, v, is_causal=True)` | `scaledDotProductAttention(q, k, v, scratch, true)` | `tl.scaled_dot_product_attention(q, k, v, is_causal=True)` |
+| `x.transpose(0, 1)`, `x.narrow(1, 0, 2)`, `x.view(2, 3)` | same, but `x.view(Shape(2, 3))` | same |
+| `nn.Linear(in, out, bias=False)` | `Linear<CPU, float>(in, out)` | `tl.Linear(in, out)` |
+| `nn.RMSNorm(n, eps=1e-5)` | `RMSNorm<CPU, float>(n)` | `tl.RMSNorm(n)` |
+| `nn.Embedding(num, dim)` | `Embedding<CPU, float>(num, dim)` | `tl.Embedding(num, dim)` |
+| `layer(x)` or `layer.forward(x)` | same | same |
+| `nn.MultiheadAttention(embed_dim, num_heads, bias=False, batch_first=True)` | `MultiheadAttention<CPU, float>(embedDim, numHeads)` | `tl.MultiheadAttention(embed_dim, num_heads)` |
+| `layer.load_state_dict(weights)` | `layer.loadStateDict(weights)` | `layer.load_state_dict(weights)` |
+| `torch.manual_seed(42)` | `manualSeed(42)` | `tl.manual_seed(42)` |
 
-| Method | Description |
-|---|---|
-| `Shape outputShape() const` | Returns the shape of the result |
-| `void evalInto(TensorView<T>& out) const` | Writes the computed result into `out` |
+The main differences:
 
-`Tensor::operator=` detects this interface automatically, so the assignment syntax `result = myExpr(...)` just works.
+- `MultiheadAttention` is always causal, applies rotary position embeddings (RoPE), and takes a `KVCache` and a position. Its weights are named `wq`, `wk`, `wv` and `wo`.
+- `TransformerBlock` is a Llama-style decoder block: RMSNorm, attention, RMSNorm, then a SwiGLU `FeedForward`, each half with a residual connection. There is no encoder or cross-attention.
+- There are no gradients, bias, dropout or attention masks.
 
-### Example: element-wise clamp
+### Views
+
+`slice`, `transpose` and `narrow` return views that share the tensor's memory:
 
 ```cpp
-#include <transformers-lite/core/ops/exprs.hpp>
+std::vector<float> values{1, 2, 3, 4, 5, 6};
+Tensor<CPU, float> m(Shape(2, 3), values);
 
-namespace transformers_lite {
+Tensor<CPU, float> t(m.transpose(0, 1));    // (3, 2), borrows m's memory
+Tensor<CPU, float> c(m.narrow(1, 1, 2));    // columns 1 and 2
+Tensor<CPU, float> sum;
+sum = c.contiguous() + c.contiguous();      // ops need contiguous tensors
+```
 
-template <template <class> class COMPUTE, typename T>
-struct ClampExpr {
-    using value_type = T;
+Ops throw `std::invalid_argument` when given a view that isn't contiguous. Tensors have at most 8 dimensions. There are two exceptions.
+
+The second argument of `matmul` can be the transpose of a contiguous matrix. As in PyTorch, `matmul(input, other)` is `input @ other`, and `linear(input, weight)` is `input @ weight.T`, which is what a `Linear` layer computes.
+
+`scaledDotProductAttention` accepts strided inputs: like PyTorch's, it takes `(heads, seq, head_dim)` tensors, optionally with a batch dimension in front, and only their rows (the last dimension) must be contiguous. A `(seq, heads * head_dim)` tensor can therefore be used without copying:
+
+```cpp
+constexpr size_t seq = 5, heads = 2, headDim = 4;
+std::vector<float> values(seq * heads * headDim, 1.0f);
+Tensor<CPU, float> data(Shape(seq, heads * headDim), values);
+
+Tensor<CPU, float> x(data.view(Shape(seq, heads, headDim)).transpose(0, 1)); // (heads, seq, headDim)
+Tensor<CPU, float> scratch(Shape(heads, seq));
+Tensor<CPU, float> out;
+out = scaledDotProductAttention(x, x, x, scratch, /*isCausal=*/true);
+```
+
+If the key and value have fewer heads than the query, consecutive query heads share one (grouped-query attention).
+
+### Creating layers
+
+Constructors take sizes and initialize random weights, with the same distributions as PyTorch's `nn.Linear` and `nn.Embedding`:
+
+```cpp
+#include <transformers-lite/layers/transformer.hpp>
+
+manualSeed(42); // optional
+Linear<CPU, float> linear(16, 32);             // (inFeatures, outFeatures)
+FeedForward<CPU, float> feedforward(16, 40);   // (embedDim, hiddenDim)
+MultiheadAttention<CPU, float> attention(16, 4, 2); // (embedDim, numHeads, numKvHeads = numHeads)
+```
+
+To use existing weights, call `loadStateDict`, which every layer and `Transformer` have. It copies the weights into the layer and its sub-layers. If they have other names, pass a map from the layer's name to the name in the state dict:
+
+```cpp
+Tensor<CPU, float> q(Shape(16, 16)), k(Shape(8, 16)), v(Shape(8, 16)), o(Shape(16, 16)); // fill these with your weights
+StateDict<float> weights{{"q_proj.weight", q}, {"k_proj.weight", k}, {"v_proj.weight", v}, {"o_proj.weight", o}};
+
+attention.loadStateDict(weights, {{"wq.weight", "q_proj.weight"}, {"wk.weight", "k_proj.weight"},
+                                  {"wv.weight", "v_proj.weight"}, {"wo.weight", "o_proj.weight"}});
+```
+
+Names are relative to the layer you call it on, such as `layers.0.attention.wq.weight` for a `Transformer`; `stateDict()` returns them all. Two names may map to the same entry, for example to load the embedding table into the output layer too. Missing or extra weights throw `std::invalid_argument`, unless you pass `strict = false` as the third argument; then they are listed in the returned `LoadResult`.
+
+### Sequences and batches
+
+Layers accept `(embed_dim,)`, `(seq, embed_dim)` or `(batch, seq, embed_dim)`. A `Transformer` takes one token, `(seq,)` or `(batch, seq)` tokens, and returns logits of the same shape followed by `vocab_size`. Passing a whole prompt at once gives the same logits as one token at a time, but faster:
+
+```cpp
+TransformerConfig config{.embed_dim = 32, .hidden_dim = 64, .num_layers = 2, .num_heads = 4, .num_kv_heads = 2, .vocab_size = 100, .seq_len = 16};
+Transformer<CPU, float> model(config);
+
+std::vector<int> prompt{5, 17, 42};
+model.forward(TensorView<int>(prompt.data(), Shape(3)), 0); // (3, 100), positions 0 to 2
+model.forward(7, 3);                                        // (100,), position 3
+```
+
+`forward(tokens, pos)` keeps the key/value cache inside the model. To run several sequences independently, give each its own cache. To run them together, use a batch:
+
+```cpp
+auto cacheA = model.makeCache();
+auto cacheB = model.makeCache();
+model.forward(5, 0, cacheA);
+model.forward(9, 0, cacheB);
+
+std::vector<int> prompts{5, 17, 42, 9, 1, 3};
+auto batchCache = model.makeCache(2);
+model.forward(TensorView<int>(prompts.data(), Shape(2, 3)), 0, batchCache); // (2, 3, 100)
+```
+
+Sequences in a batch advance together, so their prompts must have the same length. Feed positions in order from 0. The returned logits are overwritten by the next `forward` call, and a model must not be used from several threads at once. `MultiheadAttention` and `TransformerBlock` always take a `KVCache` argument.
+
+To call a layer that uses attention yourself, create the cache with its sizes:
+
+```cpp
+MultiheadAttention<CPU, float> attention(16, 4);
+KVCache<CPU, float> cache(/*seqLen=*/32, attention.kvDim());
+Tensor<CPU, float> x = normalTensor<CPU, float>(Shape(5, 16)); // (seq, embed_dim)
+attention.forward(x, x, x, cache, 0);                         // (5, 16), positions 0 to 4
+```
+
+### AVX-512
+
+Build with `-DENABLE_AVX512=ON`, or compile your own project with `-mavx512f`. It applies to `float` tensors and covers every op except `rope`, which runs as plain C++. Results can differ from the plain kernels in the last digits. Compile with optimizations (`-O3`, or `-DCMAKE_BUILD_TYPE=Release`) and OpenMP (`-fopenmp`) for the best speed.
+
+## Adding your own op and layer
+
+You can add both in your own code, without changing the library. This example adds a leaky ReLU op, then a small layer that uses it.
+
+### An op
+
+An op is a struct that describes the result, plus a function that creates it:
+
+```cpp
+#include <transformers-lite/core/init.hpp>
+#include <transformers-lite/core/ops.hpp>
+#include <transformers-lite/layers/linear.hpp>
+#include <transformers-lite/layers/rms_norm.hpp>
+
+using namespace transformers_lite;
+
+template <class T>
+struct LeakyReluExpr {
     TensorView<T> x;
-    T low, high;
+    T slope;
 
+    // The shape of the result
     Shape outputShape() const { return x.shape(); }
 
-    void evalInto(TensorView<T>& out) const {
-        for (size_t i = 0; i < x.size(); ++i)
-            out[i] = std::clamp(x[i], low, high);
+    // Compute the result into out, which already has that shape
+    void evalInto(TensorView<T> &out) const {
+        for (size_t i = 0; i < x.size(); ++i) {
+            out[i] = x[i] > 0 ? x[i] : slope * x[i];
+        }
     }
 };
 
-template <template <class> class COMPUTE, typename T>
-auto clamp(const Tensor<COMPUTE, T>& x, T low, T high) -> ClampExpr<COMPUTE, T> {
-    return {TensorView<T>{x}, low, high};
+template <class Device, class T>
+auto leakyRelu(const Tensor<Device, T> &x, T slope) {
+    return LeakyReluExpr<T>{x, slope};
 }
-
-} // namespace transformers_lite
 ```
 
-Usage:
+Use it like the built-in ops. Nothing is computed until you assign the result to a `Tensor`:
 
 ```cpp
-std::vector<float> values{-2.f, 0.5f, 1.5f, 3.f};
+std::vector<float> values{-2.0f, -1.0f, 0.0f, 3.0f};
 Tensor<CPU, float> x(Shape(4), values);
 Tensor<CPU, float> y;
-y = clamp(x, 0.f, 1.f); // y == [0, 0.5, 1, 1]
+y = leakyRelu(x, 0.1f); // [-0.2, -0.1, 0, 3]
 ```
 
-### When you also need a new backend kernel
+- Check the inputs in the function that creates the op, and throw `std::invalid_argument` if they don't fit.
+- `x[i]` works for any view. If your op reads `x.data()` instead, call `requireContiguous("leakyRelu", x)` first.
+- `x = leakyRelu(x, 0.1f)` works in place because each output element only depends on the same input element. For other ops, assign to a different tensor.
 
-If the op is compute-intensive and needs an AVX-512 (or future CUDA) fast path, add the dispatch inside `evalInto` using the existing `Ops<COMPUTE, T>` pattern:
+### A layer
+
+This layer normalizes its input, passes it through two `Linear` layers and adds the input back. In PyTorch it would be:
+
+```python
+class Adapter(nn.Module):
+    def __init__(self, embed_dim, hidden_dim):
+        super().__init__()
+        self.norm = nn.RMSNorm(embed_dim, eps=1e-5)
+        self.down = nn.Linear(embed_dim, hidden_dim, bias=False)
+        self.up = nn.Linear(hidden_dim, embed_dim, bias=False)
+
+    def forward(self, x):
+        hidden = F.leaky_relu(self.down(self.norm(x)), 0.1)
+        return x + self.up(hidden)
+```
+
+Here, derive from `Module`, list the weights in `stateDict()` and write `forward`:
+
+```cpp
+template <class Device, class T>
+class Adapter : public Module<Device, T> {
+    // Short names, so that the rest reads without template arguments
+    using Tensor = transformers_lite::Tensor<Device, T>;
+    using Linear = transformers_lite::Linear<Device, T>;
+    using RMSNorm = transformers_lite::RMSNorm<Device, T>;
+
+ public:
+    Adapter(size_t embedDim, size_t hiddenDim) : m_norm(embedDim), m_down(embedDim, hiddenDim), m_up(hiddenDim, embedDim) {}
+
+    // All weights by name, which is what loadStateDict() uses
+    StateDict<T> stateDict() const override {
+        StateDict<T> weights;
+        weights.addLayerWeights("norm", m_norm.stateDict()); // adds "norm.weight"
+        weights.addLayerWeights("down", m_down.stateDict()); // adds "down.weight"
+        weights.addLayerWeights("up", m_up.stateDict());     // adds "up.weight"
+        return weights;
+    }
+
+    Tensor &forward(const Tensor &x) {
+        Tensor &hidden = m_down(m_norm(x));
+        hidden = leakyRelu(hidden, T(0.1));
+        m_out = x + m_up(hidden);
+        return m_out;
+    }
+    Tensor &operator()(const Tensor &x) { return forward(x); } // so that adapter(x) works
+
+ private:
+    RMSNorm m_norm;
+    Linear m_down; // embedDim -> hiddenDim
+    Linear m_up;   // hiddenDim -> embedDim
+    Tensor m_out;  // working buffer, allocated by the first forward()
+};
+```
+
+It works like the built-in layers, including `loadStateDict`, sequences and batches:
+
+```cpp
+Adapter<CPU, float> adapter(16, 4); // random weights
+Tensor<CPU, float> input = normalTensor<CPU, float>(Shape(2, 5, 16)); // (batch, seq, embed_dim)
+Tensor<CPU, float> &output = adapter(input);                          // (2, 5, 16)
+```
+
+If your layer has a weight of its own, store it as a `Tensor` member and add it in `stateDict()` with `weights["scale"] = m_scale;`. [`linear.hpp`](include/transformers-lite/layers/linear.hpp) is a short example.
+
+`forward` returns a reference to a buffer that the next call overwrites. Copy the result if you need to keep it. For a layer with a key/value cache, see [`attention.hpp`](include/transformers-lite/layers/attention.hpp).
+
+### An op with its own AVX-512 kernel
+
+If the compiler's own optimization of `evalInto` isn't fast enough, add a kernel to the library, as the built-in ops do:
 
 1. Add the method to `Ops<CPU, T>` in `include/transformers-lite/core/ops/cpu_ops.hpp`.
-2. Add an AVX-512 implementation in `include/transformers-lite/core/ops/avx512_ops.hpp` under `#ifdef __AVX512F__`, then dispatch with `if constexpr` inside the `Ops<CPU, T>` method.
-3. Call `Ops<COMPUTE, T>::yourMethod(...)` from `evalInto`.
+2. Add an AVX-512 implementation in `include/transformers-lite/core/ops/avx512_ops.hpp` under `#ifdef __AVX512F__`, then dispatch with `if constexpr` inside the `Ops<CPU, T>` method. `expAVX512` there computes `exp` for 16 floats at once.
+3. Give your struct a `Device` template parameter as well, and call `Ops<Device, T>::yourMethod(...)` from `evalInto`.

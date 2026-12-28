@@ -5,12 +5,8 @@
 
 namespace transformers_lite {
 
-/**
- * @brief CUDA compute backend.
- *
- * @tparam T element data type
- */
-template <class T> struct CUDA : public XPU {
+/** @brief CUDA compute backend. */
+struct CUDA {
     // @TODO implement cuda allocator
 };
 

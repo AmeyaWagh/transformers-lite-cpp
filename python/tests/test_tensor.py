@@ -74,3 +74,57 @@ def test_torch_round_trip():
     expected = torch.randn(4, 5, generator=torch.Generator().manual_seed(0))
     tensor = tl.Tensor(expected.numpy())
     assert torch.equal(torch.from_numpy(tensor.numpy()), expected)
+
+
+VIEWS = [
+    lambda x: x.transpose(0, 1),
+    lambda x: x.transpose(-1, 0),
+    lambda x: x.narrow(1, 1, 2),
+    lambda x: x.narrow(-1, 2, 3),
+    lambda x: x.transpose(0, 1).narrow(1, 0, 1).transpose(1, 2),
+    lambda x: x.view(6, 5),
+    lambda x: x.view(2, 15).transpose(0, 1),
+]
+
+
+@pytest.mark.parametrize("make_view", VIEWS)
+def test_views_match_torch(make_view):
+    torch = pytest.importorskip("torch")
+    source = torch.arange(30, dtype=torch.float32).view(2, 3, 5)
+    expected = make_view(source.clone())
+    tensor = tl.Tensor(source.numpy())
+    view = make_view(tensor)
+
+    assert view.shape == tuple(expected.shape)
+    assert view.is_contiguous() == expected.is_contiguous()
+    np.testing.assert_array_equal(view.numpy(), expected.numpy())
+    packed = view.contiguous()
+    assert packed.is_contiguous()
+    np.testing.assert_array_equal(packed.numpy(), expected.numpy())
+
+    assert np.shares_memory(view.numpy(), tensor.numpy())
+    assert not np.shares_memory(packed.numpy(), tensor.numpy())
+
+
+def test_view_keeps_original_alive():
+    view = tl.Tensor(np.arange(10_000, dtype=np.float32).reshape(100, 100)).transpose(0, 1).narrow(0, 5, 3)
+    gc.collect()
+    np.testing.assert_array_equal(view.numpy(), np.arange(10_000, dtype=np.float32).reshape(100, 100).T[5:8])
+
+
+@pytest.mark.parametrize(
+    "call,error",
+    [
+        (lambda t: t.transpose(0, 2), IndexError),
+        (lambda t: t.transpose(-3, 0), IndexError),
+        (lambda t: t.narrow(0, 1, 2), IndexError),
+        (lambda t: t.narrow(0, -1, 1), ValueError),
+        (lambda t: t.narrow(0, 0, 0), ValueError),
+        (lambda t: t.view(5), ValueError),
+        (lambda t: t.view(-1), ValueError),
+        (lambda t: t.transpose(0, 1).view(6), ValueError),
+    ],
+)
+def test_invalid_views(call, error):
+    with pytest.raises(error):
+        call(tl.Tensor(np.zeros((2, 3), dtype=np.float32)))

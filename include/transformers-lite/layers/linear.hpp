@@ -1,56 +1,68 @@
 #pragma once
+#include <cmath>
 
+#include "../core/init.hpp"
+#include "../core/ops.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"
-#include "layer.hpp"
+#include "module.hpp"
 
 namespace transformers_lite {
 
 /**
- * @brief Linear (fully-connected) layer: out = W * x.
+ * @brief Linear (fully-connected) layer without bias: out = input @ weight^T.
  *
- * @tparam COMPUTE compute backend
+ * @tparam Device where to store and compute, e.g. CPU
  * @tparam T datatype
  */
-template <template <class> class COMPUTE, class T> class Linear : public LayerBase<COMPUTE, T, Linear<COMPUTE, T>> {
-    using Base = LayerBase<COMPUTE, T, Linear<COMPUTE, T>>;
+template <class Device, class T>
+class Linear : public Module<Device, T> {
+    using Tensor = transformers_lite::Tensor<Device, T>;
 
  public:
-    using typename Base::compute;
-    using typename Base::ptr;
-    using typename Base::value_type;
-
-    /** @brief Construct an unbound Linear layer; call initializeLayer before forward. */
-    Linear() = default;
-
     /**
-     * @brief Bind weight views from a state dict.
+     * @brief Construct a layer that owns randomly initialized weights.
      *
-     * Expected keys: "weight".
+     * Uses the same distribution as torch.nn.Linear: uniform in +-1/sqrt(inFeatures). See manualSeed().
      *
-     * @param stateDict map of weight name to tensor view
+     * @param inFeatures size of the input
+     * @param outFeatures size of the output
      */
-    void initializeLayer(const StateDict<value_type> &stateDict) { m_wcls = stateDict.at("weight"); }
+    Linear(size_t inFeatures, size_t outFeatures) : m_weight(uniformTensor<Device, T>(Shape(outFeatures, inFeatures), T(1) / std::sqrt(T(inFeatures)))) {}
+
+    /** @brief Views of all weights by name: "weight", (out_features, in_features). Valid while this layer exists. */
+    [[nodiscard]] auto stateDict() const -> StateDict<T> override {
+        StateDict<T> weights;
+        weights["weight"] = m_weight;
+        return weights;
+    }
 
     /**
-     * @brief Forward pass: out = wcls * x.
+     * @brief Forward pass: out = input @ weight^T.
      *
      * Allocates the output buffer on the first call; subsequent calls reuse it.
      *
-     * @param x input tensor (in_dim,)
-     * @return reference to the layer-owned output buffer (out_dim,)
+     * @param input input tensor (..., in_features)
+     * @return reference to the layer-owned output buffer (..., out_features)
      */
-    Tensor<COMPUTE, value_type> &forward(const Tensor<COMPUTE, value_type> &x) {
-        m_out = matmul(x, m_wcls);
+    Tensor &forward(const Tensor &input) {
+        m_out = linear(input, m_weight);
         return m_out;
     }
+    Tensor &operator()(const Tensor &input) { return forward(input); }
+
+    /** @brief Weight matrix (out_features, in_features). */
+    [[nodiscard]] auto weight() const -> const Tensor & { return m_weight; }
+
+    /** @brief Input dimension (number of columns in the weight matrix). */
+    [[nodiscard]] auto inFeatures() const -> size_t { return m_weight.shape()[1]; }
 
     /** @brief Output dimension (number of rows in the weight matrix). */
-    [[nodiscard]] auto outDim() const -> size_t { return m_wcls.shape().shapeVec()[0]; }
+    [[nodiscard]] auto outFeatures() const -> size_t { return m_weight.shape()[0]; }
 
  private:
-    Tensor<COMPUTE, value_type> m_wcls; // (out_dim, in_dim)
-    Tensor<COMPUTE, value_type> m_out;  // (out_dim,) — allocated on first forward call
+    Tensor m_weight; // (out_features, in_features)
+    Tensor m_out;    // (..., out_features) — allocated on first forward call
 };
 
 } // namespace transformers_lite

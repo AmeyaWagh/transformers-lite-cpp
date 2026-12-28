@@ -25,7 +25,7 @@ N_KV_HEADS = 2
 VOCAB_SIZE = 16
 SEQ_LEN    = 16
 
-HEAD_SIZE = DIM // N_HEADS               # 4
+HEAD_DIM = DIM // N_HEADS               # 4
 KV_DIM    = (DIM * N_KV_HEADS) // N_HEADS  # 8
 
 rng = np.random.default_rng(42)
@@ -39,12 +39,12 @@ def randf(*shape):
 token_embedding_table = randf(VOCAB_SIZE, DIM)
 rms_att_weight        = randf(N_LAYERS, DIM)
 rms_ffn_weight        = randf(N_LAYERS, DIM)
-wq                    = randf(N_LAYERS, DIM, DIM)          # (n_layers, n_heads*hs, dim)
-wk                    = randf(N_LAYERS, KV_DIM, DIM)       # (n_layers, n_kv_heads*hs, dim)
+wq                    = randf(N_LAYERS, DIM, DIM)          # (num_layers, num_heads*hs, embed_dim)
+wk                    = randf(N_LAYERS, KV_DIM, DIM)       # (num_layers, num_kv_heads*hs, embed_dim)
 wv                    = randf(N_LAYERS, KV_DIM, DIM)
-wo                    = randf(N_LAYERS, DIM, DIM)          # (n_layers, dim, dim)
-w1                    = randf(N_LAYERS, HIDDEN_DIM, DIM)   # (n_layers, hidden_dim, dim)
-w2                    = randf(N_LAYERS, DIM, HIDDEN_DIM)   # (n_layers, dim, hidden_dim)
+wo                    = randf(N_LAYERS, DIM, DIM)          # (num_layers, embed_dim, embed_dim)
+w1                    = randf(N_LAYERS, HIDDEN_DIM, DIM)   # (num_layers, hidden_dim, embed_dim)
+w2                    = randf(N_LAYERS, DIM, HIDDEN_DIM)   # (num_layers, embed_dim, hidden_dim)
 w3                    = randf(N_LAYERS, HIDDEN_DIM, DIM)
 rms_final_weight      = randf(DIM)
 wcls                  = randf(VOCAB_SIZE, DIM)
@@ -66,9 +66,9 @@ def apply_rope(q: np.ndarray, k: np.ndarray, pos: int) -> tuple:
     q = q.copy().astype(np.float32)
     k = k.copy().astype(np.float32)
     for i in range(0, DIM, 2):
-        head_dim = i % HEAD_SIZE
-        # Match: powf(10000.0f, head_dim / (float32_t)head_size)
-        freq = np.float32(1.0) / np.float32(10000.0 ** (head_dim / HEAD_SIZE))
+        index = i % HEAD_DIM
+        # Match: powf(10000.0f, index / (float32_t)head_dim)
+        freq = np.float32(1.0) / np.float32(10000.0 ** (index / HEAD_DIM))
         val  = np.float32(pos) * freq
         fcr  = np.float32(math.cos(float(val)))
         fci  = np.float32(math.sin(float(val)))
@@ -81,7 +81,7 @@ def apply_rope(q: np.ndarray, k: np.ndarray, pos: int) -> tuple:
     return q, k
 
 def attention_forward(x, wq_l, wk_l, wv_l, key_cache, val_cache, pos):
-    """Matches C++ Attention::forward. key_cache/val_cache are flat float32 arrays."""
+    """Matches C++ MultiheadAttention::forward. key_cache/val_cache are flat float32 arrays."""
     q = (wq_l @ x).astype(np.float32)   # (DIM,)
     k = (wk_l @ x).astype(np.float32)   # (KV_DIM,)
     v = (wv_l @ x).astype(np.float32)   # (KV_DIM,)
@@ -99,13 +99,13 @@ def attention_forward(x, wq_l, wk_l, wv_l, key_cache, val_cache, pos):
     xb = np.zeros(DIM, dtype=np.float32)
 
     for h in range(N_HEADS):
-        q_h  = q[h * HEAD_SIZE:(h + 1) * HEAD_SIZE]
+        q_h  = q[h * HEAD_DIM:(h + 1) * HEAD_DIM]
         att  = np.zeros(pos + 1, dtype=np.float32)
 
         for t in range(pos + 1):
-            base = t * KV_DIM + (h // kv_mul) * HEAD_SIZE
-            k_t  = key_cache[base:base + HEAD_SIZE]
-            score = np.float32(np.dot(q_h, k_t)) / np.float32(math.sqrt(HEAD_SIZE))
+            base = t * KV_DIM + (h // kv_mul) * HEAD_DIM
+            k_t  = key_cache[base:base + HEAD_DIM]
+            score = np.float32(np.dot(q_h, k_t)) / np.float32(math.sqrt(HEAD_DIM))
             att[t] = score
 
         # numerically-stable softmax (matches C++ softmax template)
@@ -113,12 +113,12 @@ def attention_forward(x, wq_l, wk_l, wv_l, key_cache, val_cache, pos):
         att = np.exp(att).astype(np.float32)
         att = (att / att.sum()).astype(np.float32)
 
-        xb_h = np.zeros(HEAD_SIZE, dtype=np.float32)
+        xb_h = np.zeros(HEAD_DIM, dtype=np.float32)
         for t in range(pos + 1):
-            base = t * KV_DIM + (h // kv_mul) * HEAD_SIZE
-            v_t  = val_cache[base:base + HEAD_SIZE]
+            base = t * KV_DIM + (h // kv_mul) * HEAD_DIM
+            v_t  = val_cache[base:base + HEAD_DIM]
             xb_h += np.float32(att[t]) * v_t
-        xb[h * HEAD_SIZE:(h + 1) * HEAD_SIZE] = xb_h
+        xb[h * HEAD_DIM:(h + 1) * HEAD_DIM] = xb_h
 
     return xb.astype(np.float32)
 
@@ -177,7 +177,7 @@ with open("expected.bin", "wb") as f:
         f.write(logits.astype(np.float32).tobytes())
 
 print(f"Wrote {len(test_cases)} test cases")
-print(f"  weights.bin: dim={DIM} hidden={HIDDEN_DIM} layers={N_LAYERS} "
+print(f"  weights.bin: embed_dim={DIM} hidden={HIDDEN_DIM} layers={N_LAYERS} "
       f"heads={N_HEADS} vocab={VOCAB_SIZE} seq={SEQ_LEN}")
 for i, (tok, p, lg) in enumerate(test_cases):
     print(f"  case {i}: token={tok} pos={p}  "

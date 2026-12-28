@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 
 #include "xpu.hpp"
 
@@ -17,18 +18,27 @@ inline constexpr CPUAccelerator kCPUAccelerator = CPUAccelerator::NONE;
 #endif
 
 /**
- * @brief CPU backend tag: carries allocator and low-level memory primitives.
+ * @brief The CPU backend: allocator and low-level memory functions.
  * Compute ops live in Ops<CPU, T> (see core/ops/cpu_ops.hpp).
- *
- * @tparam T element data type
  */
-template <class T> struct CPU : public XPU {
+struct CPU {
     static constexpr CPUAccelerator accelerator = kCPUAccelerator;
-    using allocator_type = std::allocator<T>;
 
-    static void fill(T *data, size_t numElements, T val) { std::fill(data, data + numElements, val); }
-    static void copy(const T *src, T *dest, size_t numElements) { std::memcpy(dest, src, numElements * sizeof(T)); }
-    static auto get(T *data, size_t index) -> T & { return *(data + index); }
+    template <class T>
+    using Allocator = std::allocator<T>;
+
+    template <class T>
+    static void fill(T *data, size_t numElements, std::type_identity_t<T> val) {
+        std::fill(data, data + numElements, val);
+    }
+    template <class T>
+    static void copy(const T *src, T *dest, size_t numElements) {
+        std::memcpy(dest, src, numElements * sizeof(T));
+    }
+    template <class T>
+    static auto get(T *data, size_t index) -> T & {
+        return data[index];
+    }
 };
 
 } // namespace transformers_lite
