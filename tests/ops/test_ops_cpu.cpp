@@ -259,6 +259,21 @@ TEST(RopeCPU, MatchesScalarReference) {
     EXPECT_NEAR(k[1], k1, 1e-5f);
 }
 
+TEST(RopeCPU, EveryHeadIsRotatedTheSame) {
+    // 3 query heads and 2 key heads, all holding the same values
+    auto q = makeTensor({1.f, 2.f, 3.f, 4.f, 1.f, 2.f, 3.f, 4.f, 1.f, 2.f, 3.f, 4.f});
+    auto k = makeTensor({1.f, 2.f, 3.f, 4.f, 1.f, 2.f, 3.f, 4.f});
+    auto one_q = makeTensor({1.f, 2.f, 3.f, 4.f});
+    auto one_k = makeTensor({1.f, 2.f, 3.f, 4.f});
+    q = rope(q, k, 5, 4);
+    one_q = rope(one_q, one_k, 5, 4);
+    EXPECT_NE(one_q[0], 1.f);
+    for (size_t i = 0; i < q.size(); ++i)
+        EXPECT_EQ(q[i], one_q[i % 4]) << i;
+    for (size_t i = 0; i < k.size(); ++i)
+        EXPECT_EQ(k[i], one_q[i % 4]) << i;
+}
+
 TEST(RopeCPU, KRotatedAsKVDimSideEffect) {
     // k is rotated in-place as a side effect; original q tensor also picks up the rotation
     const int pos = 1;

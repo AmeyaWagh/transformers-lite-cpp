@@ -124,27 +124,34 @@ struct Ops<CPU, T> {
     }
 
     static void silu(T *out, const T *src, size_t len) {
-        for (size_t i = 0; i < len; ++i) {
-            T val = src[i];
-            out[i] = val / (static_cast<T>(1) + std::exp(-val));
+        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
+            siluAVX512(out, src, len);
+        } else {
+            for (size_t i = 0; i < len; ++i) {
+                T val = src[i];
+                out[i] = val / (static_cast<T>(1) + std::exp(-val));
+            }
         }
     }
 
+    /** @brief Rotate one query row and one key row, each with all heads concatenated. */
     static void rope(T *query, T *key, int pos, size_t headDim, size_t embedDim, size_t kvDim) {
-        for (size_t i = 0; i < embedDim; i += 2) {
-            size_t index = i % headDim; // within the head
-            T freq = static_cast<T>(1) / std::pow(static_cast<T>(10000), index / static_cast<T>(headDim));
-            T theta = static_cast<T>(pos) * freq;
-            T fcr = std::cos(theta);
-            T fci = std::sin(theta);
-            size_t rotn = i < kvDim ? 2 : 1;
-            for (size_t r = 0; r < rotn; r++) {
-                T *vec = r == 0 ? query : key;
-                T real = vec[i];
-                T imag = vec[i + 1];
-                vec[i] = (real * fcr) - (imag * fci);
-                vec[i + 1] = (real * fci) + (imag * fcr);
-            }
+        for (size_t index = 0; index < headDim; index += 2) {
+            // The angle depends only on the index within the head, so all heads share it.
+            const T freq = static_cast<T>(1) / std::pow(static_cast<T>(10000), index / static_cast<T>(headDim));
+            const T theta = static_cast<T>(pos) * freq;
+            const T fcr = std::cos(theta);
+            const T fci = std::sin(theta);
+            const auto rotateHeads = [&](T *vec, size_t len) {
+                for (size_t i = index; i < len; i += headDim) {
+                    const T real = vec[i];
+                    const T imag = vec[i + 1];
+                    vec[i] = (real * fcr) - (imag * fci);
+                    vec[i + 1] = (real * fci) + (imag * fcr);
+                }
+            };
+            rotateHeads(query, embedDim);
+            rotateHeads(key, kvDim);
         }
     }
 

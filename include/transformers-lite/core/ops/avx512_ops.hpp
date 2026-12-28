@@ -77,6 +77,44 @@ inline float dotAVX512(const float *lhs, const float *rhs, size_t len) {
     return val;
 }
 
+/** @brief Mask that selects the first min(count, 16) floats of a vector, for the end of an array. */
+inline __mmask16 firstAVX512(size_t count) {
+    return count >= 16 ? __mmask16(0xFFFF) : static_cast<__mmask16>((1U << count) - 1U);
+}
+
+/**
+ * @brief e^x for 16 floats, accurate to within one unit in the last place.
+ *
+ * Splits x into n * ln(2) + r with |r| <= ln(2) / 2, so that e^x = 2^n * e^r, and approximates e^r with a polynomial
+ * (coefficients from the Cephes library). Infinities, NaN, overflow and underflow behave as in std::exp.
+ */
+inline __m512 expAVX512(__m512 x) {
+    // Beyond these limits the result is infinity or 0 anyway. With x as the second operand, NaN stays NaN.
+    x = _mm512_min_ps(_mm512_set1_ps(89.0F), _mm512_max_ps(_mm512_set1_ps(-104.0F), x));
+
+    const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504F)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    // ln(2) is subtracted in two parts, to keep the digits that a single float would lose.
+    __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693359375F), x);
+    r = _mm512_fnmadd_ps(n, _mm512_set1_ps(-2.12194440e-4F), r);
+
+    __m512 poly = _mm512_set1_ps(1.9875691500e-4F);
+    for (const float coefficient : {1.3981999507e-3F, 8.3334519073e-3F, 4.1665795894e-2F, 1.6666665459e-1F, 5.0000001201e-1F, 1.0F, 1.0F}) {
+        poly = _mm512_fmadd_ps(poly, r, _mm512_set1_ps(coefficient));
+    }
+    return _mm512_scalef_ps(poly, n); // poly * 2^n
+}
+
+/** @brief SiLU: out[i] = src[i] / (1 + exp(-src[i])), using AVX-512. */
+inline void siluAVX512(float *out, const float *src, size_t len) {
+    const __m512 one = _mm512_set1_ps(1.0F);
+    for (size_t i = 0; i < len; i += 16) {
+        const __mmask16 mask = firstAVX512(len - i);
+        const __m512 x = _mm512_maskz_loadu_ps(mask, src + i);
+        const __m512 exp_neg = expAVX512(_mm512_sub_ps(_mm512_setzero_ps(), x));
+        _mm512_mask_storeu_ps(out + i, mask, _mm512_div_ps(x, _mm512_add_ps(one, exp_neg)));
+    }
+}
+
 /** @brief In-place softmax over the first len elements of data using AVX-512. */
 inline void softmaxAVX512(float *data, size_t len) {
     float max_val = data[0];
@@ -92,21 +130,17 @@ inline void softmaxAVX512(float *data, size_t len) {
         max_val = std::max(max_val, data[i]);
     }
 
-    float sum = 0.0F;
-    for (i = 0; i < len; ++i) {
-        data[i] = std::exp(data[i] - max_val);
-        sum += data[i];
+    const __m512 vecMax = _mm512_set1_ps(max_val);
+    __m512 vecSum = _mm512_setzero_ps();
+    for (i = 0; i < len; i += 16) {
+        const __mmask16 mask = firstAVX512(len - i);
+        const __m512 val = _mm512_maskz_mov_ps(mask, expAVX512(_mm512_sub_ps(_mm512_maskz_loadu_ps(mask, data + i), vecMax)));
+        _mm512_mask_storeu_ps(data + i, mask, val);
+        vecSum = _mm512_add_ps(vecSum, val);
     }
+    const float sum = _mm512_reduce_add_ps(vecSum);
 
-    const float inv_sum = 1.0F / sum;
-    __m512 vecInv = _mm512_set1_ps(inv_sum);
-    i = 0;
-    for (; i + 16 <= len; i += 16) {
-        _mm512_storeu_ps(data + i, _mm512_mul_ps(_mm512_loadu_ps(data + i), vecInv));
-    }
-    for (; i < len; ++i) {
-        data[i] *= inv_sum;
-    }
+    scaleAVX512(data, data, 1.0F / sum, len);
 }
 
 /** @brief Scaled accumulate: out[i] += src[i] * scalar, using AVX-512. */
