@@ -426,6 +426,78 @@ TEST(LoadStateDictTest, ErrorsNameTheWeightAndChangeNothing) {
     expectSameLogits(model, untouched);
 }
 
+// ── Weights stored as bfloat16 or float16 ─────────────────────────────────────
+
+template <class DType>
+class WeightTypeTest : public testing::Test {};
+using HalfWeights = testing::Types<BFloat16Weights, Float16Weights>;
+TYPED_TEST_SUITE(WeightTypeTest, HalfWeights);
+
+static void expectClose(const Tensor<CPU, float> &actual, const Tensor<CPU, float> &expected) {
+    ASSERT_EQ(actual.shape(), expected.shape());
+    for (size_t i = 0; i < expected.size(); ++i)
+        ASSERT_NEAR(actual[i], expected[i], 1e-5f * (1 + std::abs(expected[i])));
+}
+
+// The logits must be those of a float model with the same rounded weights. They can differ in the last digits, because the
+// AVX2 and AVX-512 kernels for float add up in another order.
+TYPED_TEST(WeightTypeTest, MatchesFloatModelWithTheSameWeights) {
+    Transformer<CPU, float> source(kConfig), rounded(kConfig);
+    Transformer<CPU, TypeParam> model(kConfig, source.stateDict()); // rounds
+    rounded.loadStateDict(model.stateDict());                       // exact
+
+    const auto weights = source.stateDict();
+    size_t changed = 0;
+    for (const auto &[name, weight] : model.stateDict()) {
+        for (size_t i = 0; i < weight.size(); ++i) {
+            const float original = weights.at(name)[i];
+            ASSERT_EQ(weight[i].bits, WeightType<TypeParam>(original).bits) << name;
+            ASSERT_EQ(rounded.stateDict().at(name)[i], static_cast<float>(weight[i])) << name;
+            changed += static_cast<float>(weight[i]) != original;
+        }
+    }
+    EXPECT_GT(changed, 0);
+
+    std::vector<int> ids{1, 5, 0, 10, 3, 3, 7, 2, 9, 4, 8, 6};
+    const TensorView<int> tokens(ids.data(), Shape(2, 6));
+    expectClose(model(tokens, 0), rounded(tokens, 0));
+}
+
+TYPED_TEST(WeightTypeTest, PromptAndBatchMatchOneTokenAtATime) {
+    // Sizes that are not multiples of the SIMD width, and enough rows for the kernels that work on blocks of rows
+    const size_t batch = 2, seq = 9, vocab = 37;
+    Transformer<CPU, TypeParam> model(TransformerConfig{36, 50, 2, 2, 1, static_cast<int>(vocab), static_cast<int>(seq)});
+    std::vector<int> ids(batch * seq);
+    for (size_t i = 0; i < ids.size(); ++i)
+        ids[i] = static_cast<int>((i * 7) % vocab);
+
+    const Tensor<CPU, float> together(model(TensorView<int>(ids.data(), Shape(batch, seq)), 0));
+    for (size_t b = 0; b < batch; ++b) {
+        auto cache = model.makeCache();
+        for (size_t pos = 0; pos < seq; ++pos) {
+            const auto &logits = model(ids[(b * seq) + pos], static_cast<int>(pos), cache);
+            for (size_t i = 0; i < vocab; ++i)
+                ASSERT_EQ(together(b, pos, i), logits[i]);
+        }
+    }
+}
+
+TYPED_TEST(WeightTypeTest, LoadsStridedWeightsOfAnyType) {
+    using Weight = WeightType<TypeParam>;
+    Tensor<CPU, float> w(Shape(2, 3));
+    Tensor<CPU, Weight> half(Shape(3, 2));
+    for (size_t i = 0; i < 6; ++i) {
+        w[i] = static_cast<float>(i);
+        half[i] = static_cast<Weight>(static_cast<float>(i));
+    }
+    Linear<CPU, TypeParam> layer(2, 3);
+    layer.loadStateDict(StateDict<float>{{"weight", w.transpose(0, 1)}});
+    EXPECT_EQ(layer.weight()(2, 1), 5.f);
+    EXPECT_EQ(layer.weight()(2, 0), 2.f);
+    layer.loadStateDict({{"weight", half}}); // the same type as the layer
+    EXPECT_EQ(layer.weight()(2, 0), 4.f);
+}
+
 // ── Sequences and batches ─────────────────────────────────────────────────────
 
 TEST(SequenceTest, PromptAndBatchMatchOneTokenAtATime) {

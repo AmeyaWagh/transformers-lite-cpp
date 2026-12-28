@@ -1,10 +1,10 @@
 #pragma once
 #include <cmath>
-#include <concepts>
 #include <cstdint>
 #include <random>
 
 #include "tensor.hpp"
+#include "types.hpp"
 
 namespace transformers_lite {
 
@@ -20,31 +20,31 @@ inline void manualSeed(uint64_t seed) {
 }
 
 /** @brief Tensor filled with one value. */
-template <class Device, std::floating_point T>
-[[nodiscard]] auto fullTensor(const Shape &shape, T value) -> Tensor<Device, T> {
+template <class Device, RealNumber T>
+[[nodiscard]] auto fullTensor(const Shape &shape, ArithmeticType<T> value) -> Tensor<Device, T> {
     Tensor<Device, T> result(shape);
-    Device::fill(result.data(), result.size(), value);
+    Device::fill(result.data(), result.size(), static_cast<T>(value));
     return result;
 }
 
 /** @brief Tensor with entries drawn uniformly from [-bound, bound). */
-template <class Device, std::floating_point T>
-[[nodiscard]] auto uniformTensor(const Shape &shape, T bound) -> Tensor<Device, T> {
+template <class Device, RealNumber T>
+[[nodiscard]] auto uniformTensor(const Shape &shape, ArithmeticType<T> bound) -> Tensor<Device, T> {
     Tensor<Device, T> result(shape);
-    std::uniform_real_distribution<T> distribution(-bound, bound);
+    std::uniform_real_distribution<ArithmeticType<T>> distribution(-bound, bound);
     for (size_t i = 0; i < result.size(); ++i) {
-        result[i] = distribution(defaultGenerator());
+        result[i] = static_cast<T>(distribution(defaultGenerator()));
     }
     return result;
 }
 
 /** @brief Tensor with entries drawn from the standard normal distribution. */
-template <class Device, std::floating_point T>
+template <class Device, RealNumber T>
 [[nodiscard]] auto normalTensor(const Shape &shape) -> Tensor<Device, T> {
     Tensor<Device, T> result(shape);
-    std::normal_distribution<T> distribution;
+    std::normal_distribution<ArithmeticType<T>> distribution;
     for (size_t i = 0; i < result.size(); ++i) {
-        result[i] = distribution(defaultGenerator());
+        result[i] = static_cast<T>(distribution(defaultGenerator()));
     }
     return result;
 }

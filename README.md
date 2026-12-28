@@ -212,6 +212,18 @@ attention.loadStateDict(weights, {{"wq.weight", "q_proj.weight"}, {"wk.weight", 
 
 Names are relative to the layer you call it on, such as `layers.0.attention.wq.weight` for a `Transformer`; `stateDict()` returns them all. Two names may map to the same entry, for example to load the embedding table into the output layer too. Missing or extra weights throw `std::invalid_argument`, unless you pass `strict = false` as the third argument; then they are listed in the returned `LoadResult`.
 
+### Storing weights as bfloat16 or float16
+
+The second template argument of a layer is usually `float`. With `BFloat16Weights` or `Float16Weights`, the weights take half the memory. Calculations, inputs, outputs and the KV cache stay in `float`:
+
+```cpp
+Transformer<CPU, float> model(config);
+Transformer<CPU, BFloat16Weights> small(config);
+small.loadStateDict(model.stateDict()); // rounds the weights
+```
+
+`loadStateDict` accepts weights of any of these types and converts them. Use the type your model was saved in, because then nothing is lost. `float16` is more precise, but its largest value is 65504, and larger weights become infinity. These types have no AVX2 or AVX-512 kernels of their own yet, so prompts are slower than with `float`, and everything is much slower with `float16`. Single tokens can be faster with `bfloat16`, because less memory has to be read.
+
 ### Sequences and batches
 
 Layers accept `(embed_dim,)`, `(seq, embed_dim)` or `(batch, seq, embed_dim)`. A `Transformer` takes one token, `(seq,)` or `(batch, seq)` tokens, and returns logits of the same shape followed by `vocab_size`. Passing a whole prompt at once gives the same logits as one token at a time, but faster:

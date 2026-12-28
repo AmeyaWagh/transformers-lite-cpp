@@ -10,7 +10,7 @@ namespace transformers_lite {
  * A conforming backend (e.g. CPU) must expose:
  *   - Allocator<T>            — an allocator for T
  *   - fill(T*, size_t, T)     — fill a range with a value
- *   - copy(const T*, T*, size_t) — copy elements src → dest
+ *   - copy(const T*, T*, size_t) — copy elements src → dest; converts if the types differ
  *   - get(T*, size_t) -> T&   — indexed element access
  *
  * Its compute ops are a specialization of Ops, see below.

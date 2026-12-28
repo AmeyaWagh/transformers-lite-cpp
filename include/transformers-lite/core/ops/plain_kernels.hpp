@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstddef>
 
+#include "../types.hpp"
+
 namespace transformers_lite {
 
 /**
@@ -10,6 +12,9 @@ namespace transformers_lite {
  *
  * A struct for an instruction set, such as AVX2Kernels, derives from this one and replaces the kernels it can speed up.
  * The others are inherited. Ops<CPU, T> uses the best struct for the build, see cpu_ops.hpp.
+ *
+ * dot and matmulByColumn also take weights of another type. A derived struct inherits those with using, next to its own
+ * versions for float.
  *
  * matmulByColumn must add up each output in the same order however many input rows it gets. Otherwise a whole prompt would
  * give slightly different results from one token at a time.
@@ -53,7 +58,9 @@ struct PlainKernels {
         }
     }
 
-    [[nodiscard]] static T dot(const T *lhs, const T *rhs, size_t len) {
+    /** @brief Dot product. lhs can be of another type, such as bfloat16 weights; its values are converted to T one by one. */
+    template <ConvertsTo<T> W>
+    [[nodiscard]] static T dot(const W *lhs, const T *rhs, size_t len) {
         // The compiler may not reorder floating-point additions, so with a single sum it can't use SIMD. With several, it
         // can add to all of them at once. The order is the same in every build, whichever SIMD instructions it has.
         constexpr size_t num_sums = 16;
@@ -61,12 +68,12 @@ struct PlainKernels {
         size_t i = 0;
         for (; i + num_sums <= len; i += num_sums) {
             for (size_t s = 0; s < num_sums; ++s) {
-                sums[s] += lhs[i + s] * rhs[i + s];
+                sums[s] += static_cast<T>(lhs[i + s]) * rhs[i + s];
             }
         }
         T val = T(0);
         for (; i < len; ++i) {
-            val += lhs[i] * rhs[i];
+            val += static_cast<T>(lhs[i]) * rhs[i];
         }
         for (const T sum : sums) {
             val += sum;
@@ -90,7 +97,8 @@ struct PlainKernels {
     }
 
     /** @brief out (numRows, cols) = input (numRows, inner) @ other (inner, cols), for other stored column by column: each output is one dot product. */
-    static void matmulByColumn(T *out, const T *input, const T *other, size_t inner, size_t cols, size_t numRows) {
+    template <ConvertsTo<T> W>
+    static void matmulByColumn(T *out, const T *input, const W *other, size_t inner, size_t cols, size_t numRows) {
         size_t c;
 #pragma omp parallel for private(c)
         for (c = 0; c < cols; c++) {

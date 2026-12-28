@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "../core/dtype.hpp"
 #include "../core/ops.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"
@@ -19,15 +20,16 @@ namespace transformers_lite {
  * working buffers, so one instance must not be used from several threads at once.
  *
  * @tparam Device where to store and compute, e.g. CPU
- * @tparam T datatype
+ * @tparam DType float, or a struct like BFloat16Weights to store the weights in another type, see dtype.hpp
  */
-template <class Device, class T>
-class MultiheadAttention : public Module<Device, T> {
+template <class Device, class DType>
+class MultiheadAttention : public Module<Device, DType> {
     // Short names, so that the code below reads without template arguments.
-    using Tensor = transformers_lite::Tensor<Device, T>;
-    using View = TensorView<T>;
-    using KVCache = transformers_lite::KVCache<Device, T>;
-    using Linear = transformers_lite::Linear<Device, T>;
+    using Tensor = transformers_lite::Tensor<Device, ComputeType<DType>>;
+    using StateDict = transformers_lite::StateDict<WeightType<DType>>;
+    using View = TensorView<ComputeType<DType>>;
+    using KVCache = transformers_lite::KVCache<Device, ComputeType<DType>>;
+    using Linear = transformers_lite::Linear<Device, DType>;
 
  public:
     /**
@@ -47,8 +49,8 @@ class MultiheadAttention : public Module<Device, T> {
     MultiheadAttention(size_t embedDim, size_t numHeads) : MultiheadAttention(embedDim, numHeads, numHeads) {}
 
     /** @brief Views of all weights by name: "wq.weight", "wk.weight", "wv.weight" and "wo.weight". Valid while this layer exists. */
-    [[nodiscard]] auto stateDict() const -> StateDict<T> override {
-        StateDict<T> weights;
+    [[nodiscard]] auto stateDict() const -> StateDict override {
+        StateDict weights;
         weights.addLayerWeights("wq", m_wq.stateDict());
         weights.addLayerWeights("wk", m_wk.stateDict());
         weights.addLayerWeights("wv", m_wv.stateDict());
