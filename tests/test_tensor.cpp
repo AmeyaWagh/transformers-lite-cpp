@@ -335,8 +335,6 @@ TEST(StridedViewTest, NonContiguousTensorsAreRejected) {
     EXPECT_THROW((void)silu(bad), std::invalid_argument);
     EXPECT_THROW((void)rope(column, x, 0, 2), std::invalid_argument);
     EXPECT_THROW((void)rope(x, column, 0, 2), std::invalid_argument);
-    EXPECT_THROW((void)scaledDotProductAttention(x, bad, square, square, 0, 1, 1, 3, 3, 3), std::invalid_argument);
-    EXPECT_THROW((void)scaledDotProductAttention(x, square, bad, square, 0, 1, 1, 3, 3, 3), std::invalid_argument);
     EXPECT_THROW((void)bad.view(Shape(9)), std::invalid_argument);
     EXPECT_THROW((void)square.view(Shape(8)), std::invalid_argument);
     EXPECT_THROW(bad = square + square, std::invalid_argument); // would scramble the borrowed memory

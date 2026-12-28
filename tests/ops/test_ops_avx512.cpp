@@ -51,8 +51,6 @@ static void refScaledDotProductAttention(float *out, const float *q, const float
     }
 }
 
-// ── tests ─────────────────────────────────────────────────────────────────────
-
 // Configuration: head_size=32 (2 AVX512 registers), n_heads=2, kv_heads=2
 static constexpr size_t HEAD_SIZE = 32;
 static constexpr size_t N_HEADS = 2;
@@ -60,13 +58,26 @@ static constexpr size_t KV_HEADS = 2;
 static constexpr size_t KV_DIM = N_HEADS * HEAD_SIZE; // MHA: kv_heads == n_heads
 static constexpr size_t SEQ_LEN = 64;
 
+// Call the op on (seq_len, kv_dim) caches, the way the Attention layer does.
+static void runAttention(std::vector<float> &out, std::vector<float> &q, std::vector<float> &key_cache, std::vector<float> &val_cache, size_t pos,
+                         size_t n_heads, size_t kv_heads, size_t head_size) {
+    using View = TensorView<float>;
+    const auto split = [&](std::vector<float> &cache) {
+        return Tensor<CPU, float>(View(cache.data(), Shape(SEQ_LEN, kv_heads, head_size)).transpose(0, 1).narrow(1, 0, pos + 1));
+    };
+    Tensor<CPU, float> att(Shape(n_heads, SEQ_LEN));
+    Tensor<CPU, float> result(View(out.data(), Shape(n_heads, 1, head_size)));
+    result = scaledDotProductAttention(Tensor<CPU, float>(View(q.data(), Shape(n_heads, 1, head_size))), split(key_cache), split(val_cache), att);
+}
+
+// ── tests ─────────────────────────────────────────────────────────────────────
+
 TEST(ScaledDotProductAttentionAVX512, ZeroQKGivesUniformAttentionOverV) {
     // q=0, k=0 => all scores=0 => softmax=[1/(pos+1), ...] => output = mean of v rows
     const size_t pos = 3;
     std::vector<float> q(N_HEADS * HEAD_SIZE, 0.f);
     std::vector<float> key_cache(SEQ_LEN * KV_DIM, 0.f);
     std::vector<float> val_cache(SEQ_LEN * KV_DIM, 0.f);
-    std::vector<float> att_buf(N_HEADS * SEQ_LEN, 0.f);
     std::vector<float> out(N_HEADS * HEAD_SIZE, 0.f);
 
     // Fill v rows 0..pos with constant values per row: row t = (t+1)
@@ -74,8 +85,7 @@ TEST(ScaledDotProductAttentionAVX512, ZeroQKGivesUniformAttentionOverV) {
         for (size_t i = 0; i < KV_DIM; i++)
             val_cache[t * KV_DIM + i] = static_cast<float>(t + 1);
 
-    scaledDotProductAttentionAVX512(out.data(), q.data(), key_cache.data(), val_cache.data(), att_buf.data(), static_cast<int>(pos), N_HEADS, KV_HEADS,
-                                    HEAD_SIZE, KV_DIM, SEQ_LEN);
+    runAttention(out, q, key_cache, val_cache, pos, N_HEADS, KV_HEADS, HEAD_SIZE);
 
     // Uniform attention: output = mean(1, 2, 3, 4) = 2.5
     const float expected = (1.f + 2.f + 3.f + 4.f) / 4.f;
@@ -89,7 +99,6 @@ TEST(ScaledDotProductAttentionAVX512, MatchesScalarReference) {
     std::vector<float> q(N_HEADS * HEAD_SIZE);
     std::vector<float> key_cache(SEQ_LEN * KV_DIM);
     std::vector<float> val_cache(SEQ_LEN * KV_DIM);
-    std::vector<float> att_avx(N_HEADS * SEQ_LEN, 0.f);
     std::vector<float> att_ref(N_HEADS * SEQ_LEN, 0.f);
     std::vector<float> out_avx(N_HEADS * HEAD_SIZE, 0.f);
     std::vector<float> out_ref(N_HEADS * HEAD_SIZE, 0.f);
@@ -101,8 +110,7 @@ TEST(ScaledDotProductAttentionAVX512, MatchesScalarReference) {
     for (size_t i = 0; i < val_cache.size(); i++)
         val_cache[i] = static_cast<float>(i % 3) - 1.f;
 
-    scaledDotProductAttentionAVX512(out_avx.data(), q.data(), key_cache.data(), val_cache.data(), att_avx.data(), static_cast<int>(pos), N_HEADS, KV_HEADS,
-                                    HEAD_SIZE, KV_DIM, SEQ_LEN);
+    runAttention(out_avx, q, key_cache, val_cache, pos, N_HEADS, KV_HEADS, HEAD_SIZE);
     refScaledDotProductAttention(out_ref.data(), q.data(), key_cache.data(), val_cache.data(), att_ref.data(), static_cast<int>(pos), N_HEADS, KV_HEADS,
                                  HEAD_SIZE, KV_DIM, SEQ_LEN);
 
@@ -120,7 +128,6 @@ TEST(ScaledDotProductAttentionAVX512, GQAHalvedKVHeads) {
     std::vector<float> q(n_heads * HEAD_SIZE);
     std::vector<float> key_cache(SEQ_LEN * kv_dim);
     std::vector<float> val_cache(SEQ_LEN * kv_dim);
-    std::vector<float> att_avx(n_heads * SEQ_LEN, 0.f);
     std::vector<float> att_ref(n_heads * SEQ_LEN, 0.f);
     std::vector<float> out_avx(n_heads * HEAD_SIZE, 0.f);
     std::vector<float> out_ref(n_heads * HEAD_SIZE, 0.f);
@@ -132,8 +139,7 @@ TEST(ScaledDotProductAttentionAVX512, GQAHalvedKVHeads) {
     for (size_t i = 0; i < val_cache.size(); i++)
         val_cache[i] = static_cast<float>(i % 3);
 
-    scaledDotProductAttentionAVX512(out_avx.data(), q.data(), key_cache.data(), val_cache.data(), att_avx.data(), static_cast<int>(pos), n_heads, kv_heads,
-                                    HEAD_SIZE, kv_dim, SEQ_LEN);
+    runAttention(out_avx, q, key_cache, val_cache, pos, n_heads, kv_heads, HEAD_SIZE);
     refScaledDotProductAttention(out_ref.data(), q.data(), key_cache.data(), val_cache.data(), att_ref.data(), static_cast<int>(pos), n_heads, kv_heads,
                                  HEAD_SIZE, kv_dim, SEQ_LEN);
 
@@ -152,7 +158,6 @@ TEST(ScaledDotProductAttentionAVX512, NonMultipleOf16HeadSize) {
     std::vector<float> q(n_heads * head_size);
     std::vector<float> key_cache(SEQ_LEN * kv_dim);
     std::vector<float> val_cache(SEQ_LEN * kv_dim);
-    std::vector<float> att_avx(n_heads * SEQ_LEN, 0.f);
     std::vector<float> att_ref(n_heads * SEQ_LEN, 0.f);
     std::vector<float> out_avx(n_heads * head_size, 0.f);
     std::vector<float> out_ref(n_heads * head_size, 0.f);
@@ -164,8 +169,7 @@ TEST(ScaledDotProductAttentionAVX512, NonMultipleOf16HeadSize) {
     for (size_t i = 0; i < val_cache.size(); i++)
         val_cache[i] = static_cast<float>(i % 4) - 2.f;
 
-    scaledDotProductAttentionAVX512(out_avx.data(), q.data(), key_cache.data(), val_cache.data(), att_avx.data(), static_cast<int>(pos), n_heads, kv_heads,
-                                    head_size, kv_dim, SEQ_LEN);
+    runAttention(out_avx, q, key_cache, val_cache, pos, n_heads, kv_heads, head_size);
     refScaledDotProductAttention(out_ref.data(), q.data(), key_cache.data(), val_cache.data(), att_ref.data(), static_cast<int>(pos), n_heads, kv_heads,
                                  head_size, kv_dim, SEQ_LEN);
 

@@ -77,19 +77,36 @@ def test_rope_leaves_inputs_unchanged():
 
 
 @pytest.mark.parametrize("dim,n_heads,n_kv_heads", HEAD_CONFIGS)
-@pytest.mark.parametrize("pos", [0, 1, 14, 15, 16, 39])
-def test_scaled_dot_product_attention(dim, n_heads, n_kv_heads, pos):
-    head_size, seq_len = dim // n_heads, 40
-    q = randn(dim, seed=1)
-    keys, values = (randn(seq_len, n_kv_heads * head_size, seed=s) for s in (2, 3))
-    result = tl.scaled_dot_product_attention(to_tl(q), to_tl(keys), to_tl(values), pos, n_heads, n_kv_heads)
+@pytest.mark.parametrize("queries,keys", [(1, 1), (1, 15), (1, 16), (1, 40), (17, 17), (3, 20), (20, 3)])
+@pytest.mark.parametrize("is_causal", [False, True])
+def test_scaled_dot_product_attention(dim, n_heads, n_kv_heads, queries, keys, is_causal):
+    head_size = dim // n_heads
+    q = randn(queries, n_heads, head_size, seed=1)
+    k, v = (randn(keys + 2, n_kv_heads, head_size, seed=s) for s in (2, 3))
 
-    def split(cache):
-        heads = cache[: pos + 1].double().view(pos + 1, n_kv_heads, head_size).transpose(0, 1)
-        return heads.repeat_interleave(n_heads // n_kv_heads, 0)
+    def heads_first(x, length):  # the same calls work on both libraries' tensors
+        return x.transpose(0, 1).narrow(1, 0, length)
 
-    expected = F.scaled_dot_product_attention(q.double().view(n_heads, 1, head_size), split(keys), split(values))
-    assert_close(result, expected.flatten(), atol=1e-5)
+    result = tl.scaled_dot_product_attention(
+        heads_first(to_tl(q), queries),
+        heads_first(to_tl(k), keys),
+        heads_first(to_tl(v), keys),
+        is_causal=is_causal,
+        enable_gqa=n_kv_heads != n_heads,
+    )
+    repeats = n_heads // n_kv_heads
+    expected = F.scaled_dot_product_attention(
+        heads_first(q.double(), queries),
+        heads_first(k.double(), keys).repeat_interleave(repeats, 0),
+        heads_first(v.double(), keys).repeat_interleave(repeats, 0),
+        is_causal=is_causal,
+    )
+    assert result.shape == (n_heads, queries, head_size)
+    assert_close(result, expected, atol=1e-5)
+
+
+def attention(query, key, value, **kwargs):
+    return tl.scaled_dot_product_attention(to_tl(randn(*query)), to_tl(randn(*key)), to_tl(randn(*value)), **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -104,8 +121,12 @@ def test_scaled_dot_product_attention(dim, n_heads, n_kv_heads, pos):
         lambda: tl.rope(to_tl(randn(6)), to_tl(randn(6)), 0, 3),
         lambda: tl.rope(to_tl(randn(8)), to_tl(randn(8)), -1, 4),
         lambda: tl.rope(to_tl(randn(4)), to_tl(randn(8)), 0, 4),
-        lambda: tl.scaled_dot_product_attention(to_tl(randn(8)), to_tl(randn(5, 8)), to_tl(randn(4, 8)), 0, 2, 2),
-        lambda: tl.scaled_dot_product_attention(to_tl(randn(8)), to_tl(randn(5, 8)), to_tl(randn(5, 8)), 0, 0, 0),
+        lambda: to_tl(randn(3, 3)).transpose(0, 1) + to_tl(randn(3, 3)),
+        lambda: attention((2, 1, 4), (2, 5, 4), (2, 4, 4)),
+        lambda: attention((8,), (2, 5, 4), (2, 5, 4)),
+        lambda: attention((2, 1, 4), (2, 5, 6), (2, 5, 6)),
+        lambda: attention((4, 1, 4), (2, 5, 4), (2, 5, 4)),  # needs enable_gqa
+        lambda: attention((4, 1, 4), (3, 5, 4), (3, 5, 4), enable_gqa=True),
     ],
 )
 def test_invalid_arguments(call):
@@ -113,8 +134,8 @@ def test_invalid_arguments(call):
         call()
 
 
-def test_attention_position_out_of_range():
-    cache = to_tl(randn(5, 8))
-    for pos in (-1, 5):
-        with pytest.raises(IndexError):
-            tl.scaled_dot_product_attention(to_tl(randn(8)), cache, cache, pos, 2, 2)
+def test_attention_options_are_keyword_only():
+    # PyTorch's 4th positional argument is attn_mask, which isn't supported
+    x = to_tl(randn(2, 3, 4))
+    with pytest.raises(TypeError):
+        tl.scaled_dot_product_attention(x, x, x, True)

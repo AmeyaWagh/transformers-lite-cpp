@@ -1,4 +1,7 @@
+#include <algorithm>
+#include <cmath>
 #include <gtest/gtest.h>
+#include <utility>
 
 #include <transformers-lite/core/ops.hpp>
 #include <transformers-lite/core/tensor.hpp>
@@ -206,4 +209,95 @@ TEST(RopeCPU, KRotatedAsKVDimSideEffect) {
 
     EXPECT_NEAR(k[0], expected_k0, 1e-5f);
     EXPECT_NEAR(k[1], expected_k1, 1e-5f);
+}
+
+// ── scaledDotProductAttention ────────────────────────────────────────────────
+
+static Tensor<CPU, float> makeWave(const Shape &shape, float step) {
+    Tensor<CPU, float> t(shape);
+    for (size_t i = 0; i < t.size(); ++i)
+        t[i] = std::sin(step * static_cast<float>(i + 1));
+    return t;
+}
+
+// Straight from the definition, using only element access.
+static Tensor<CPU, float> refAttention(const Tensor<CPU, float> &q, const Tensor<CPU, float> &k, const Tensor<CPU, float> &v, bool causal) {
+    const size_t heads = q.shape()[0], queries = q.shape()[1], size = q.shape()[2], keys = k.shape()[1];
+    Tensor<CPU, float> out(q.shape());
+    for (size_t h = 0; h < heads; ++h) {
+        const size_t kv = h * k.shape()[0] / heads;
+        for (size_t i = 0; i < queries; ++i) {
+            std::vector<double> weight(causal ? std::min(i + 1, keys) : keys);
+            double sum = 0;
+            for (size_t t = 0; t < weight.size(); ++t) {
+                double score = 0;
+                for (size_t e = 0; e < size; ++e)
+                    score += static_cast<double>(q(h, i, e)) * k(kv, t, e);
+                weight[t] = std::exp(score / std::sqrt(static_cast<double>(size)));
+                sum += weight[t];
+            }
+            for (size_t e = 0; e < size; ++e) {
+                double result = 0;
+                for (size_t t = 0; t < weight.size(); ++t)
+                    result += weight[t] / sum * v(kv, t, e);
+                out(h, i, e) = static_cast<float>(result);
+            }
+        }
+    }
+    return out;
+}
+
+TEST(ScaledDotProductAttentionCPU, MatchesReferenceForPackedAndStridedInputs) {
+    constexpr size_t heads = 4;
+    for (const size_t size : {1, 6, 16, 35}) {
+        for (const size_t kvHeads : {1, 2, 4}) {
+            for (const auto &[queries, keys] : {std::pair<size_t, size_t>{1, 1}, {1, 20}, {5, 5}, {3, 20}, {20, 3}}) {
+                // (seq, heads, size) in memory, seen as (heads, seq, size); one spare row must stay unused
+                auto qSeq = makeWave(Shape(queries, heads, size), 0.7f);
+                auto kSeq = makeWave(Shape(keys + 1, kvHeads, size), 1.3f);
+                auto vSeq = makeWave(Shape(keys + 1, kvHeads, size), 2.1f);
+                const Tensor<CPU, float> q(qSeq.transpose(0, 1));
+                const Tensor<CPU, float> k(kSeq.transpose(0, 1).narrow(1, 0, keys));
+                const Tensor<CPU, float> v(vSeq.transpose(0, 1).narrow(1, 0, keys));
+                Tensor<CPU, float> att(Shape(heads, keys));
+                for (const bool causal : {false, true}) {
+                    const auto expected = refAttention(q, k, v, causal);
+                    Tensor<CPU, float> strided, packed;
+                    strided = scaledDotProductAttention(q, k, v, att, causal);
+                    packed = scaledDotProductAttention(q.contiguous(), k.contiguous(), v.contiguous(), att, causal);
+                    ASSERT_EQ(strided.shape(), Shape(heads, queries, size));
+                    for (size_t i = 0; i < expected.size(); ++i) {
+                        ASSERT_NEAR(strided[i], expected[i], 1e-5f) << "size " << size << " kvHeads " << kvHeads << " causal " << causal << " at " << i;
+                        ASSERT_EQ(strided[i], packed[i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(ScaledDotProductAttentionCPU, RejectsBadShapesAndLayouts) {
+    const Tensor<CPU, float> q(Shape(4, 1, 8)), kv(Shape(2, 5, 8));
+    Tensor<CPU, float> att(Shape(4, 5));
+    const auto rejects = [&](const Tensor<CPU, float> &query, const Tensor<CPU, float> &key, const Tensor<CPU, float> &value, Tensor<CPU, float> &buf) {
+        EXPECT_THROW((void)scaledDotProductAttention(query, key, value, buf), std::invalid_argument);
+    };
+    EXPECT_NO_THROW((void)scaledDotProductAttention(q, kv, kv, att));
+
+    const Tensor<CPU, float> flat(Shape(32)), shortValue(Shape(2, 4, 8)), smallHead(Shape(2, 5, 4)), threeHeads(Shape(3, 5, 8)), empty(Shape(2, 0, 8));
+    rejects(flat, kv, kv, att);
+    rejects(q, kv, shortValue, att);
+    rejects(q, smallHead, smallHead, att);
+    rejects(q, threeHeads, threeHeads, att);
+    rejects(q, empty, empty, att);
+
+    Tensor<CPU, float> smallBuf(Shape(4, 4)), wideBuf(Shape(5, 4));
+    Tensor<CPU, float> stridedBuf(wideBuf.transpose(0, 1));
+    rejects(q, kv, kv, smallBuf);
+    rejects(q, kv, kv, stridedBuf);
+
+    const Tensor<CPU, float> columns(Shape(2, 8, 5));
+    const Tensor<CPU, float> badRows(columns.transpose(1, 2)); // right shape, but rows are not contiguous
+    rejects(q, badRows, kv, att);
+    rejects(q, kv, badRows, att);
 }

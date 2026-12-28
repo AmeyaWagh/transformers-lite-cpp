@@ -74,6 +74,7 @@ import transformers_lite as tl
 
 t = tl.Tensor(np.ones((2, 3), dtype=np.float32))  # copies the input
 t.numpy()                                          # view sharing the tensor's memory
+t.transpose(0, 1).narrow(1, 0, 1)                  # tensors sharing memory, as in PyTorch
 
 layer = tl.Linear({"weight": np.ones((4, 3), dtype=np.float32)})  # state dict of NumPy arrays or CPU torch tensors
 layer.forward(tl.Tensor(np.ones(3, dtype=np.float32)))
@@ -127,6 +128,21 @@ sum = c.contiguous() + c.contiguous();      // ops need contiguous tensors
 ```
 
 Ops throw `std::invalid_argument` when given a view that isn't contiguous. Tensors have at most 8 dimensions.
+
+`scaledDotProductAttention` is the exception: like PyTorch's, it takes `(heads, seq, head_size)` tensors, and only their rows (the last dimension) must be contiguous. A `(seq, heads * head_size)` tensor can therefore be used without copying:
+
+```cpp
+constexpr size_t seq = 5, heads = 2, headSize = 4;
+std::vector<float> values(seq * heads * headSize, 1.0f);
+Tensor<CPU, float> data(Shape(seq, heads * headSize), values);
+
+Tensor<CPU, float> x(data.view(Shape(seq, heads, headSize)).transpose(0, 1)); // (heads, seq, headSize)
+Tensor<CPU, float> scratch(Shape(heads, seq));
+Tensor<CPU, float> out;
+out = scaledDotProductAttention(x, x, x, scratch, /*isCausal=*/true);
+```
+
+If the key and value have fewer heads than the query, consecutive query heads share one (grouped-query attention).
 
 ### Running several sequences
 

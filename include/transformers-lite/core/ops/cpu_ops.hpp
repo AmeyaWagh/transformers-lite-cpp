@@ -1,8 +1,10 @@
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <type_traits>
 
 #include "../compute/cpu.hpp"
+#include "../tensor.hpp"
 #include "ops_dispatch.hpp"
 
 #ifdef __AVX512F__
@@ -74,6 +76,17 @@ template <typename T> struct Ops<CPU, T> {
         }
     }
 
+    /** @brief out[i] += src[i] * scalar */
+    static void addScaled(T *out, const T *src, T scalar, size_t len) {
+        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
+            addScaledAVX512(out, src, scalar, len);
+        } else {
+            for (size_t i = 0; i < len; ++i) {
+                out[i] += src[i] * scalar;
+            }
+        }
+    }
+
     static void matmul(T *out, const T *input, const T *weights, int inDim, int outDim) {
         if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
             matmulAVX512(out, input, weights, inDim, outDim);
@@ -136,37 +149,45 @@ template <typename T> struct Ops<CPU, T> {
         }
     }
 
-    static void scaledDotProductAttention(T *out, const T *query, const T *keyCache, const T *valCache, T *attBuf, int pos, size_t nHeads, size_t kvHeads,
-                                          size_t headSize, size_t kvDim, size_t seqLen) {
-        if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
-            scaledDotProductAttentionAVX512(out, query, keyCache, valCache, attBuf, pos, nHeads, kvHeads, headSize, kvDim, seqLen);
-            return;
-        }
-        const size_t kv_mul = nHeads / kvHeads;
-        const T scale = static_cast<T>(1) / std::sqrt(static_cast<T>(headSize));
+    /**
+     * @brief Attention over views whose rows (last dimension) are contiguous; the other strides are free.
+     *
+     * Shapes are documented and checked in the scaledDotProductAttention() factory function.
+     */
+    static void scaledDotProductAttention(TensorView<T> &out, const TensorView<T> &query, const TensorView<T> &key, const TensorView<T> &value,
+                                          TensorView<T> &attBuf, bool isCausal) {
+        const size_t n_heads = query.shape()[0];
+        const size_t n_queries = query.shape()[1];
+        const size_t head_size = query.shape()[2];
+        const size_t n_keys = key.shape()[1];
+        const size_t queries_per_kv = n_heads / key.shape()[0];
+        const T scale = static_cast<T>(1) / std::sqrt(static_cast<T>(head_size));
+
+        const T *key_data = key.data();
+        const T *value_data = value.data();
+        const size_t key_stride = key.shape().stride(1);
+        const size_t value_stride = value.shape().stride(1);
+
         size_t h;
 #pragma omp parallel for private(h)
-        for (h = 0; h < nHeads; h++) {
-            const T *q_h = query + (h * headSize);
-            T *att_h = attBuf + (h * seqLen);
-            const size_t kv_off = (h / kv_mul) * headSize;
+        for (h = 0; h < n_heads; h++) {
+            const T *key_h = key_data + ((h / queries_per_kv) * key.shape().stride(0));
+            const T *value_h = value_data + ((h / queries_per_kv) * value.shape().stride(0));
+            T *att = attBuf.data() + (h * attBuf.shape().stride(0)); // reused for every query of this head
 
-            for (size_t t = 0; t <= static_cast<size_t>(pos); t++) {
-                const T *k_t = keyCache + (t * kvDim) + kv_off;
-                att_h[t] = dot(q_h, k_t, headSize) * scale;
-            }
+            for (size_t q = 0; q < n_queries; q++) {
+                const T *query_row = query.data() + (h * query.shape().stride(0)) + (q * query.shape().stride(1));
+                T *out_row = out.data() + (h * out.shape().stride(0)) + (q * out.shape().stride(1));
+                const size_t visible = isCausal ? std::min(q + 1, n_keys) : n_keys;
 
-            softmax(att_h, static_cast<size_t>(pos) + 1);
+                for (size_t t = 0; t < visible; t++) {
+                    att[t] = dot(query_row, key_h + (t * key_stride), head_size) * scale;
+                }
+                softmax(att, visible);
 
-            T *out_h = out + (h * headSize);
-            for (size_t i = 0; i < headSize; i++) {
-                out_h[i] = T(0);
-            }
-            for (size_t t = 0; t <= static_cast<size_t>(pos); t++) {
-                const T *v_t = valCache + (t * kvDim) + kv_off;
-                T att = att_h[t];
-                for (size_t i = 0; i < headSize; i++) {
-                    out_h[i] += att * v_t[i];
+                std::fill_n(out_row, head_size, T(0));
+                for (size_t t = 0; t < visible; t++) {
+                    addScaled(out_row, value_h + (t * value_stride), att[t], head_size);
                 }
             }
         }

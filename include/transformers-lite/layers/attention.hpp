@@ -77,11 +77,20 @@ template <template <class> class COMPUTE, class T> class Attention : public Laye
 
         m_q = rope(m_q, keyCur, pos, m_head_size);
 
-        m_out = scaledDotProductAttention(m_q, cache.keys, cache.values, m_att, pos, m_n_heads, m_kv_heads, m_head_size, m_kv_dim, m_seq_len);
+        // One query against every position so far. All of these are views, so nothing is copied.
+        const size_t length = static_cast<size_t>(pos) + 1;
+        const Tensor<COMPUTE, value_type> query(m_q.view(Shape(m_n_heads, 1, m_head_size)));
+        Tensor<COMPUTE, value_type> out(m_out.view(Shape(m_n_heads, 1, m_head_size)));
+        out = scaledDotProductAttention(query, splitHeads(cache.keys, length), splitHeads(cache.values, length), m_att);
         return m_out;
     }
 
  private:
+    /** @brief View the first `length` rows of a (seq_len, kv_dim) cache as (kv_heads, length, head_size). */
+    [[nodiscard]] auto splitHeads(const Tensor<COMPUTE, value_type> &rows, size_t length) const -> Tensor<COMPUTE, value_type> {
+        return {rows.view(Shape(m_seq_len, m_kv_heads, m_head_size)).transpose(0, 1).narrow(1, 0, length)};
+    }
+
     Tensor<COMPUTE, value_type> m_wq;  // (dim, n_heads * head_size)
     Tensor<COMPUTE, value_type> m_wk;  // (dim, kv_dim)
     Tensor<COMPUTE, value_type> m_wv;  // (dim, kv_dim)

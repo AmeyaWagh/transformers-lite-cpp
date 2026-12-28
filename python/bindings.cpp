@@ -46,7 +46,11 @@ py::tuple shapeTuple(const FloatTensor &tensor) {
 /** @brief Wrap the tensor's memory in an array; `owner` keeps the tensor alive as long as the array. */
 py::array_t<float> arrayView(const py::object &owner) {
     auto &tensor = owner.cast<FloatTensor &>();
-    return py::array_t<float>(tensor.shape().shapeVec(), tensor.data(), owner);
+    std::vector<py::ssize_t> strides; // NumPy counts bytes
+    for (const size_t stride : tensor.shape().strideVec()) {
+        strides.push_back(static_cast<py::ssize_t>(stride * sizeof(float)));
+    }
+    return py::array_t<float>(tensor.shape().shapeVec(), std::move(strides), tensor.data(), owner);
 }
 
 // ── Validation ────────────────────────────────────────────────────────────────
@@ -83,6 +87,39 @@ void requireHeads(int dim, int nHeads, int nKvHeads) {
     require(dim % nHeads == 0, "dim must be divisible by n_heads");
     require(nHeads % nKvHeads == 0, "n_heads must be divisible by n_kv_heads");
     require((dim / nHeads) % 2 == 0, "head size (dim / n_heads) must be even for RoPE");
+}
+
+// ── Views ─────────────────────────────────────────────────────────────────────
+// These borrow the tensor's memory, so their bindings use keep_alive to keep the original tensor alive.
+
+/** @brief Check a dimension index; negative ones count from the end, as in PyTorch. */
+size_t checkedDim(const FloatTensor &tensor, int dim) {
+    const auto rank = static_cast<int>(tensor.shape().numDims());
+    if (dim < -rank || dim >= rank) {
+        throw py::index_error("dimension " + std::to_string(dim) + " is out of range for shape " + str(tensor.shape()));
+    }
+    return static_cast<size_t>(dim < 0 ? dim + rank : dim);
+}
+
+FloatTensor pyTranspose(const FloatTensor &self, int dim0, int dim1) {
+    return FloatTensor(self.transpose(checkedDim(self, dim0), checkedDim(self, dim1)));
+}
+
+FloatTensor pyNarrow(const FloatTensor &self, int dim, int start, int length) {
+    const size_t axis = checkedDim(self, dim);
+    require(start >= 0, "start must not be negative");
+    require(length > 0, "length must be positive: empty tensors are not supported");
+    return FloatTensor(self.narrow(axis, static_cast<size_t>(start), static_cast<size_t>(length)));
+}
+
+FloatTensor pyView(const FloatTensor &self, const py::args &dims) {
+    std::vector<size_t> shape;
+    for (const auto &dim : dims) {
+        const int size = dim.cast<int>();
+        require(size > 0, "view dimensions must be positive");
+        shape.push_back(static_cast<size_t>(size));
+    }
+    return FloatTensor(self.view(Shape(shape)));
 }
 
 // ── Ops ───────────────────────────────────────────────────────────────────────
@@ -134,20 +171,13 @@ py::tuple pyRope(const FloatTensor &query, const FloatTensor &key, int pos, int 
     return py::make_tuple(std::move(query_out), std::move(key_out));
 }
 
-FloatTensor pyAttention(const FloatTensor &query, const FloatTensor &keyCache, const FloatTensor &valCache, int pos, int nHeads, int nKvHeads) {
-    requireRank("query", query, 1);
-    requireHeads(static_cast<int>(query.size()), nHeads, nKvHeads);
-    requireRank("key_cache", keyCache, 2);
-    const auto n_heads = static_cast<size_t>(nHeads);
-    const auto kv_heads = static_cast<size_t>(nKvHeads);
-    const size_t head_size = query.size() / n_heads;
-    const size_t kv_dim = kv_heads * head_size;
-    const size_t seq_len = keyCache.shape()[0];
-    requireShape("key_cache", keyCache, Shape(seq_len, kv_dim));
-    requireShape("value_cache", valCache, Shape(seq_len, kv_dim));
-    requireIndex("pos", pos, seq_len);
-    FloatTensor scratch(Shape(n_heads, seq_len));
-    return evaluate(scaledDotProductAttention(query, keyCache, valCache, scratch, pos, n_heads, kv_heads, head_size, kv_dim, seq_len));
+FloatTensor pyAttention(const FloatTensor &query, const FloatTensor &key, const FloatTensor &value, bool isCausal, bool enableGqa) {
+    requireRank("query", query, 3);
+    requireRank("key", key, 3);
+    const size_t n_heads = query.shape()[0];
+    require(enableGqa || key.shape()[0] == n_heads, "query and key have different numbers of heads; pass enable_gqa=True for grouped-query attention");
+    FloatTensor scratch(Shape(n_heads, key.shape()[1]));
+    return evaluate(scaledDotProductAttention(query, key, value, scratch, isCausal)); // checks everything else
 }
 
 // ── Weights ───────────────────────────────────────────────────────────────────
@@ -413,11 +443,18 @@ PYBIND11_MODULE(transformers_lite, m) {
     m.doc() = "Python bindings for transformers-lite, intended for testing against NumPy and PyTorch.";
     m.attr("has_avx512") = kCPUAccelerator == CPUAccelerator::AVX512;
 
-    py::class_<FloatTensor>(m, "Tensor", "A float32 CPU tensor that owns its data.")
+    py::class_<FloatTensor>(m, "Tensor", "A float32 CPU tensor. transpose, narrow and view return tensors that share memory.")
         .def(py::init(&tensorFromArray), py::arg("array"), "Copy a float32 NumPy array.")
         .def_property_readonly("shape", &shapeTuple)
         .def_property_readonly("ndim", [](const FloatTensor &self) { return self.shape().numDims(); })
         .def_property_readonly("size", [](const FloatTensor &self) { return self.size(); })
+        .def("transpose", &pyTranspose, py::arg("dim0"), py::arg("dim1"), py::keep_alive<0, 1>(), "Return a view with two dimensions swapped.")
+        .def("narrow", &pyNarrow, py::arg("dim"), py::arg("start"), py::arg("length"), py::keep_alive<0, 1>(),
+             "Return a view of entries start .. start + length - 1 of one dimension.")
+        .def("view", &pyView, py::keep_alive<0, 1>(), "Return a view with another shape, e.g. view(2, 3). The tensor must be contiguous.")
+        .def("is_contiguous", [](const FloatTensor &self) { return self.isContiguous(); })
+        .def(
+            "contiguous", [](const FloatTensor &self) { return self.contiguous(); }, "Return a packed copy. Unlike PyTorch, always copies.")
         .def("numpy", &arrayView, "Return a writable array that shares this tensor's memory.")
         .def(
             "copy", [](const FloatTensor &self) { return FloatTensor(self); }, "Return an independent copy.")
@@ -436,8 +473,8 @@ PYBIND11_MODULE(transformers_lite, m) {
     m.def("silu", [](const FloatTensor &x) { return evaluate(silu(x)); }, py::arg("x"));
     m.def("softmax", &pySoftmax, py::arg("x"));
     m.def("rope", &pyRope, py::arg("query"), py::arg("key"), py::arg("pos"), py::arg("head_size"), "Return rotated copies of (query, key).");
-    m.def("scaled_dot_product_attention", &pyAttention, py::arg("query"), py::arg("key_cache"), py::arg("value_cache"), py::arg("pos"), py::arg("n_heads"),
-          py::arg("n_kv_heads"), "Attend from one query to cache rows 0..pos; caches are (seq_len, kv_dim).");
+    m.def("scaled_dot_product_attention", &pyAttention, py::arg("query"), py::arg("key"), py::arg("value"), py::kw_only(), py::arg("is_causal") = false,
+          py::arg("enable_gqa") = false, "Attention over (heads, seq, head_size) tensors, as in PyTorch. Rows must be contiguous.");
 
     py::class_<PyLinear>(m, "Linear").def(py::init<const py::dict &>(), py::arg("state_dict")).def("forward", &PyLinear::forward, py::arg("x"));
 
