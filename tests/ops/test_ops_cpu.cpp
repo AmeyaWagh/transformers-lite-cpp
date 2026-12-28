@@ -496,3 +496,45 @@ TEST(WeightTypes, RmsNormIsIdenticalToFloatWeights) {
     expectSameRmsNormAsFloatWeights<bfloat16>();
     expectSameRmsNormAsFloatWeights<float16>();
 }
+
+TEST(RopeFrequencies, MatchHuggingFaceForLlama32) {
+    // From transformers' ROPE_INIT_FUNCTIONS["llama3"] with the config of Llama 3.2 1B
+    const std::vector<float> expected = {1.0F,
+                                         0.663601279F,
+                                         0.440366626F,
+                                         0.292227834F,
+                                         0.193922758F,
+                                         0.128687382F,
+                                         0.0853971019F,
+                                         0.0566696189F,
+                                         0.0376060307F,
+                                         0.0249554086F,
+                                         0.0165604409F,
+                                         0.0109895291F,
+                                         0.00729266508F,
+                                         0.00483942125F,
+                                         0.00321144611F,
+                                         0.00129054801F,
+                                         0.000429556705F,
+                                         9.70828623e-05F,
+                                         1.94616387e-05F,
+                                         1.29147675e-05F,
+                                         8.57025589e-06F,
+                                         5.68723226e-06F,
+                                         3.77405445e-06F,
+                                         2.50446715e-06F,
+                                         1.66196742e-06F,
+                                         1.10288363e-06F,
+                                         7.31874934e-07F,
+                                         4.85673127e-07F,
+                                         3.22293289e-07F,
+                                         2.1387423e-07F,
+                                         1.41927202e-07F,
+                                         9.41830649e-08F};
+    const RopeConfig config{.theta = 500000, .scaling = RopeScaling{.factor = 32, .low_freq_factor = 1, .high_freq_factor = 4, .original_seq_len = 8192}};
+    const auto frequencies = ropeFrequencies<CPU, float>(64, config);
+    ASSERT_EQ(frequencies.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(frequencies[i], expected[i], 1e-6F * expected[i]) << "i = " << i;
+    }
+}

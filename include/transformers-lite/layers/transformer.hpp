@@ -44,11 +44,12 @@ class Transformer : public Module<Device, DType> {
      * @param config transformer hyperparameters
      */
     explicit Transformer(const TransformerConfig &config)
-        : m_config(config), m_token_embedding(toSize(config.vocab_size), toSize(config.embed_dim)), m_norm(toSize(config.embed_dim)),
+        : m_config(config), m_token_embedding(toSize(config.vocab_size), toSize(config.embed_dim)), m_norm(toSize(config.embed_dim), config.norm_eps),
           m_output(toSize(config.embed_dim), toSize(config.vocab_size)) {
         m_layers.reserve(toSize(config.num_layers));
         for (int l = 0; l < config.num_layers; ++l) {
-            m_layers.emplace_back(toSize(config.embed_dim), toSize(config.num_heads), toSize(config.num_kv_heads), toSize(config.hidden_dim));
+            m_layers.emplace_back(toSize(config.embed_dim), toSize(config.num_heads), toSize(config.num_kv_heads), toSize(config.hidden_dim), config.rope,
+                                  config.norm_eps);
         }
     }
 

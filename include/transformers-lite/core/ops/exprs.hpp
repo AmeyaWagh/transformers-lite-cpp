@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "../rope.hpp"
 #include "../tensor.hpp"
 #include "../types.hpp"
 
@@ -59,6 +60,7 @@ template <class Device, typename T, typename W>
 struct RMSNormExpr {
     TensorView<T> x;      // (..., n)
     TensorView<W> weight; // (n,)
+    T eps;
 
     [[nodiscard]] Shape outputShape() const { return x.shape(); }
 
@@ -76,7 +78,7 @@ struct RMSNormExpr {
     void normalizeRows(TensorView<T> &out, const TensorView<T> &scale) const {
         const size_t len = scale.size();
         for (size_t offset = 0; offset < x.size(); offset += len) {
-            Ops<Device, T>::rmsNorm(out.data() + offset, x.data() + offset, scale.data(), len);
+            Ops<Device, T>::rmsNorm(out.data() + offset, x.data() + offset, scale.data(), len, eps);
         }
     }
 };
@@ -109,10 +111,10 @@ struct SiluExpr {
 
 template <class Device, typename T>
 struct RopeExpr {
-    TensorView<T> q;         // (..., seq, embed_dim) or (embed_dim,)
-    mutable TensorView<T> k; // (..., seq, kv_dim) or (kv_dim,), rotated in-place as a side effect
-    int pos;                 // position of the first entry of each sequence
-    size_t head_dim;
+    TensorView<T> q;               // (..., seq, embed_dim) or (embed_dim,)
+    mutable TensorView<T> k;       // (..., seq, kv_dim) or (kv_dim,), rotated in-place as a side effect
+    int pos;                       // position of the first entry of each sequence
+    Tensor<Device, T> frequencies; // (head_dim / 2,)
 
     [[nodiscard]] Shape outputShape() const { return q.shape(); }
 
@@ -120,18 +122,20 @@ struct RopeExpr {
         if (out.data() != q.data()) {
             Device::copy(q.data(), out.data(), q.size()); // memory op stays on Device
         }
+        const size_t head_dim = 2 * frequencies.size();
         const size_t embed_dim = rowSize(q.shape());
         const size_t kv_dim = rowSize(k.shape());
         const size_t num_rows = q.size() / embed_dim;
         const size_t seq = q.shape().numDims() < 2 ? 1 : q.shape()[q.shape().numDims() - 2];
         if (num_rows == 1) {
-            Ops<Device, T>::rope(out.data(), k.data(), pos, head_dim, embed_dim, kv_dim);
+            Ops<Device, T>::rope(out.data(), k.data(), pos, frequencies.data(), head_dim, embed_dim, kv_dim);
             return;
         }
         size_t row;
 #pragma omp parallel for private(row)
         for (row = 0; row < num_rows; ++row) {
-            Ops<Device, T>::rope(out.data() + (row * embed_dim), k.data() + (row * kv_dim), pos + static_cast<int>(row % seq), head_dim, embed_dim, kv_dim);
+            Ops<Device, T>::rope(out.data() + (row * embed_dim), k.data() + (row * kv_dim), pos + static_cast<int>(row % seq), frequencies.data(), head_dim,
+                                 embed_dim, kv_dim);
         }
     }
 };
@@ -195,13 +199,14 @@ template <class Device, typename T, ConvertsTo<T> W>
 
 /** @brief RMS normalization of each row of input (..., n), scaled by weight (n,). */
 template <class Device, typename T, ConvertsTo<T> W>
-[[nodiscard]] auto rmsNorm(const Tensor<Device, T> &input, const Tensor<Device, W> &weight) -> RMSNormExpr<Device, T, W> {
+[[nodiscard]] auto rmsNorm(const Tensor<Device, T> &input, const Tensor<Device, W> &weight,
+                           std::type_identity_t<T> eps = static_cast<T>(1e-5)) -> RMSNormExpr<Device, T, W> {
     if (weight.shape().numDims() != 1 || input.shape().isScalar() || rowSize(input.shape()) != weight.size()) {
         throw std::invalid_argument("rmsNorm: input must be (..., n) and weight (n,)");
     }
     requireContiguous("rmsNorm", input);
     requireContiguous("rmsNorm", weight);
-    return {TensorView<T>{input}, TensorView<W>{weight}};
+    return {TensorView<T>{input}, TensorView<W>{weight}, eps};
 }
 
 template <class Device, typename T>
@@ -216,15 +221,23 @@ template <class Device, typename T>
  * @param query (embed_dim,) or (..., seq, embed_dim), with all heads concatenated in embed_dim
  * @param key same shape, except that the last dimension may be smaller (fewer heads)
  * @param pos position of the first entry of each sequence
- * @param headDim size of one head
+ * @param frequencies (head_dim / 2,), from ropeFrequencies(). Must exist until the result is evaluated.
  */
 template <class Device, typename T>
-[[nodiscard]] auto rope(const Tensor<Device, T> &query, Tensor<Device, T> &key, int pos, size_t headDim) -> RopeExpr<Device, T> {
+[[nodiscard]] auto rope(const Tensor<Device, T> &query, Tensor<Device, T> &key, int pos, const Tensor<Device, T> &frequencies) -> RopeExpr<Device, T> {
     if (query.shape().isScalar() || query.shape().withLastDim(1) != key.shape().withLastDim(1) || rowSize(key.shape()) > rowSize(query.shape())) {
         throw std::invalid_argument("rope: query and key must have the same shape, except for a smaller last dimension of key");
     }
     requireContiguous("rope", query, key);
-    return {TensorView<T>{query}, TensorView<T>{key}, pos, headDim};
+    return {TensorView<T>{query}, TensorView<T>{key}, pos, Tensor<Device, T>(TensorView<T>{frequencies})};
+}
+
+/** @brief Same, with Llama 2's frequencies for heads of size headDim. */
+template <class Device, typename T>
+[[nodiscard]] auto rope(const Tensor<Device, T> &query, Tensor<Device, T> &key, int pos, size_t headDim) -> RopeExpr<Device, T> {
+    const Tensor<Device, T> frequencies = ropeFrequencies<Device, T>(headDim);
+    const RopeExpr<Device, T> expr = rope(query, key, pos, frequencies);
+    return {expr.q, expr.k, expr.pos, Tensor<Device, T>(frequencies)}; // a copy that the expression owns
 }
 
 /**

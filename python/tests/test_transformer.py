@@ -4,7 +4,7 @@ torch = pytest.importorskip("torch")
 
 import reference
 import transformers_lite as tl
-from helpers import HEAD_CONFIGS, assert_close, load, randomize, weights_of
+from helpers import HEAD_CONFIGS, assert_close, load, randomize, to_tl_rope, weights_of
 
 VOCAB_SIZE, SEQ_LEN = 50, 40
 
@@ -35,6 +35,22 @@ def check_sequence(actual, model, tokens):
 def test_logits(embed_dim, num_heads, num_kv_heads):
     actual, model = make_model(embed_dim=embed_dim, num_heads=num_heads, num_kv_heads=num_kv_heads)
     check_sequence(actual, model, random_tokens())
+
+
+@pytest.mark.parametrize("module", [tl, tl.bfloat16_weights])
+def test_llama3_rope_and_norm_eps(module):
+    config, extra = make_config(embed_dim=128), dict(rope=reference.LLAMA3_ROPE, norm_eps=0.1)
+    model = randomize(reference.Transformer(**config, **extra))
+    weights = {name: weight.bfloat16().float() for name, weight in weights_of(model).items()}  # so that both types hold the same
+    model.load_state_dict(weights)
+    tl_config = tl.TransformerConfig(**config, rope=to_tl_rope(reference.LLAMA3_ROPE), norm_eps=0.1)
+    actual, tokens = load(module.Transformer(tl_config), weights), random_tokens()
+    expected = model.double()(tokens)
+    assert_close(actual.forward(tokens, 0), expected, atol=1e-4)
+
+    # the settings make a difference that this test would notice
+    default = load(module.Transformer(tl.TransformerConfig(**config)), weights)
+    assert abs(default.forward(tokens, 0).numpy() - expected.detach().numpy()).max() > 1e-2
 
 
 def test_restarting_at_position_zero():
@@ -91,7 +107,7 @@ def test_skipping_positions():
         actual.forward(0, 2)
 
 
-@pytest.mark.parametrize("change", [{"embed_dim": 0}, {"num_heads": 3}, {"num_kv_heads": 3}, {"embed_dim": 6}, {"seq_len": -1}])
+@pytest.mark.parametrize("change", [{"embed_dim": 0}, {"num_heads": 3}, {"num_kv_heads": 3}, {"embed_dim": 6}, {"seq_len": -1}, {"norm_eps": -1.0}, {"rope": tl.RopeConfig(theta=-1.0)}])
 def test_invalid_config(change):
     with pytest.raises(ValueError):
         tl.TransformerConfig(**{**make_config(), **change})

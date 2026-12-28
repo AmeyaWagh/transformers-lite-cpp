@@ -7,8 +7,8 @@ torch = pytest.importorskip("torch")
 from torch.nn import functional as F
 
 import transformers_lite as tl
-from helpers import HEAD_CONFIGS, assert_close, randn, to_tl
-from reference import EPS, apply_rope
+from helpers import HEAD_CONFIGS, assert_close, randn, to_tl, to_tl_rope
+from reference import EPS, LLAMA3_ROPE, apply_rope, rope_frequencies
 
 SIZES = [1, 2, 15, 16, 17, 31, 32, 33, 100]
 
@@ -35,10 +35,11 @@ def test_linear(m, n):
 
 @pytest.mark.parametrize("n", SIZES)
 @pytest.mark.parametrize("scale", [1e-3, 1.0, 100.0])  # 1e-3 makes eps dominate
-def test_rms_norm(n, scale):
+@pytest.mark.parametrize("eps", [EPS, 1e-6])
+def test_rms_norm(n, scale, eps):
     x, w = randn(n, seed=1) * scale, randn(n, seed=2)
-    expected = F.rms_norm(x.double(), (n,), w.double(), eps=EPS)
-    assert_close(tl.rms_norm(to_tl(x), to_tl(w)), expected, atol=1e-6, rtol=1e-5)
+    expected = F.rms_norm(x.double(), (n,), w.double(), eps=eps)
+    assert_close(tl.rms_norm(to_tl(x), to_tl(w), eps), expected, atol=1e-6, rtol=1e-5)
 
 
 @pytest.mark.parametrize("shape", [(), (1,), (16,), (33,), (4, 5)])
@@ -58,14 +59,34 @@ def test_softmax(n, shift):
 
 @pytest.mark.parametrize("embed_dim,num_heads,num_kv_heads", HEAD_CONFIGS)
 @pytest.mark.parametrize("pos", [0, 1, 7, 100])
-def test_rope(embed_dim, num_heads, num_kv_heads, pos):
+@pytest.mark.parametrize("rope", [None, {"theta": 500000.0}, LLAMA3_ROPE])
+def test_rope(embed_dim, num_heads, num_kv_heads, pos, rope):
     head_dim = embed_dim // num_heads
     q, k = randn(embed_dim, seed=1), randn(num_kv_heads * head_dim, seed=2)
-    q_out, k_out = tl.rope(to_tl(q), to_tl(k), pos, head_dim)
+    q_out, k_out = tl.rope(to_tl(q), to_tl(k), pos, head_dim, to_tl_rope(rope))
     position = torch.tensor([pos])
     for actual, source in [(q_out, q), (k_out, k)]:
-        expected = apply_rope(source.double().view(-1, 1, head_dim), position).flatten()
+        expected = apply_rope(source.double().view(-1, 1, head_dim), position, rope).flatten()
         assert_close(actual, expected, atol=2e-5)  # float32 angles lose precision as pos grows
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_rope_scaling_ranges(head_dim):
+    """The settings above test all three cases of the scaling."""
+    plain = rope_frequencies(head_dim, LLAMA3_ROPE["theta"])
+    ratio = plain / rope_frequencies(head_dim, **LLAMA3_ROPE)
+    assert (ratio == 1).any() and (ratio == 32).any() and ((ratio > 1) & (ratio < 32)).any()
+    x = randn(head_dim, seed=1)
+    actual, _ = tl.rope(to_tl(x), to_tl(x), 30, head_dim, to_tl_rope(LLAMA3_ROPE))
+    assert_close(actual, apply_rope(x.double().view(1, 1, head_dim), torch.tensor([30]), LLAMA3_ROPE).flatten(), atol=2e-5)
+
+
+def test_rope_rejects_bad_settings():
+    x, scaling = to_tl(randn(8)), LLAMA3_ROPE["scaling"]
+    bad = [{"theta": 0.0}, {"scaling": {**scaling, "factor": 0.0}}, {"scaling": {**scaling, "low_freq_factor": 4.0}}, {"scaling": {**scaling, "original_seq_len": 0}}]
+    for rope in bad:
+        with pytest.raises(ValueError):
+            tl.rope(x, x, 0, 8, to_tl_rope(rope))
 
 
 def test_rope_leaves_inputs_unchanged():

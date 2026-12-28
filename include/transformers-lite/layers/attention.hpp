@@ -5,6 +5,7 @@
 
 #include "../core/dtype.hpp"
 #include "../core/ops.hpp"
+#include "../core/rope.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"
 #include "kv_cache.hpp"
@@ -38,12 +39,13 @@ class MultiheadAttention : public Module<Device, DType> {
      * @param embedDim transformer model dimension
      * @param numHeads number of query heads
      * @param numKvHeads number of key/value heads; fewer than numHeads gives grouped-query attention
+     * @param rope settings of the position embedding
      * @throws std::invalid_argument if the sizes do not divide evenly
      */
-    MultiheadAttention(size_t embedDim, size_t numHeads, size_t numKvHeads)
+    MultiheadAttention(size_t embedDim, size_t numHeads, size_t numKvHeads, const RopeConfig &rope = {})
         : m_num_heads(numHeads), m_num_kv_heads(numKvHeads), m_head_dim(checkedHeadDim(embedDim, numHeads, numKvHeads)), m_wq(embedDim, embedDim),
           m_wk(embedDim, numKvHeads * m_head_dim), m_wv(embedDim, numKvHeads * m_head_dim), m_wo(embedDim, embedDim), m_att(Shape(numHeads, 0)),
-          m_out(Shape(embedDim)) {}
+          m_out(Shape(embedDim)), m_frequencies(ropeFrequencies<Device, ComputeType<DType>>(m_head_dim, rope)) {}
 
     /** @brief Same, with one key/value head per query head. */
     MultiheadAttention(size_t embedDim, size_t numHeads) : MultiheadAttention(embedDim, numHeads, numHeads) {}
@@ -118,13 +120,13 @@ class MultiheadAttention : public Module<Device, DType> {
             Tensor v(View(cache.values.slice(0, pos).data(), rows));
             k = linear(key, m_wk.weight());
             v = linear(value, m_wv.weight());
-            q = rope(q, k, pos, m_head_dim);
+            q = rope(q, k, pos, m_frequencies);
             return;
         }
 
         Tensor &k = m_wk(key);
         const Tensor &v = m_wv(value);
-        q = rope(q, k, pos, m_head_dim);
+        q = rope(q, k, pos, m_frequencies);
         for (size_t b = 0; b < batch_size; ++b) {
             const View k_rows = k.slice(b);
             const View v_rows = v.slice(b);
@@ -178,12 +180,13 @@ class MultiheadAttention : public Module<Device, DType> {
     size_t m_num_heads;
     size_t m_num_kv_heads;
     size_t m_head_dim;
-    Linear m_wq;  // embed_dim -> num_heads * head_dim
-    Linear m_wk;  // embed_dim -> kv_dim
-    Linear m_wv;  // embed_dim -> kv_dim
-    Linear m_wo;  // num_heads * head_dim -> embed_dim
-    Tensor m_att; // (batch * num_heads, seq_len) of the largest call so far, scratch
-    Tensor m_out; // same shape as the last query, concatenated heads
+    Linear m_wq;          // embed_dim -> num_heads * head_dim
+    Linear m_wk;          // embed_dim -> kv_dim
+    Linear m_wv;          // embed_dim -> kv_dim
+    Linear m_wo;          // num_heads * head_dim -> embed_dim
+    Tensor m_att;         // (batch * num_heads, seq_len) of the largest call so far, scratch
+    Tensor m_out;         // same shape as the last query, concatenated heads
+    Tensor m_frequencies; // of the position embedding, (head_dim / 2,)
 };
 
 } // namespace transformers_lite

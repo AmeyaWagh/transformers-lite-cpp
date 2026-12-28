@@ -1,6 +1,7 @@
 #pragma once
 #include "../core/dtype.hpp"
 #include "../core/ops.hpp"
+#include "../core/rope.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"
 #include "attention.hpp"
@@ -34,9 +35,12 @@ class TransformerBlock : public Module<Device, DType> {
      * @param numHeads   number of query heads
      * @param numKvHeads number of key/value heads
      * @param hiddenDim  FFN hidden dimension
+     * @param rope       settings of the position embedding
+     * @param normEps    see RMSNorm
      */
-    TransformerBlock(size_t embedDim, size_t numHeads, size_t numKvHeads, size_t hiddenDim)
-        : m_attention(embedDim, numHeads, numKvHeads), m_feedforward(embedDim, hiddenDim), m_attention_norm(embedDim), m_ffn_norm(embedDim) {}
+    TransformerBlock(size_t embedDim, size_t numHeads, size_t numKvHeads, size_t hiddenDim, const RopeConfig &rope = {}, float normEps = 1e-5F)
+        : m_attention(embedDim, numHeads, numKvHeads, rope), m_feedforward(embedDim, hiddenDim), m_attention_norm(embedDim, normEps),
+          m_ffn_norm(embedDim, normEps) {}
 
     /** @brief Views of all weights by name: "attention.*" (see MultiheadAttention), "feedforward.*", "attention_norm.weight" and
      * "ffn_norm.weight". Valid while this layer exists. */

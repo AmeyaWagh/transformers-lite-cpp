@@ -6,6 +6,8 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 
 ### Added
 
+- RoPE settings, for Llama 3 models: `RopeConfig` with the base `theta` and Llama 3.1's frequency scaling, `RopeScaling`. Set them in `TransformerConfig::rope`, or pass them to `MultiheadAttention`, `TransformerBlock` or `ropeFrequencies()`. The defaults are Llama 2's, as before.
+- The epsilon of `RMSNorm` and `rmsNorm`, and `TransformerConfig::norm_eps`. The default is 1e-5, as before.
 - `SkipRandomInit`, to create a model without drawing random weights that are overwritten right after. This saves 10 to 25 seconds for a model with 7 billion weights.
 - AVX2 kernels for `linear`, attention, `silu` and `softmax`. Turn them on with `-DENABLE_AVX2=ON`, or `-mavx2 -mfma -mf16c` in your own project.
 - Weights can be stored as `bfloat16` or `float16`, which takes half the memory: `Transformer<CPU, BFloat16Weights>` or `Transformer<CPU, Float16Weights>`. Calculations stay in `float`, with AVX2 and AVX-512 kernels for both types. `loadStateDict` converts weights of other types. In Python, use the layers in `bfloat16_weights` and `float16_weights`.
@@ -13,6 +15,7 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 
 ### Changed
 
+- `Ops<CPU, T>::rope` takes the frequencies, and `Ops<CPU, T>::rmsNorm` the epsilon. The `rope()` and `rmsNorm()` functions accept the same calls as before.
 - With AVX-512, `linear` on 6 or more rows is up to 2.7x faster, which makes a 128-token prompt about twice as fast. Results are identical.
 - Without AVX-512, `linear` is about 6x faster with GCC, because the compiler can now use SIMD in dot products. Results change in the last digits.
 - With AVX2 or AVX-512, `scaledDotProductAttention` is 1.6 to 2.8x faster on prompts. Results change in the last digits.

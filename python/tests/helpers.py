@@ -41,3 +41,11 @@ def load(layer, weights, **kwargs):
     """Load weights into a transformers_lite layer and return the layer."""
     layer.load_state_dict(weights, **kwargs)
     return layer
+
+
+def to_tl_rope(rope):
+    """RopeConfig from None or a dict like reference.LLAMA3_ROPE."""
+    rope = dict(rope or {})
+    if rope.get("scaling"):
+        rope["scaling"] = tl.RopeScaling(**rope["scaling"])
+    return tl.RopeConfig(**rope)

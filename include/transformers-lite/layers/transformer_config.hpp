@@ -1,4 +1,5 @@
 #pragma once
+#include "../core/rope.hpp"
 
 namespace transformers_lite {
 
@@ -11,6 +12,8 @@ struct TransformerConfig {
     int num_kv_heads; // number of key/value heads; fewer than num_heads gives grouped-query attention
     int vocab_size;   // number of tokens
     int seq_len;      // maximum sequence length
+    RopeConfig rope = {};
+    float norm_eps = 1e-5F; // see RMSNorm
 };
 
 } // namespace transformers_lite
