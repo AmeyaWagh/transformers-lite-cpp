@@ -16,6 +16,13 @@
 
 using namespace transformers_lite;
 using FloatTensor = Tensor<CPU, float>;
+
+#ifndef BENCHMARK_DTYPE
+#define BENCHMARK_DTYPE float
+#endif
+using DType = BENCHMARK_DTYPE; // the type of the weights, see dtype.hpp
+using Weight = WeightType<DType>;
+
 using Clock = std::chrono::steady_clock;
 
 static double g_seconds; // time to spend on each benchmark
@@ -108,8 +115,12 @@ static double peakFlops() {
     return best;
 }
 
-static void write(std::ofstream &file, const TensorView<float> &t) {
-    file.write(reinterpret_cast<const char *>(t.data()), static_cast<std::streamsize>(t.numBytes()));
+/** @brief Write a tensor as float, whatever type it is stored in. */
+template <class T>
+static void write(std::ofstream &file, const TensorView<T> &t) {
+    std::vector<float> values(t.size());
+    CPU::copy(t.data(), values.data(), values.size());
+    file.write(reinterpret_cast<const char *>(values.data()), static_cast<std::streamsize>(values.size() * sizeof(float)));
 }
 
 int main(int argc, char **argv) {
@@ -130,7 +141,8 @@ int main(int argc, char **argv) {
 
     // Ops
     const FloatTensor row = randn(embed_dim), rows = randn(prompt, embed_dim), hidden = randn(prompt, hidden_dim);
-    const FloatTensor weight = randn(hidden_dim, embed_dim), other = randn(embed_dim, hidden_dim), norm = randn(embed_dim);
+    const FloatTensor other = randn(embed_dim, hidden_dim);
+    const Tensor<CPU, Weight> weight = normalTensor<CPU, Weight>(Shape(hidden_dim, embed_dim)), norm = normalTensor<CPU, Weight>(Shape(embed_dim));
     FloatTensor out;
     measure("add", [&] { out = rows + rows; });
     measure("silu", [&] { out = silu(hidden); });
@@ -145,10 +157,10 @@ int main(int argc, char **argv) {
     measure("scaled_dot_product_attention", [&] { out = scaledDotProductAttention(query, key, value, scratch, /*isCausal=*/true); });
 
     // Layers and model
-    FeedForward<CPU, float> feedforward(embed_dim, hidden_dim);
+    FeedForward<CPU, DType> feedforward(embed_dim, hidden_dim);
     measure("FeedForward", [&] { feedforward(rows); });
 
-    Transformer<CPU, float> model(config);
+    Transformer<CPU, DType> model(config);
     std::vector<int> ids(prompt + 1);
     for (size_t i = 0; i < ids.size(); ++i) {
         ids[i] = static_cast<int>(i * 7 % static_cast<size_t>(config.vocab_size));
@@ -163,7 +175,7 @@ int main(int argc, char **argv) {
         std::printf("weight\t%s\n", name.c_str());
         write(file, view);
     }
-    write(file, model(tokens, 0));
-    write(file, model(ids[prompt], static_cast<int>(prompt)));
+    write<float>(file, model(tokens, 0));
+    write<float>(file, model(ids[prompt], static_cast<int>(prompt)));
     return file.good() ? 0 : 1;
 }

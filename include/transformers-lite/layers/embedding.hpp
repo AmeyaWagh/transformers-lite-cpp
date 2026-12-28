@@ -2,6 +2,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "../core/dtype.hpp"
 #include "../core/init.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"
@@ -13,11 +14,13 @@ namespace transformers_lite {
  * @brief Lookup table with one vector per token, like torch.nn.Embedding.
  *
  * @tparam Device where to store and compute, e.g. CPU
- * @tparam T datatype
+ * @tparam DType float, or a struct like BFloat16Weights to store the weights in another type, see dtype.hpp
  */
-template <class Device, class T>
-class Embedding : public Module<Device, T> {
-    using Tensor = transformers_lite::Tensor<Device, T>;
+template <class Device, class DType>
+class Embedding : public Module<Device, DType> {
+    using Tensor = transformers_lite::Tensor<Device, ComputeType<DType>>;
+    using Weight = transformers_lite::Tensor<Device, WeightType<DType>>;
+    using StateDict = transformers_lite::StateDict<WeightType<DType>>;
 
  public:
     /**
@@ -26,11 +29,11 @@ class Embedding : public Module<Device, T> {
      * @param numEmbeddings number of tokens
      * @param embeddingDim size of each vector
      */
-    Embedding(size_t numEmbeddings, size_t embeddingDim) : m_weight(normalTensor<Device, T>(Shape(numEmbeddings, embeddingDim))) {}
+    Embedding(size_t numEmbeddings, size_t embeddingDim) : m_weight(normalTensor<Device, WeightType<DType>>(Shape(numEmbeddings, embeddingDim))) {}
 
     /** @brief Views of all weights by name: "weight", (num_embeddings, embedding_dim). Valid while this layer exists. */
-    [[nodiscard]] auto stateDict() const -> StateDict<T> override {
-        StateDict<T> weights;
+    [[nodiscard]] auto stateDict() const -> StateDict override {
+        StateDict weights;
         weights["weight"] = m_weight;
         return weights;
     }
@@ -65,7 +68,7 @@ class Embedding : public Module<Device, T> {
     [[nodiscard]] auto embeddingDim() const -> size_t { return m_weight.shape()[1]; }
 
  private:
-    Tensor m_weight; // (num_embeddings, embedding_dim)
+    Weight m_weight; // (num_embeddings, embedding_dim)
     Tensor m_out;    // the shape of the last input, followed by embedding_dim
 };
 

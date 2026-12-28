@@ -2,8 +2,10 @@
 #include <cmath>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 
 #include "../tensor.hpp"
+#include "../types.hpp"
 
 namespace transformers_lite {
 
@@ -36,11 +38,11 @@ struct MatMulExpr {
 // ── LinearExpr ────────────────────────────────────────────────────────────────
 
 // Uses the matmul kernel directly instead of going through matmul(input, weight.transpose(0, 1)), which was
-// measurably slower for single tokens.
-template <class Device, typename T>
+// measurably slower for single tokens. W is the type of the weights.
+template <class Device, typename T, typename W>
 struct LinearExpr {
     TensorView<T> input;  // (..., in_features)
-    TensorView<T> weight; // (out_features, in_features)
+    TensorView<W> weight; // (out_features, in_features)
 
     [[nodiscard]] Shape outputShape() const { return input.shape().withLastDim(weight.shape()[0]); }
 
@@ -53,17 +55,28 @@ struct LinearExpr {
 
 // ── RMSNormExpr ───────────────────────────────────────────────────────────────
 
-template <class Device, typename T>
+template <class Device, typename T, typename W>
 struct RMSNormExpr {
     TensorView<T> x;      // (..., n)
-    TensorView<T> weight; // (n,)
+    TensorView<W> weight; // (n,)
 
     [[nodiscard]] Shape outputShape() const { return x.shape(); }
 
     void evalInto(TensorView<T> &out) const {
-        const size_t len = weight.size();
+        if constexpr (std::is_same_v<W, T>) {
+            normalizeRows(out, weight);
+        } else { // convert the weights once instead of for every row
+            Tensor<Device, T> converted(weight.shape());
+            Device::copy(weight.data(), converted.data(), weight.size());
+            normalizeRows(out, converted);
+        }
+    }
+
+ private:
+    void normalizeRows(TensorView<T> &out, const TensorView<T> &scale) const {
+        const size_t len = scale.size();
         for (size_t offset = 0; offset < x.size(); offset += len) {
-            Ops<Device, T>::rmsNorm(out.data() + offset, x.data() + offset, weight.data(), len);
+            Ops<Device, T>::rmsNorm(out.data() + offset, x.data() + offset, scale.data(), len);
         }
     }
 };
@@ -166,27 +179,29 @@ template <class Device, typename T>
  * @brief Linear transform, like torch.nn.functional.linear without bias. Same as matmul(input, weight.transpose(0, 1)).
  *
  * @param input (..., in_features), contiguous
- * @param weight (out_features, in_features), contiguous, as in torch.nn.Linear
+ * @param weight (out_features, in_features), contiguous, as in torch.nn.Linear; may be stored in another type, such as bfloat16
  * @return expression of shape (..., out_features)
  * @throws std::invalid_argument if the shapes or memory layouts do not fit
  */
-template <class Device, typename T>
-[[nodiscard]] auto linear(const Tensor<Device, T> &input, const Tensor<Device, T> &weight) -> LinearExpr<Device, T> {
+template <class Device, typename T, ConvertsTo<T> W>
+[[nodiscard]] auto linear(const Tensor<Device, T> &input, const Tensor<Device, W> &weight) -> LinearExpr<Device, T, W> {
     if (weight.shape().numDims() != 2 || input.shape().isScalar() || rowSize(input.shape()) != weight.shape()[1]) {
         throw std::invalid_argument("linear: input must be (..., in_features) and weight (out_features, in_features)");
     }
-    requireContiguous("linear", input, weight);
-    return {TensorView<T>{input}, TensorView<T>{weight}};
+    requireContiguous("linear", input);
+    requireContiguous("linear", weight);
+    return {TensorView<T>{input}, TensorView<W>{weight}};
 }
 
 /** @brief RMS normalization of each row of input (..., n), scaled by weight (n,). */
-template <class Device, typename T>
-[[nodiscard]] auto rmsNorm(const Tensor<Device, T> &input, const Tensor<Device, T> &weight) -> RMSNormExpr<Device, T> {
+template <class Device, typename T, ConvertsTo<T> W>
+[[nodiscard]] auto rmsNorm(const Tensor<Device, T> &input, const Tensor<Device, W> &weight) -> RMSNormExpr<Device, T, W> {
     if (weight.shape().numDims() != 1 || input.shape().isScalar() || rowSize(input.shape()) != weight.size()) {
         throw std::invalid_argument("rmsNorm: input must be (..., n) and weight (n,)");
     }
-    requireContiguous("rmsNorm", input, weight);
-    return {TensorView<T>{input}, TensorView<T>{weight}};
+    requireContiguous("rmsNorm", input);
+    requireContiguous("rmsNorm", weight);
+    return {TensorView<T>{input}, TensorView<W>{weight}};
 }
 
 template <class Device, typename T>

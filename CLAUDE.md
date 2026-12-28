@@ -23,6 +23,21 @@ cd build && ctest --output-on-failure
 ./build/tests/test_tensor --gtest_filter=TensorTest.CreateAndAccess
 ```
 
+## Benchmarks
+
+When a change adds an op or changes an existing one, including its kernels, run the benchmark against PyTorch and put the results in the PR description:
+
+```bash
+.venv/bin/python benchmarks/benchmark.py                    # best kernels for this CPU
+.venv/bin/python benchmarks/benchmark.py --no-avx512        # at most AVX2
+.venv/bin/python benchmarks/benchmark.py --no-simd-flags    # the default build
+```
+
+- Add a new op to `benchmarks/benchmark.cpp` and `benchmarks/benchmark.py` first, next to its PyTorch equivalent.
+- Run the builds that the change affects. If it affects how weights are loaded, also use `--weights bfloat16` and `--weights float16`.
+- Include the CPU, the number of threads, and the times before and after the change. Report slowdowns too.
+- Run nothing else at the same time. Single-token times vary by several percent between builds, so repeat a run before calling a small difference real.
+
 ## Design philosophy
 
 This library is intentionally modelled after **Eigen**: it is **header-only**. There must never be `.cpp` files compiled into a separate object or archive. All implementation — including full function bodies and template instantiations — lives in the `.hpp` files under `include/transformers-lite/core/` and `include/transformers-lite/layers/`. The CMake target is `INTERFACE`-only; users get the library by adding the include path, with no link step against a compiled artifact.

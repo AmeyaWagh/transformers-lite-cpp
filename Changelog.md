@@ -6,7 +6,9 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 
 ### Added
 
-- AVX2 kernels for `linear`, attention, `silu` and `softmax`. Turn them on with `-DENABLE_AVX2=ON`, or `-mavx2 -mfma` in your own project.
+- AVX2 kernels for `linear`, attention, `silu` and `softmax`. Turn them on with `-DENABLE_AVX2=ON`, or `-mavx2 -mfma -mf16c` in your own project.
+- Weights can be stored as `bfloat16` or `float16`, which takes half the memory: `Transformer<CPU, BFloat16Weights>` or `Transformer<CPU, Float16Weights>`. Calculations stay in `float`, with AVX2 and AVX-512 kernels for both types. `loadStateDict` converts weights of other types. In Python, use the layers in `bfloat16_weights` and `float16_weights`.
+- `benchmark.py --weights bfloat16` and `--weights float16`.
 
 ### Changed
 

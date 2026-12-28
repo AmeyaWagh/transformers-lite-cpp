@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../core/dtype.hpp"
 #include "../core/ops.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"
@@ -14,12 +15,13 @@ namespace transformers_lite {
  * Implements: w2(silu(w1(input)) * w3(input))
  *
  * @tparam Device where to store and compute, e.g. CPU
- * @tparam T datatype
+ * @tparam DType float, or a struct like BFloat16Weights to store the weights in another type, see dtype.hpp
  */
-template <class Device, class T>
-class FeedForward : public Module<Device, T> {
-    using Tensor = transformers_lite::Tensor<Device, T>;
-    using Linear = transformers_lite::Linear<Device, T>;
+template <class Device, class DType>
+class FeedForward : public Module<Device, DType> {
+    using Tensor = transformers_lite::Tensor<Device, ComputeType<DType>>;
+    using StateDict = transformers_lite::StateDict<WeightType<DType>>;
+    using Linear = transformers_lite::Linear<Device, DType>;
 
  public:
     /**
@@ -31,8 +33,8 @@ class FeedForward : public Module<Device, T> {
     FeedForward(size_t embedDim, size_t hiddenDim) : m_w1(embedDim, hiddenDim), m_w2(hiddenDim, embedDim), m_w3(embedDim, hiddenDim) {}
 
     /** @brief Views of all weights by name: "w1.weight", "w2.weight" and "w3.weight". Valid while this layer exists. */
-    [[nodiscard]] auto stateDict() const -> StateDict<T> override {
-        StateDict<T> weights;
+    [[nodiscard]] auto stateDict() const -> StateDict override {
+        StateDict weights;
         weights.addLayerWeights("w1", m_w1.stateDict());
         weights.addLayerWeights("w2", m_w2.stateDict());
         weights.addLayerWeights("w3", m_w3.stateDict());

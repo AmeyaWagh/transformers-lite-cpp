@@ -15,6 +15,10 @@ add_executable(test_memory test_memory.cpp)
 target_link_libraries(test_memory PRIVATE transformers_lite GTest::gtest_main)
 add_test(NAME test_memory COMMAND test_memory)
 
+add_executable(test_types test_types.cpp)
+target_link_libraries(test_types PRIVATE transformers_lite GTest::gtest_main)
+add_test(NAME test_types COMMAND test_types)
+
 add_subdirectory(ops)
 add_subdirectory(layers)
 add_subdirectory(transformer)

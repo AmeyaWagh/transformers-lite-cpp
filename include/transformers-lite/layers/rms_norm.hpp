@@ -1,4 +1,5 @@
 #pragma once
+#include "../core/dtype.hpp"
 #include "../core/init.hpp"
 #include "../core/ops.hpp"
 #include "../core/state_dict.hpp"
@@ -11,19 +12,21 @@ namespace transformers_lite {
  * @brief RMS normalization of the last dimension, like torch.nn.RMSNorm with eps=1e-5.
  *
  * @tparam Device where to store and compute, e.g. CPU
- * @tparam T datatype
+ * @tparam DType float, or a struct like BFloat16Weights to store the weights in another type, see dtype.hpp
  */
-template <class Device, class T>
-class RMSNorm : public Module<Device, T> {
-    using Tensor = transformers_lite::Tensor<Device, T>;
+template <class Device, class DType>
+class RMSNorm : public Module<Device, DType> {
+    using Tensor = transformers_lite::Tensor<Device, ComputeType<DType>>;
+    using Weight = transformers_lite::Tensor<Device, WeightType<DType>>;
+    using StateDict = transformers_lite::StateDict<WeightType<DType>>;
 
  public:
     /** @brief Construct a layer whose weights are all 1. normalizedShape is the size of the last dimension. */
-    explicit RMSNorm(size_t normalizedShape) : m_weight(fullTensor<Device, T>(Shape(normalizedShape), 1)) {}
+    explicit RMSNorm(size_t normalizedShape) : m_weight(fullTensor<Device, WeightType<DType>>(Shape(normalizedShape), 1)) {}
 
     /** @brief Views of all weights by name: "weight", (normalized_shape,). Valid while this layer exists. */
-    [[nodiscard]] auto stateDict() const -> StateDict<T> override {
-        StateDict<T> weights;
+    [[nodiscard]] auto stateDict() const -> StateDict override {
+        StateDict weights;
         weights["weight"] = m_weight;
         return weights;
     }
@@ -44,7 +47,7 @@ class RMSNorm : public Module<Device, T> {
     [[nodiscard]] auto normalizedShape() const -> size_t { return m_weight.size(); }
 
  private:
-    Tensor m_weight; // (normalized_shape,)
+    Weight m_weight; // (normalized_shape,)
     Tensor m_out;    // same shape as the last input
 };
 

@@ -94,6 +94,8 @@ model.forward([5, 17, 42], 0, cache)  # logits (3, 100) for positions 0 to 2
 model.forward(7, 3, cache)            # logits (100,) for position 3
 ```
 
+`tl.bfloat16_weights` and `tl.float16_weights` contain the same layers with weights stored in those types, for example `tl.bfloat16_weights.Transformer(config)`.
+
 The module also exposes the ops, `RMSNorm`, `Embedding`, `FeedForward`, `MultiheadAttention`, `TransformerBlock` and `KVCache`. See `python/tests` for comparisons against PyTorch.
 
 ## Usage
@@ -212,6 +214,18 @@ attention.loadStateDict(weights, {{"wq.weight", "q_proj.weight"}, {"wk.weight", 
 
 Names are relative to the layer you call it on, such as `layers.0.attention.wq.weight` for a `Transformer`; `stateDict()` returns them all. Two names may map to the same entry, for example to load the embedding table into the output layer too. Missing or extra weights throw `std::invalid_argument`, unless you pass `strict = false` as the third argument; then they are listed in the returned `LoadResult`.
 
+### Storing weights as bfloat16 or float16
+
+The second template argument of a layer is usually `float`. With `BFloat16Weights` or `Float16Weights`, the weights take half the memory. Calculations, inputs, outputs and the KV cache stay in `float`:
+
+```cpp
+Transformer<CPU, float> model(config);
+Transformer<CPU, BFloat16Weights> small(config);
+small.loadStateDict(model.stateDict()); // rounds the weights
+```
+
+`loadStateDict` accepts weights of any of these types and converts them. Use the type your model was saved in, because then nothing is lost. `float16` is more precise, but its largest value is 65504, and larger weights become infinity. The results are exactly those of a `float` model with the same rounded weights.
+
 ### Sequences and batches
 
 Layers accept `(embed_dim,)`, `(seq, embed_dim)` or `(batch, seq, embed_dim)`. A `Transformer` takes one token, `(seq,)` or `(batch, seq)` tokens, and returns logits of the same shape followed by `vocab_size`. Passing a whole prompt at once gives the same logits as one token at a time, but faster:
@@ -251,9 +265,9 @@ attention.forward(x, x, x, cache, 0);                         // (5, 16), positi
 
 ### AVX2 and AVX-512
 
-The default build runs on any CPU, but is several times slower on prompts. Most x86 CPUs since about 2013 have AVX2: build with `-DENABLE_AVX2=ON`, or compile your own project with `-mavx2 -mfma`. If the CPU has AVX-512, use `-DENABLE_AVX512=ON` or `-mavx512f` instead. A program built this way crashes on CPUs without these instructions.
+The default build runs on any CPU, but is several times slower on prompts. Most x86 CPUs since about 2013 have AVX2: build with `-DENABLE_AVX2=ON`, or compile your own project with `-mavx2 -mfma -mf16c`. If the CPU has AVX-512, use `-DENABLE_AVX512=ON` or `-mavx512f` instead. A program built this way crashes on CPUs without these instructions.
 
-The kernels apply to `float` tensors. `rope` always runs as plain C++, and simple ops such as `add` have no AVX2 kernel, because the compiler generates good code for them. Results can differ between the builds in the last digits. Compile with optimizations (`-O3`, or `-DCMAKE_BUILD_TYPE=Release`) and OpenMP (`-fopenmp`) for the best speed.
+The kernels apply to `float` tensors, and `linear` also has them for `bfloat16` and `float16` weights. `-mf16c` is only needed for `float16`, which is much slower without it. `rope` always runs as plain C++, and simple ops such as `add` have no AVX2 kernel, because the compiler generates good code for them. Results can differ between the builds in the last digits. Compile with optimizations (`-O3`, or `-DCMAKE_BUILD_TYPE=Release`) and OpenMP (`-fopenmp`) for the best speed.
 
 ## Benchmark against PyTorch
 
@@ -262,7 +276,7 @@ uv run python benchmarks/benchmark.py
 uv run python benchmarks/benchmark.py --help   # model size, prompt length, threads, ...
 ```
 
-This compares the latency of the C++ ops, `FeedForward` and a whole `Transformer` with PyTorch in eager mode. The C++ code is compiled and timed as a separate program, so the Python bindings aren't involved. It uses `g++` (set `CXX` for another compiler, which needs OpenMP), and AVX-512 or AVX2 if the CPU has it. Both models get the same weights and number of threads, and the script stops if their logits differ. `--no-avx512` limits both sides to AVX2, and `--no-simd-flags` compiles the C++ code like the default build.
+This compares the latency of the C++ ops, `FeedForward` and a whole `Transformer` with PyTorch in eager mode. The C++ code is compiled and timed as a separate program, so the Python bindings aren't involved. It uses `g++` (set `CXX` for another compiler, which needs OpenMP), and AVX-512 or AVX2 if the CPU has it. Both models get the same weights and number of threads, and the script stops if their logits differ. `--no-avx512` limits both sides to AVX2, and `--no-simd-flags` compiles the C++ code like the default build. `--weights bfloat16` or `--weights float16` stores the C++ weights in that type; the whole PyTorch model is then converted to it, because PyTorch can't store only the weights that way.
 
 The MFU columns (model FLOPs utilization) show the share of the CPU's peak FLOP/s, measured on the same threads, that goes into the matrix products the model needs. They are the same FLOP counts and peak for both libraries. A single token has a low MFU even with fast code if the weights don't fit in the cache, because the cores wait for memory.
 
