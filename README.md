@@ -214,6 +214,16 @@ attention.loadStateDict(weights, {{"wq.weight", "q_proj.weight"}, {"wk.weight", 
 
 Names are relative to the layer you call it on, such as `layers.0.attention.wq.weight` for a `Transformer`; `stateDict()` returns them all. Two names may map to the same entry, for example to load the embedding table into the output layer too. Missing or extra weights throw `std::invalid_argument`, unless you pass `strict = false` as the third argument; then they are listed in the returned `LoadResult`.
 
+For large models, skip the random weights that you are about to overwrite: for 7 billion weights, that saves 10 to 25 seconds. Weights that you then don't load hold arbitrary values:
+
+```cpp
+Transformer<CPU, float> model = [&] {
+    SkipRandomInit skip; // new layers in this scope leave their random weights uninitialized
+    return Transformer<CPU, float>(config);
+}();
+model.loadStateDict(weights);
+```
+
 ### Storing weights as bfloat16 or float16
 
 The second template argument of a layer is usually `float`. With `BFloat16Weights` or `Float16Weights`, the weights take half the memory. Calculations, inputs, outputs and the KV cache stay in `float`:

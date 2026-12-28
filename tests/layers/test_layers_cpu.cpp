@@ -375,6 +375,44 @@ static void expectSameLogits(Transformer<CPU, float> &actual, Transformer<CPU, f
     }
 }
 
+TEST(RandomInitTest, SkipRandomInitDrawsNothingAndEndsWithItsScope) {
+    manualSeed(7);
+    const auto expected = normalTensor<CPU, float>(Shape(8));
+
+    manualSeed(7);
+    {
+        const SkipRandomInit skip;
+        { const SkipRandomInit nested; }
+        EXPECT_TRUE(SkipRandomInit::isActive());
+        const Linear<CPU, float> linear(3, 5);
+        const Embedding<CPU, float> embedding(4, 6);
+        const Linear<CPU, Float16Weights> half(3, 5);
+        EXPECT_EQ(linear.weight().shape(), Shape(5, 3));
+        EXPECT_EQ(embedding.numEmbeddings(), 4U);
+
+        const RMSNorm<CPU, float> norm(3);
+        const auto weight = norm.stateDict().at("weight");
+        for (size_t i = 0; i < weight.size(); ++i)
+            EXPECT_EQ(weight[i], 1.F);
+    }
+    EXPECT_FALSE(SkipRandomInit::isActive());
+
+    // The generator is where it was, and random initialization works again.
+    const auto actual = normalTensor<CPU, float>(Shape(8));
+    for (size_t i = 0; i < expected.size(); ++i)
+        EXPECT_EQ(actual[i], expected[i]);
+}
+
+TEST(LoadStateDictTest, FillsAModelCreatedWithSkipRandomInit) {
+    Transformer<CPU, float> original(kConfig);
+    Transformer<CPU, float> loaded = [] {
+        const SkipRandomInit skip;
+        return Transformer<CPU, float>(kConfig);
+    }();
+    loaded.loadStateDict(original.stateDict());
+    expectSameLogits(loaded, original);
+}
+
 TEST(LoadStateDictTest, CopiesStridedAndPackedWeights) {
     Linear<CPU, float> layer(2, 3);
     {
