@@ -390,6 +390,8 @@ If your layer has a weight of its own, store it as a `Tensor` member and add it 
 
 If the compiler's own optimization of `evalInto` isn't fast enough, add a kernel to the library, as the built-in ops do:
 
-1. Add the method to `Ops<CPU, T>` in `include/transformers-lite/core/ops/cpu_ops.hpp`.
-2. Add an AVX-512 implementation in `include/transformers-lite/core/ops/avx512_ops.hpp` under `#ifdef __AVX512F__`, then dispatch with `if constexpr` inside the `Ops<CPU, T>` method. `expAVX512` there computes `exp` for 16 floats at once. `avx2_ops.hpp` is the same for AVX2.
+1. Add a plain loop to `PlainKernels<T>` in `include/transformers-lite/core/ops/plain_kernels.hpp`. `Ops<CPU, T>` inherits it.
+2. Add a function with the same name and arguments to `AVX512Kernels` in `avx512_kernels.hpp`, `AVX2Kernels` in `avx2_kernels.hpp`, or both. It replaces the plain loop in those builds. `AVX512Kernels::exp` computes `exp` for 16 floats at once, and `AVX2Kernels::exp` for 8.
 3. Give your struct a `Device` template parameter as well, and call `Ops<Device, T>::yourMethod(...)` from `evalInto`.
+
+To support another instruction set, write a struct like `AVX2Kernels` with the kernels it can speed up, and select it at the top of `cpu_ops.hpp`.

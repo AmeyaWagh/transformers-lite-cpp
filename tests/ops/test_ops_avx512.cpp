@@ -8,7 +8,7 @@ using namespace transformers_lite;
 #ifdef __AVX512F__
 #include <cmath>
 #include <limits>
-#include <transformers-lite/core/ops/avx512_ops.hpp>
+#include <transformers-lite/core/ops/avx512_kernels.hpp>
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -84,7 +84,7 @@ static std::vector<float> wave(size_t len, float step) {
 static float expOne(float x) {
     // On the heap, because with ASan GCC doesn't align a stack array as much as its own code expects.
     std::vector<float> out(16);
-    _mm512_storeu_ps(out.data(), expAVX512(_mm512_set1_ps(x)));
+    _mm512_storeu_ps(out.data(), AVX512Kernels::exp(_mm512_set1_ps(x)));
     return out[0];
 }
 
@@ -169,7 +169,7 @@ TEST(MatmulByColumnAVX512, IsIdenticalToSingleDotProducts) {
                 Ops<CPU, float>::matmulByColumn(out.data(), input.data(), other.data(), inner, cols, rows);
                 for (size_t r = 0; r < rows; ++r)
                     for (size_t c = 0; c < cols; ++c)
-                        ASSERT_EQ(out[(r * cols) + c], dotAVX512(other.data() + (c * inner), input.data() + (r * inner), inner))
+                        ASSERT_EQ(out[(r * cols) + c], AVX512Kernels::dot(other.data() + (c * inner), input.data() + (r * inner), inner))
                             << "inner " << inner << ", " << rows << " x " << cols << ", at " << r << " " << c;
             }
         }

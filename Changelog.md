@@ -15,6 +15,7 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 - With AVX2 or AVX-512, `scaledDotProductAttention` is 1.6 to 2.8x faster on prompts. Results change in the last digits.
 - `CPU` tensors are aligned to 64 bytes, and the AVX2 and AVX-512 `linear` kernels are faster. With AVX-512, a 128-token prompt with 1 thread takes about 20% less time.
 - `silu` uses several threads for more than 8192 elements.
+- The CPU kernels are now structs, `PlainKernels<T>`, `AVX2Kernels` and `AVX512Kernels`, and `Ops<CPU, T>` inherits the best one for the build. Include `core/ops.hpp` as before. The headers inside `core/ops/` were renamed, and `ops_dispatch.hpp` is gone.
 
 ## 0.2.0 (unreleased)
 
