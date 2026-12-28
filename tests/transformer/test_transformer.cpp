@@ -1,5 +1,7 @@
 #include <cstdio>
 #include <gtest/gtest.h>
+#include <map>
+#include <string>
 #include <vector>
 
 #include <transformers-lite/core/tensor.hpp>
@@ -20,11 +22,20 @@ static std::string data_path(const char *name) {
 class TransformerFixture : public ::testing::Test {
  protected:
     TransformerConfig config{};
-    TransformerWeights<CPU, float> weights;
+    std::map<std::string, Tensor<CPU, float>> tensors; // owns what weights points to
+    StateDict<float> weights;
 
-    static void load(std::FILE *f, Tensor<CPU, float> &t, Shape shape) {
+    void load(std::FILE *f, const std::string &name, const Shape &shape) {
+        Tensor<CPU, float> &t = tensors[name];
         t.reShape(shape);
-        std::fread(t.data(), sizeof(float), t.size(), f);
+        ASSERT_EQ(std::fread(t.data(), sizeof(float), t.size(), f), t.size()) << name;
+        weights[name] = t;
+    }
+
+    // The file holds the same weight of all layers together.
+    void loadLayers(std::FILE *f, const std::string &name, const Shape &shape) {
+        for (int l = 0; l < config.num_layers; ++l)
+            load(f, "layers." + std::to_string(l) + "." + name, shape);
     }
 
     void SetUp() override {
@@ -42,30 +53,25 @@ class TransformerFixture : public ::testing::Test {
         config.vocab_size = cfg[5];
         config.seq_len = cfg[6];
 
-        const size_t L = static_cast<size_t>(config.num_layers);
         const size_t D = static_cast<size_t>(config.embed_dim);
         const size_t H = static_cast<size_t>(config.hidden_dim);
         const size_t Nh = static_cast<size_t>(config.num_heads);
         const size_t Nk = static_cast<size_t>(config.num_kv_heads);
         const size_t V = static_cast<size_t>(config.vocab_size);
-        const size_t hs = D / Nh;
-        (void)hs;
 
-        load(f, weights.token_embedding_table, Shape(V, D));
-        load(f, weights.rms_att_weight, Shape(L, D));
-        load(f, weights.rms_ffn_weight, Shape(L, D));
-        load(f, weights.wq, Shape(L, Nh * (D / Nh), D));
-        load(f, weights.wk, Shape(L, Nk * (D / Nh), D));
-        load(f, weights.wv, Shape(L, Nk * (D / Nh), D));
-        load(f, weights.wo, Shape(L, D, D));
-        load(f, weights.w1, Shape(L, H, D));
-        load(f, weights.w2, Shape(L, D, H));
-        load(f, weights.w3, Shape(L, H, D));
-        load(f, weights.rms_final_weight, Shape(D));
-        load(f, weights.wcls, Shape(V, D));
+        load(f, "token_embedding_table.weight", Shape(V, D));
+        loadLayers(f, "attention_norm.weight", Shape(D));
+        loadLayers(f, "ffn_norm.weight", Shape(D));
+        loadLayers(f, "attention.wq.weight", Shape(D, D));
+        loadLayers(f, "attention.wk.weight", Shape(Nk * (D / Nh), D));
+        loadLayers(f, "attention.wv.weight", Shape(Nk * (D / Nh), D));
+        loadLayers(f, "attention.wo.weight", Shape(D, D));
+        loadLayers(f, "feedforward.w1.weight", Shape(H, D));
+        loadLayers(f, "feedforward.w2.weight", Shape(D, H));
+        loadLayers(f, "feedforward.w3.weight", Shape(H, D));
+        load(f, "rms_final.weight", Shape(D));
+        load(f, "output.weight", Shape(V, D));
         std::fclose(f);
-
-        weights.stateDict(2).print();
     }
 };
 

@@ -311,3 +311,43 @@ def test_failed_forward_does_not_advance_cache():
         actual.forward(good, to_tl(randn(2, 3, 16)), good, cache, 0)
     assert cache.length == 4
 
+
+@pytest.mark.parametrize("shape", [(8,), (3, 8), (2, 3, 8)])
+def test_rms_norm_layer(shape):
+    x, weight = randn(*shape, seed=1), randn(8, seed=2)
+    layer, expected = tl.RMSNorm(8), torch.nn.RMSNorm(8, eps=1e-5)
+    assert_close(layer(to_tl(x)), expected(x), atol=1e-5)  # weights start at 1 in both
+    for each in (layer, expected):
+        each.load_state_dict({"weight": weight})
+    assert_close(layer(to_tl(x)), expected(x), atol=1e-5)
+
+
+@pytest.mark.parametrize("ids", [3, [0], [3, 0, 9, 3], [[1, 2, 3], [4, 5, 6]], [[[1], [2]]]])
+def test_embedding(ids):
+    layer, expected = tl.Embedding(10, 4), torch.nn.Embedding(10, 4)
+    layer.load_state_dict({"weight": expected.weight.detach()})
+    assert_close(layer(ids), expected(torch.tensor(ids)), atol=0)
+    assert_close(layer(torch.tensor(ids)), expected(torch.tensor(ids)), atol=0)
+
+
+def test_embedding_rejects_bad_input():
+    layer = tl.Embedding(10, 4)
+    for bad in (-1, 10, [0, 10]):
+        with pytest.raises(IndexError):
+            layer(bad)
+    with pytest.raises(TypeError):
+        layer(1.5)
+
+
+def test_layers_can_be_called():
+    x = to_tl(randn(8))
+    config = tl.TransformerConfig(embed_dim=8, hidden_dim=12, num_layers=1, num_heads=2, num_kv_heads=2, vocab_size=10, seq_len=4)
+    block, attention, model = tl.TransformerBlock(8, 2, 2, 12), tl.MultiheadAttention(8, 2), tl.Transformer(config)
+    for layer, args in [
+        (tl.Linear(8, 4), lambda: (x,)),
+        (tl.FeedForward(8, 12), lambda: (x,)),
+        (attention, lambda: (x, x, x, tl.KVCache(4, 8), 0)),
+        (block, lambda: (x, tl.KVCache(4, 8), 0)),
+        (model, lambda: (3, 0)),
+    ]:
+        assert (layer(*args()).numpy() == layer.forward(*args()).numpy()).all()

@@ -201,9 +201,9 @@ size_t positive(const std::string &name, int value) {
     return static_cast<size_t>(value);
 }
 
-/** @brief Bind load_state_dict for a layer wrapper with an m_layer member. The layer copies the weights. */
+/** @brief Bind what all layers share, for a wrapper with an m_layer member: load_state_dict, and layer(...) as layer.forward(...). */
 template <typename Wrapper, typename Class>
-void bindLoadStateDict(Class &cls) {
+void bindModule(Class &cls) {
     cls.def(
         "load_state_dict",
         [](Wrapper &self, const py::dict &stateDict, bool strict, const std::optional<WeightMapping> &mapping) {
@@ -222,6 +222,7 @@ void bindLoadStateDict(Class &cls) {
         },
         py::arg("state_dict"), py::arg("strict") = true, py::kw_only(), py::arg("weight_mapping") = py::none(),
         "Copy weights into this layer, as in PyTorch. weight_mapping maps this layer's weight names to the names in state_dict.");
+    cls.attr("__call__") = cls.attr("forward");
 }
 
 /** @brief Requires positions to be filled in order: skipping ahead would attend to uninitialized cache entries. */
@@ -288,6 +289,45 @@ class PyLinear {
     Linear<CPU, float> m_layer;
 };
 
+class PyRMSNorm {
+ public:
+    explicit PyRMSNorm(int normalizedShape) : m_layer(positive("normalized_shape", normalizedShape)) {}
+
+    FloatTensor forward(const FloatTensor &input) {
+        requireLastDim("input", input, m_layer.normalizedShape());
+        return {m_layer.forward(input)};
+    }
+
+    RMSNorm<CPU, float> m_layer;
+};
+
+/** @brief Convert an int, or an array or CPU torch tensor of integers, checking that all are in [0, limit). */
+Tensor<CPU, int> toTokens(const std::string &name, const py::object &input, size_t limit) {
+    const auto array = py::array::ensure(input); // goes through __array__, like the weights
+    if (!array || (array.dtype().kind() != 'i' && array.dtype().kind() != 'u')) {
+        throw py::type_error(name + " must be integers");
+    }
+    const auto values = py::array_t<int64_t, py::array::c_style | py::array::forcecast>::ensure(array);
+    Tensor<CPU, int> tokens(Shape(std::vector<size_t>(array.shape(), array.shape() + array.ndim())));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const int64_t token = values.data()[i];
+        if (token < 0 || static_cast<size_t>(token) >= limit) {
+            throw py::index_error("token " + std::to_string(token) + " is out of range [0, " + std::to_string(limit) + ")");
+        }
+        tokens[i] = static_cast<int>(token);
+    }
+    return tokens;
+}
+
+class PyEmbedding {
+ public:
+    PyEmbedding(int numEmbeddings, int embeddingDim) : m_layer(positive("num_embeddings", numEmbeddings), positive("embedding_dim", embeddingDim)) {}
+
+    FloatTensor forward(const py::object &input) { return {m_layer.forward(toTokens("input", input, m_layer.numEmbeddings()))}; }
+
+    Embedding<CPU, float> m_layer;
+};
+
 class PyFeedForward {
  public:
     PyFeedForward(int embedDim, int hiddenDim) : m_layer(positive("embed_dim", embedDim), positive("hidden_dim", hiddenDim)) {}
@@ -348,27 +388,16 @@ class PyTransformer {
 
     /** @brief Takes an int, or integers of shape (seq,) or (batch, seq). Uses the model's own cache when none is given. */
     FloatTensor forward(const py::object &input, int pos, PyTransformerCache *cache) {
-        const auto array = py::array::ensure(input); // goes through __array__, like the weights
-        if (!array || (array.dtype().kind() != 'i' && array.dtype().kind() != 'u')) {
-            throw py::type_error("tokens must be integers");
-        }
-        require(array.ndim() <= 2 && array.size() > 0, "tokens must be an int, or have shape (seq,) or (batch, seq), and not be empty");
-        const auto values = py::array_t<int64_t, py::array::c_style | py::array::forcecast>::ensure(array);
-        Tensor<CPU, int> tokens(Shape(std::vector<size_t>(array.shape(), array.shape() + array.ndim())));
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            const int64_t token = values.data()[i];
-            if (token < 0 || token >= m_config.vocab_size) {
-                throw py::index_error("token " + std::to_string(token) + " is out of range [0, " + std::to_string(m_config.vocab_size) + ")");
-            }
-            tokens[i] = static_cast<int>(token);
-        }
-        const size_t count = array.ndim() == 0 ? 1 : static_cast<size_t>(array.shape(array.ndim() - 1));
+        const Tensor<CPU, int> tokens = toTokens("tokens", input, static_cast<size_t>(m_config.vocab_size));
+        const size_t rank = tokens.shape().numDims();
+        require(rank <= 2 && tokens.size() > 0, "tokens must be an int, or have shape (seq,) or (batch, seq), and not be empty");
+        const size_t count = rank == 0 ? 1 : tokens.shape()[rank - 1];
         if (cache == nullptr) {
             return m_position.advance(pos, count, [&]() -> const FloatTensor & { return m_layer.forward(tokens, pos); });
         }
         require(cache->caches.size() == static_cast<size_t>(m_config.num_layers), "cache has a different number of layers than the model");
         const size_t kv_dim = checkedKvDim(static_cast<size_t>(m_config.embed_dim), m_config.num_heads, m_config.num_kv_heads);
-        const size_t batch_size = array.ndim() == 2 ? static_cast<size_t>(array.shape(0)) : 1;
+        const size_t batch_size = rank == 2 ? tokens.shape()[0] : 1;
         requireShape("cache", cache->caches.front().keys, Shape(batch_size, static_cast<size_t>(m_config.seq_len), kv_dim));
         return cache->position.advance(pos, count, [&]() -> const FloatTensor & { return m_layer.forward(tokens, pos, cache->caches); });
     }
@@ -442,11 +471,20 @@ PYBIND11_MODULE(transformers_lite, m) {
     linearClass.def(py::init<int, int>(), py::arg("in_features"), py::arg("out_features"))
         .def_property_readonly("weight", &PyLinear::weight, "A copy of the weight (out_features, in_features).")
         .def("forward", &PyLinear::forward, py::arg("input"));
-    bindLoadStateDict<PyLinear>(linearClass);
+    bindModule<PyLinear>(linearClass);
+
+    py::class_<PyRMSNorm> pyRMSNorm(m, "RMSNorm", "RMS normalization of the last dimension with eps=1e-5.");
+    pyRMSNorm.def(py::init<int>(), py::arg("normalized_shape")).def("forward", &PyRMSNorm::forward, py::arg("input"));
+    bindModule<PyRMSNorm>(pyRMSNorm);
+
+    py::class_<PyEmbedding> pyEmbedding(m, "Embedding", "Lookup table with one vector per token.");
+    pyEmbedding.def(py::init<int, int>(), py::arg("num_embeddings"), py::arg("embedding_dim"))
+        .def("forward", &PyEmbedding::forward, py::arg("input"), "Return the vectors (..., embedding_dim) of integers of any shape.");
+    bindModule<PyEmbedding>(pyEmbedding);
 
     py::class_<PyFeedForward> pyFeedForward(m, "FeedForward");
     pyFeedForward.def(py::init<int, int>(), py::arg("embed_dim"), py::arg("hidden_dim")).def("forward", &PyFeedForward::forward, py::arg("input"));
-    bindLoadStateDict<PyFeedForward>(pyFeedForward);
+    bindModule<PyFeedForward>(pyFeedForward);
 
     py::class_<PyKVCache>(m, "KVCache", "Keys and values of a sequence, or a batch of them, for one MultiheadAttention or TransformerBlock.")
         .def(py::init<int, int, int>(), py::arg("seq_len"), py::arg("kv_dim"), py::arg("batch_size") = 1)
@@ -466,13 +504,13 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def("forward", &PyMultiheadAttention::forward, py::arg("query"), py::arg("key"), py::arg("value"), py::arg("cache"), py::arg("pos"),
              "Causal attention for (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim) starting at position pos. For self-attention, pass the same "
              "tensor three times.");
-    bindLoadStateDict<PyMultiheadAttention>(pyMultiheadAttention);
+    bindModule<PyMultiheadAttention>(pyMultiheadAttention);
 
     py::class_<PyTransformerBlock> pyTransformerBlock(m, "TransformerBlock");
     pyTransformerBlock.def(py::init<int, int, int, int>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads"), py::arg("hidden_dim"))
         .def_property_readonly("kv_dim", &PyTransformerBlock::kvDim, "Key/value width, for creating a KVCache.")
         .def("forward", &PyTransformerBlock::forward, py::arg("input"), py::arg("cache"), py::arg("pos"));
-    bindLoadStateDict<PyTransformerBlock>(pyTransformerBlock);
+    bindModule<PyTransformerBlock>(pyTransformerBlock);
 
     py::class_<TransformerConfig>(m, "TransformerConfig")
         .def(py::init(&makeConfig), py::kw_only(), py::arg("embed_dim"), py::arg("hidden_dim"), py::arg("num_layers"), py::arg("num_heads"),
@@ -491,5 +529,5 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def("make_cache", &PyTransformer::makeCache, py::arg("batch_size") = 1, "Return an empty cache for one sequence or a batch of them.")
         .def("forward", &PyTransformer::forward, py::arg("tokens"), py::arg("pos"), py::arg("cache") = py::none(),
              "Return the logits (..., vocab_size) for an int, (seq,) or (batch, seq) tokens. Without a cache, uses one owned by the model.");
-    bindLoadStateDict<PyTransformer>(pyTransformer);
+    bindModule<PyTransformer>(pyTransformer);
 }

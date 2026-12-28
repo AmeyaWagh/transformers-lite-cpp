@@ -49,11 +49,12 @@ class FeedForward : public Module<Device, T> {
      */
     Tensor &forward(const Tensor &input) {
         // Works in place in w1's output buffer.
-        Tensor &hidden = m_w1.forward(input);
+        Tensor &hidden = m_w1(input);
         hidden = silu(hidden);
-        hidden = hidden * m_w3.forward(input);
-        return m_w2.forward(hidden);
+        hidden = hidden * m_w3(input);
+        return m_w2(hidden);
     }
+    Tensor &operator()(const Tensor &input) { return forward(input); }
 
     /** @brief Transformer model dimension. */
     [[nodiscard]] auto embedDim() const -> size_t { return m_w1.inFeatures(); }

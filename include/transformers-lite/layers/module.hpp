@@ -23,7 +23,8 @@ struct LoadResult {
  *
  * A layer owns its weights and provides two things:
  *   - stateDict(), which returns views of all its weights by name, including those of its sub-layers
- *   - forward(...), whose arguments depend on the layer, so it is not declared here
+ *   - forward(...), whose arguments depend on the layer, so it is not declared here; operator() does the same, so that
+ *     layer(x) works as in PyTorch
  *
  * Layers can be moved but not copied.
  *
