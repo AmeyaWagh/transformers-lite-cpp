@@ -474,3 +474,25 @@ TEST(WeightTypes, MatmulByColumnIsIdenticalToFloatWeights) {
     expectSameAsFloatWeights<bfloat16>();
     expectSameAsFloatWeights<float16>();
 }
+
+template <class W>
+static void expectSameRmsNormAsFloatWeights() {
+    Tensor<CPU, float> input(Shape(3, 17)), rounded(Shape(17));
+    Tensor<CPU, W> weights(Shape(17));
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = std::sin(0.7f * static_cast<float>(i + 1));
+    for (size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = static_cast<W>(1.f + (0.3f * std::cos(1.3f * static_cast<float>(i))));
+        rounded[i] = static_cast<float>(weights[i]);
+    }
+    Tensor<CPU, float> actual, expected;
+    actual = rmsNorm(input, weights);
+    expected = rmsNorm(input, rounded);
+    for (size_t i = 0; i < expected.size(); ++i)
+        ASSERT_EQ(actual[i], expected[i]) << i;
+}
+
+TEST(WeightTypes, RmsNormIsIdenticalToFloatWeights) {
+    expectSameRmsNormAsFloatWeights<bfloat16>();
+    expectSameRmsNormAsFloatWeights<float16>();
+}

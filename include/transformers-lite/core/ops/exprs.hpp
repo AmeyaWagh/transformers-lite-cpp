@@ -2,6 +2,7 @@
 #include <cmath>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 
 #include "../tensor.hpp"
 #include "../types.hpp"
@@ -62,9 +63,20 @@ struct RMSNormExpr {
     [[nodiscard]] Shape outputShape() const { return x.shape(); }
 
     void evalInto(TensorView<T> &out) const {
-        const size_t len = weight.size();
+        if constexpr (std::is_same_v<W, T>) {
+            normalizeRows(out, weight);
+        } else { // convert the weights once instead of for every row
+            Tensor<Device, T> converted(weight.shape());
+            Device::copy(weight.data(), converted.data(), weight.size());
+            normalizeRows(out, converted);
+        }
+    }
+
+ private:
+    void normalizeRows(TensorView<T> &out, const TensorView<T> &scale) const {
+        const size_t len = scale.size();
         for (size_t offset = 0; offset < x.size(); offset += len) {
-            Ops<Device, T>::rmsNorm(out.data() + offset, x.data() + offset, weight.data(), len);
+            Ops<Device, T>::rmsNorm(out.data() + offset, x.data() + offset, scale.data(), len);
         }
     }
 };

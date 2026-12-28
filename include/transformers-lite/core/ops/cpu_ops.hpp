@@ -43,17 +43,10 @@ struct Ops<CPU, T> : CPUKernels<T> {
     }
 
     /** @brief RMS normalization of one row. */
-    template <ConvertsTo<T> W>
-    static void rmsNorm(T *out, const T *src, const W *weight, size_t len) {
+    static void rmsNorm(T *out, const T *src, const T *weight, size_t len) {
         const T mean_square = (Kernels::dot(src, src, len) / static_cast<T>(len)) + static_cast<T>(1e-5);
         Kernels::scale(out, src, static_cast<T>(1) / std::sqrt(mean_square), len);
-        if constexpr (std::is_same_v<W, T>) {
-            Kernels::mul(out, out, weight, len);
-        } else {
-            for (size_t i = 0; i < len; ++i) {
-                out[i] *= static_cast<T>(weight[i]);
-            }
-        }
+        Kernels::mul(out, out, weight, len);
     }
 
     /** @brief SiLU: out[i] = src[i] / (1 + exp(-src[i])), split across threads if there are many elements. */
