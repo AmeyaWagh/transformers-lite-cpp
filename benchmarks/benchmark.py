@@ -6,6 +6,14 @@
 The C++ side is benchmark.cpp, which this script compiles and runs. It times itself, so neither the Python bindings nor
 process startup are included. PyTorch runs in eager mode and is timed from Python, as it is normally used.
 
+MFU (model FLOPs utilization) is the share of the CPU's peak that goes into the FLOPs the model needs:
+
+    MFU = FLOPs needed / (time * peak FLOP/s of these threads)
+
+Both sides use the same FLOP counts (see count_flops) and the same peak, which benchmark.cpp measures with multiply-adds
+that never touch memory. A low MFU can mean slow code, but also that the cores wait for memory: with one token, every
+weight is loaded for just one multiply-add.
+
 Both sides get the same number of threads, but each chooses its own instructions. PyTorch's matrix multiplies use Intel MKL,
 which may not use AVX-512 on AMD CPUs: on a Ryzen 9 7950X, MKL 2026.2 used AVX2, and only 128-bit instructions for a single row.
 """
@@ -136,14 +144,14 @@ def compile_cpp(folder, avx512):
 
 
 def run_cpp(binary, c, threads):
-    """Return the time of each benchmark, the model's weight names in file order, and the file with weights and logits."""
+    """Return the time of each benchmark, the peak FLOP/s, the model's weight names in file order, and the file with weights and logits."""
     dump = binary.with_name("dump.bin")
     sizes = [c.embed_dim, c.hidden_dim, c.num_layers, c.num_heads, c.num_kv_heads, c.vocab_size, c.seq_len, c.prompt]
     env = {**os.environ, "OMP_NUM_THREADS": str(threads)}
     output = subprocess.run([binary, *map(str, sizes), str(c.seconds), dump], env=env, check=True, capture_output=True, text=True).stdout
     lines = [line.split("\t") for line in output.splitlines()]
     times = {name: float(value) for name, value in lines if name != "weight"}
-    return times, [value for name, value in lines if name == "weight"], np.fromfile(dump, dtype=np.float32)
+    return times, times.pop("peak"), [value for name, value in lines if name == "weight"], np.fromfile(dump, dtype=np.float32)
 
 
 def load_weights(model, names, dump):
@@ -189,8 +197,46 @@ def run_pytorch(c, names, dump, threads):
     return {name: measure(call, c.seconds) for name, call in calls.items()}, error
 
 
+def count_flops(c):
+    """FLOPs that each benchmark needs, for those that mostly multiply matrices. A multiply-add is 2 FLOPs.
+
+    As usual for MFU, only matrix products count, not norms, activations, softmax or RoPE. Causal attention only counts the
+    keys that each query may see, even if a library computes more.
+    """
+    head_dim = c.embed_dim // c.num_heads
+
+    def linear(rows, inputs, outputs):
+        return 2 * rows * inputs * outputs
+
+    def attention(pairs):  # pairs of a query and a visible key: one dot product, and one row added to the output
+        return 2 * linear(pairs, head_dim, 1) * c.num_heads
+
+    def feedforward(rows):
+        return 3 * linear(rows, c.embed_dim, c.hidden_dim)
+
+    def transformer(rows, pairs):
+        projections = 2 * linear(rows, c.embed_dim, c.embed_dim) + 2 * linear(rows, c.embed_dim, c.num_kv_heads * head_dim)
+        layer = projections + attention(pairs) + feedforward(rows)
+        return c.num_layers * layer + linear(rows, c.embed_dim, c.vocab_size)
+
+    causal_pairs = c.prompt * (c.prompt + 1) // 2
+    return {
+        "linear, 1 row": linear(1, c.embed_dim, c.hidden_dim),
+        "linear": linear(c.prompt, c.embed_dim, c.hidden_dim),
+        "matmul": linear(c.prompt, c.embed_dim, c.hidden_dim),
+        "scaled_dot_product_attention": attention(causal_pairs),
+        "FeedForward": feedforward(c.prompt),
+        "Transformer, prompt": transformer(c.prompt, causal_pairs),
+        "Transformer, next token": transformer(1, c.prompt + 1),
+    }
+
+
 def format_time(seconds):
     return f"{seconds * 1e3:.2f} ms" if seconds >= 1e-3 else f"{seconds * 1e6:.2f} us"
+
+
+def format_mfu(flops, seconds, peak):
+    return f"{100 * flops / seconds / peak:.1f}%" if flops and peak else "-"
 
 
 def main():
@@ -207,6 +253,7 @@ def main():
     if not 1 < c.prompt < c.seq_len:
         parser.error("--prompt must be between 2 and --seq-len - 1")
 
+    flops = count_flops(c)
     cpuinfo = Path("/proc/cpuinfo")
     avx512 = not c.no_avx512 and cpuinfo.exists() and "avx512f" in cpuinfo.read_text().split()
     with tempfile.TemporaryDirectory() as folder, torch.inference_mode():
@@ -214,14 +261,15 @@ def main():
         print(f"C++:     {command}")
         print(f"PyTorch: {torch.__version__}, eager mode, {torch.backends.cpu.get_cpu_capability()}")
         for threads in c.threads:
-            cpp, names, dump = run_cpp(binary, c, threads)
+            cpp, peak, names, dump = run_cpp(binary, c, threads)
             pytorch, error = run_pytorch(c, names, dump, threads)
-            print(f"\n{threads} thread{'s' if threads > 1 else ''} (logits agree to within {error:.0e})")
-            print(f"{'':30}{'C++':>12}{'PyTorch':>12}   C++ is")
+            print(f"\n{threads} thread{'s' if threads > 1 else ''} (logits agree to within {error:.0e}), peak {f'{peak / 1e9:.0f} GFLOP/s' if peak else 'unknown'}")
+            print(f"{'':30}{'C++':>12}{'PyTorch':>12}   {'C++ is':15}{'C++ MFU':>8}{'PyTorch MFU':>13}")
             for name, ours in cpp.items():
                 ratio = pytorch[name] / ours
                 verdict = f"{ratio:.1f}x faster" if ratio >= 1 else f"{1 / ratio:.1f}x slower"
-                print(f"{name:30}{format_time(ours):>12}{format_time(pytorch[name]):>12}   {verdict}")
+                mfu = [format_mfu(flops.get(name), seconds, peak) for seconds in (ours, pytorch[name])]
+                print(f"{name:30}{format_time(ours):>12}{format_time(pytorch[name]):>12}   {verdict:15}{mfu[0]:>8}{mfu[1]:>13}")
 
 
 if __name__ == "__main__":

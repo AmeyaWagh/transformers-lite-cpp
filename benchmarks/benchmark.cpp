@@ -10,6 +10,10 @@
 
 #include <transformers-lite/layers/transformer.hpp>
 
+#ifdef __x86_64__
+#include <immintrin.h>
+#endif
+
 using namespace transformers_lite;
 using FloatTensor = Tensor<CPU, float>;
 using Clock = std::chrono::steady_clock;
@@ -41,6 +45,69 @@ static void measure(const char *name, const std::function<void()> &call) {
     std::printf("%s\t%.9g\n", name, samples[samples.size() / 2]);
 }
 
+#ifdef __x86_64__
+// Multiply-adds that only use registers, so that nothing but the arithmetic units limits them. There are 12 independent
+// ones because each has to wait for its previous result. They return the FLOPs done; the sum keeps them from being optimized out.
+[[gnu::target("avx512f")]] static double multiplyAddAVX512(size_t iterations, volatile float *sink) {
+    __m512 x[12];
+    std::ranges::fill(x, _mm512_set1_ps(1.0F));
+    const __m512 scale = _mm512_set1_ps(0.999F), offset = _mm512_set1_ps(0.001F);
+    for (size_t i = 0; i < iterations; ++i) {
+#pragma GCC unroll 12
+        for (auto &value : x) {
+            value = _mm512_fmadd_ps(value, scale, offset);
+        }
+    }
+    for (const auto &value : x) {
+        *sink = *sink + _mm512_cvtss_f32(value);
+    }
+    return static_cast<double>(iterations) * 12 * 16 * 2;
+}
+
+[[gnu::target("avx2,fma")]] static double multiplyAddAVX2(size_t iterations, volatile float *sink) {
+    __m256 x[12];
+    std::ranges::fill(x, _mm256_set1_ps(1.0F));
+    const __m256 scale = _mm256_set1_ps(0.999F), offset = _mm256_set1_ps(0.001F);
+    for (size_t i = 0; i < iterations; ++i) {
+#pragma GCC unroll 12
+        for (auto &value : x) {
+            value = _mm256_fmadd_ps(value, scale, offset);
+        }
+    }
+    for (const auto &value : x) {
+        *sink = *sink + _mm256_cvtss_f32(value);
+    }
+    return static_cast<double>(iterations) * 12 * 8 * 2;
+}
+#endif
+
+/** @brief Most FLOP/s that the threads reach together, or 0 if unknown. The best of several runs, since it is a limit. */
+static double peakFlops() {
+    double best = 0;
+#ifdef __x86_64__
+#ifdef __AVX512F__
+    const auto kernel = multiplyAddAVX512;
+#else
+    const auto kernel = multiplyAddAVX2;
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) {
+        return 0;
+    }
+#endif
+    const auto begin = Clock::now();
+    while (std::chrono::duration<double>(Clock::now() - begin).count() < 0.3) {
+        double flops = 0;
+        const auto start = Clock::now();
+#pragma omp parallel reduction(+ : flops)
+        {
+            volatile float sink = 0;
+            flops += kernel(1'000'000, &sink);
+        }
+        best = std::max(best, flops / std::chrono::duration<double>(Clock::now() - start).count());
+    }
+#endif
+    return best;
+}
+
 static void write(std::ofstream &file, const TensorView<float> &t) {
     file.write(reinterpret_cast<const char *>(t.data()), static_cast<std::streamsize>(t.numBytes()));
 }
@@ -58,6 +125,8 @@ int main(int argc, char **argv) {
     const size_t embed_dim = config.embed_dim, hidden_dim = config.hidden_dim;
     const size_t num_heads = config.num_heads, num_kv_heads = config.num_kv_heads, head_dim = embed_dim / num_heads;
     const auto randn = [](const auto &...dims) { return normalTensor<CPU, float>(Shape(dims...)); };
+
+    std::printf("peak\t%.9g\n", peakFlops());
 
     // Ops
     const FloatTensor row = randn(embed_dim), rows = randn(prompt, embed_dim), hidden = randn(prompt, hidden_dim);
