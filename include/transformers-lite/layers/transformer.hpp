@@ -88,9 +88,12 @@ struct TransformerWeights {
  */
 template <class Device, class T>
 class TransformerBlock : public Module<Device, T> {
- public:
-    using value_type = T;
+    using Tensor = transformers_lite::Tensor<Device, T>;
+    using KVCache = transformers_lite::KVCache<Device, T>;
+    using MultiheadAttention = transformers_lite::MultiheadAttention<Device, T>;
+    using FeedForward = transformers_lite::FeedForward<Device, T>;
 
+ public:
     /**
      * @brief Construct a block that owns randomly initialized weights, see Linear. Norm weights start at 1.
      *
@@ -100,13 +103,13 @@ class TransformerBlock : public Module<Device, T> {
      * @param hiddenDim FFN hidden dimension
      */
     TransformerBlock(size_t dim, size_t nHeads, size_t kvHeads, size_t hiddenDim)
-        : m_attention(dim, nHeads, kvHeads), m_feedforward(dim, hiddenDim), m_w_rms_att(fullTensor<Device, value_type>(Shape(dim), 1)),
-          m_w_rms_ffn(fullTensor<Device, value_type>(Shape(dim), 1)) {}
+        : m_attention(dim, nHeads, kvHeads), m_feedforward(dim, hiddenDim), m_w_rms_att(fullTensor<Device, T>(Shape(dim), 1)),
+          m_w_rms_ffn(fullTensor<Device, T>(Shape(dim), 1)) {}
 
     /** @brief Views of all weights by name: "attention.*" (see MultiheadAttention), "feedforward.*", "attention_norm.weight" and
      * "ffn_norm.weight". Valid while this layer exists. */
-    [[nodiscard]] auto stateDict() const -> StateDict<value_type> override {
-        StateDict<value_type> weights;
+    [[nodiscard]] auto stateDict() const -> StateDict<T> override {
+        StateDict<T> weights;
         weights.addLayerWeights("attention", m_attention.stateDict());
         weights.addLayerWeights("feedforward", m_feedforward.stateDict());
         weights["attention_norm.weight"] = m_w_rms_att;
@@ -124,15 +127,14 @@ class TransformerBlock : public Module<Device, T> {
      * @param pos   position of the first entry of x in its sequence
      * @return reference to the layer-owned residual output buffer, same shape as x
      */
-    Tensor<Device, value_type> &forward(const Tensor<Device, value_type> &x, KVCache<Device, value_type> &cache, int pos) {
+    Tensor &forward(const Tensor &x, KVCache &cache, int pos) {
         // attention branch
         m_xh = rmsNorm(x, m_w_rms_att);
         m_x = x + m_attention.forward(m_xh, m_xh, m_xh, cache, pos);
 
         // FFN branch
         m_xh = rmsNorm(m_x, m_w_rms_ffn);
-        auto &ffn = m_feedforward.forward(m_xh);
-        m_x = m_x + ffn;
+        m_x = m_x + m_feedforward.forward(m_xh);
 
         return m_x;
     }
@@ -144,12 +146,12 @@ class TransformerBlock : public Module<Device, T> {
     [[nodiscard]] auto kvDim() const -> size_t { return m_attention.kvDim(); }
 
  private:
-    MultiheadAttention<Device, value_type> m_attention;
-    FeedForward<Device, value_type> m_feedforward;
-    Tensor<Device, value_type> m_w_rms_att; // (dim,)
-    Tensor<Device, value_type> m_w_rms_ffn; // (dim,)
-    Tensor<Device, value_type> m_xh;        // same shape as the input — allocated on first forward call
-    Tensor<Device, value_type> m_x;         // same shape as the input — allocated on first forward call
+    MultiheadAttention m_attention;
+    FeedForward m_feedforward;
+    Tensor m_w_rms_att; // (dim,)
+    Tensor m_w_rms_ffn; // (dim,)
+    Tensor m_xh;        // same shape as the input — allocated on first forward call
+    Tensor m_x;         // same shape as the input — allocated on first forward call
 };
 
 /**
@@ -160,9 +162,13 @@ class TransformerBlock : public Module<Device, T> {
  */
 template <class Device, class T>
 class Transformer : public Module<Device, T> {
+    using Tensor = transformers_lite::Tensor<Device, T>;
+    using KVCache = transformers_lite::KVCache<Device, T>;
+    using Linear = transformers_lite::Linear<Device, T>;
+    using TransformerBlock = transformers_lite::TransformerBlock<Device, T>;
+
  public:
-    using value_type = T;
-    using cache_type = std::vector<KVCache<Device, value_type>>; ///< one KVCache per layer
+    using cache_type = std::vector<KVCache>; ///< one KVCache per layer
 
     /**
      * @brief Construct a model that owns randomly initialized weights.
@@ -172,8 +178,8 @@ class Transformer : public Module<Device, T> {
      * @param config transformer hyperparameters
      */
     explicit Transformer(const TransformerConfig &config)
-        : m_config(config), m_token_embedding(normalTensor<Device, value_type>(Shape(toSize(config.vocab_size), toSize(config.dim)))),
-          m_rms_final(fullTensor<Device, value_type>(Shape(toSize(config.dim)), 1)), m_linear(toSize(config.dim), toSize(config.vocab_size)) {
+        : m_config(config), m_token_embedding(normalTensor<Device, T>(Shape(toSize(config.vocab_size), toSize(config.dim)))),
+          m_rms_final(fullTensor<Device, T>(Shape(toSize(config.dim)), 1)), m_linear(toSize(config.dim), toSize(config.vocab_size)) {
         m_layers.reserve(toSize(config.n_layers));
         for (int l = 0; l < config.n_layers; ++l) {
             m_layers.emplace_back(toSize(config.dim), toSize(config.n_heads), toSize(config.n_kv_heads), toSize(config.hidden_dim));
@@ -186,7 +192,7 @@ class Transformer : public Module<Device, T> {
      * @param config transformer hyperparameters
      * @param stateDict flat map of weight name → tensor view
      */
-    Transformer(const TransformerConfig &config, const StateDict<value_type> &stateDict) : Transformer(config) { this->loadStateDict(stateDict); }
+    Transformer(const TransformerConfig &config, const StateDict<T> &stateDict) : Transformer(config) { this->loadStateDict(stateDict); }
 
     /**
      * @brief Convenience constructor: builds the state dict from a TransformerWeights object.
@@ -194,13 +200,13 @@ class Transformer : public Module<Device, T> {
      * @param config transformer hyperparameters
      * @param weights pre-loaded model weights, which are copied
      */
-    Transformer(const TransformerConfig &config, const TransformerWeights<Device, value_type> &weights)
+    Transformer(const TransformerConfig &config, const TransformerWeights<Device, T> &weights)
         : Transformer(config, weights.stateDict(toSize(config.n_layers))) {}
 
     /** @brief Views of all weights by name: "token_embedding_table.weight", "layers.N.*" (see TransformerBlock), "rms_final.weight" and "output.weight". Valid
      * while this layer exists. */
-    [[nodiscard]] auto stateDict() const -> StateDict<value_type> override {
-        StateDict<value_type> weights;
+    [[nodiscard]] auto stateDict() const -> StateDict<T> override {
+        StateDict<T> weights;
         weights["token_embedding_table.weight"] = m_token_embedding;
         weights["rms_final.weight"] = m_rms_final;
         weights.addLayerWeights("output", m_linear.stateDict());
@@ -234,7 +240,7 @@ class Transformer : public Module<Device, T> {
      * @return reference to the logits, see the overload with caches
      * @throws std::invalid_argument if the batch size changes at pos > 0
      */
-    Tensor<Device, value_type> &forward(const TensorView<int> &tokens, int pos) {
+    Tensor &forward(const TensorView<int> &tokens, int pos) {
         const size_t batch_size = tokens.shape().numDims() == 2 ? tokens.shape()[0] : 1;
         if (m_caches.empty() || m_caches.front().batchSize() != batch_size) {
             if (pos != 0) {
@@ -261,27 +267,12 @@ class Transformer : public Module<Device, T> {
      * @return reference to the logits: the shape of tokens followed by vocab_size
      * @throws std::invalid_argument if the shapes or positions do not fit
      */
-    Tensor<Device, value_type> &forward(const TensorView<int> &tokens, int pos, cache_type &caches) {
-        if (tokens.shape().numDims() > 2 || tokens.size() == 0) {
-            throw std::invalid_argument("Transformer: tokens must be a scalar, (seq,) or (batch, seq), and not empty");
-        }
-        if (caches.size() != m_layers.size()) {
-            throw std::invalid_argument("Transformer: the caches are for a model with another number of layers");
-        }
-
-        const size_t dim = m_token_embedding.shape()[1];
-        const size_t rank = tokens.shape().numDims();
-        const Shape input_shape = rank == 0 ? Shape(dim) : rank == 1 ? Shape(tokens.size(), dim) : Shape(tokens.shape()[0], tokens.shape()[1], dim);
-        if (m_x_in.shape() != input_shape) {
-            m_x_in.reShape(input_shape);
-        }
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            assert(tokens[i] >= 0);
-            Device::copy(m_token_embedding.slice(static_cast<size_t>(tokens[i])).data(), m_x_in.data() + (i * dim), dim);
-        }
+    Tensor &forward(const TensorView<int> &tokens, int pos, cache_type &caches) {
+        checkInputs(tokens, caches);
+        embed(tokens);
 
         // Each block reads its input and returns a ref to its own output buffer.
-        Tensor<Device, value_type> *x = &m_x_in;
+        Tensor *x = &m_x_in;
         for (size_t l = 0; l < m_layers.size(); ++l) {
             x = &m_layers[l].forward(*x, caches[l], pos);
         }
@@ -291,15 +282,39 @@ class Transformer : public Module<Device, T> {
     }
 
     /** @brief Run the model on one token, using a cache owned by this model. Returns logits (vocab_size,). */
-    Tensor<Device, value_type> &forward(int token, int pos) { return forward(TensorView<int>(&token, Shape()), pos); }
+    Tensor &forward(int token, int pos) { return forward(TensorView<int>(&token, Shape()), pos); }
 
     /** @brief Run the model on one token of the sequence held in caches. Returns logits (vocab_size,). */
-    Tensor<Device, value_type> &forward(int token, int pos, cache_type &caches) { return forward(TensorView<int>(&token, Shape()), pos, caches); }
+    Tensor &forward(int token, int pos, cache_type &caches) { return forward(TensorView<int>(&token, Shape()), pos, caches); }
 
     /** @brief Get the transformer configuration. */
     [[nodiscard]] auto getConfig() const -> const TransformerConfig & { return m_config; }
 
  private:
+    /** @brief Look up the embedding of each token, writing m_x_in (..., dim). */
+    void embed(const TensorView<int> &tokens) {
+        const size_t dim = m_token_embedding.shape()[1];
+        const Shape &shape = tokens.shape();
+        const size_t rank = shape.numDims();
+        const Shape embedded = rank == 0 ? Shape(dim) : rank == 1 ? Shape(shape[0], dim) : Shape(shape[0], shape[1], dim);
+        if (m_x_in.shape() != embedded) {
+            m_x_in.reShape(embedded);
+        }
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            assert(tokens[i] >= 0);
+            Device::copy(m_token_embedding.slice(static_cast<size_t>(tokens[i])).data(), m_x_in.data() + (i * dim), dim);
+        }
+    }
+
+    void checkInputs(const TensorView<int> &tokens, const cache_type &caches) const {
+        if (tokens.shape().numDims() > 2 || tokens.size() == 0) {
+            throw std::invalid_argument("Transformer: tokens must be a scalar, (seq,) or (batch, seq), and not empty");
+        }
+        if (caches.size() != m_layers.size()) {
+            throw std::invalid_argument("Transformer: the caches are for a model with another number of layers");
+        }
+    }
+
     static auto toSize(int value) -> size_t {
         if (value <= 0) {
             throw std::invalid_argument("TransformerConfig: all values must be positive, got " + std::to_string(value));
@@ -311,12 +326,12 @@ class Transformer : public Module<Device, T> {
     static auto kvDim(const TransformerConfig &config) -> size_t { return toSize(config.dim) * toSize(config.n_kv_heads) / toSize(config.n_heads); }
 
     TransformerConfig m_config;
-    Tensor<Device, value_type> m_token_embedding; // (vocab_size, dim)
-    Tensor<Device, value_type> m_rms_final;       // (dim,)
-    Linear<Device, value_type> m_linear;
-    Tensor<Device, value_type> m_x_in;   // embeddings of the last tokens, (..., dim)
-    Tensor<Device, value_type> m_x_norm; // final RMSNorm output, (..., dim)
-    std::vector<TransformerBlock<Device, value_type>> m_layers;
+    Tensor m_token_embedding; // (vocab_size, dim)
+    Tensor m_rms_final;       // (dim,)
+    Linear m_linear;
+    Tensor m_x_in;   // embeddings of the last tokens, (..., dim)
+    Tensor m_x_norm; // final RMSNorm output, (..., dim)
+    std::vector<TransformerBlock> m_layers;
     cache_type m_caches; // used by forward() without caches; empty until its first call
 };
 

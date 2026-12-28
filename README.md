@@ -220,7 +220,6 @@ namespace transformers_lite {
 
 template <class Device, typename T>
 struct ClampExpr {
-    using value_type = T;
     TensorView<T> x;
     T low, high;
 

@@ -17,9 +17,9 @@ namespace transformers_lite {
  */
 template <class Device, class T>
 class Linear : public Module<Device, T> {
- public:
-    using value_type = T;
+    using Tensor = transformers_lite::Tensor<Device, T>;
 
+ public:
     /**
      * @brief Construct a layer that owns randomly initialized weights.
      *
@@ -28,13 +28,11 @@ class Linear : public Module<Device, T> {
      * @param inFeatures size of the input
      * @param outFeatures size of the output
      */
-    Linear(size_t inFeatures, size_t outFeatures)
-        : m_weight(
-              uniformTensor<Device, value_type>(Shape(outFeatures, inFeatures), static_cast<value_type>(1) / std::sqrt(static_cast<value_type>(inFeatures)))) {}
+    Linear(size_t inFeatures, size_t outFeatures) : m_weight(uniformTensor<Device, T>(Shape(outFeatures, inFeatures), T(1) / std::sqrt(T(inFeatures)))) {}
 
     /** @brief Views of all weights by name: "weight", (out_features, in_features). Valid while this layer exists. */
-    [[nodiscard]] auto stateDict() const -> StateDict<value_type> override {
-        StateDict<value_type> weights;
+    [[nodiscard]] auto stateDict() const -> StateDict<T> override {
+        StateDict<T> weights;
         weights["weight"] = m_weight;
         return weights;
     }
@@ -47,13 +45,13 @@ class Linear : public Module<Device, T> {
      * @param x input tensor (..., in_features)
      * @return reference to the layer-owned output buffer (..., out_features)
      */
-    Tensor<Device, value_type> &forward(const Tensor<Device, value_type> &x) {
+    Tensor &forward(const Tensor &x) {
         m_out = matmul(x, m_weight);
         return m_out;
     }
 
     /** @brief Weight matrix (out_features, in_features). */
-    [[nodiscard]] auto weight() const -> const Tensor<Device, value_type> & { return m_weight; }
+    [[nodiscard]] auto weight() const -> const Tensor & { return m_weight; }
 
     /** @brief Input dimension (number of columns in the weight matrix). */
     [[nodiscard]] auto inDim() const -> size_t { return m_weight.shape()[1]; }
@@ -62,8 +60,8 @@ class Linear : public Module<Device, T> {
     [[nodiscard]] auto outDim() const -> size_t { return m_weight.shape()[0]; }
 
  private:
-    Tensor<Device, value_type> m_weight; // (out_features, in_features)
-    Tensor<Device, value_type> m_out;    // (..., out_features) — allocated on first forward call
+    Tensor m_weight; // (out_features, in_features)
+    Tensor m_out;    // (..., out_features) — allocated on first forward call
 };
 
 } // namespace transformers_lite

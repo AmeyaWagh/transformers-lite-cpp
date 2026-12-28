@@ -15,7 +15,6 @@ inline auto rowSize(const Shape &shape) -> size_t {
 
 template <class Device, typename T>
 struct MatMulExpr {
-    using value_type = T;
     TensorView<T> x; // input  (..., n)
     TensorView<T> w; // weight (m, n)
 
@@ -31,7 +30,6 @@ struct MatMulExpr {
 
 template <class Device, typename T>
 struct RMSNormExpr {
-    using value_type = T;
     TensorView<T> x;      // (..., n)
     TensorView<T> weight; // (n,)
 
@@ -45,57 +43,23 @@ struct RMSNormExpr {
     }
 };
 
-// ── Primitive element-wise expression types ───────────────────────────────────
+// ── ElementwiseExpr ───────────────────────────────────────────────────────────
 
-template <class Device, typename T>
-struct ElemwiseAddExpr {
-    using value_type = T;
+/** @brief a and b combined element by element. Kernel is the function that does it, e.g. Ops<Device, T>::add. */
+template <class Device, typename T, auto Kernel>
+struct ElementwiseExpr {
     TensorView<T> a;
     TensorView<T> b;
 
     [[nodiscard]] Shape outputShape() const { return a.shape(); }
 
-    void evalInto(TensorView<T> &out) const { Ops<Device, T>::add(out.data(), a.data(), b.data(), a.size()); }
-};
-
-template <class Device, typename T>
-struct ElemwiseSubExpr {
-    using value_type = T;
-    TensorView<T> a;
-    TensorView<T> b;
-
-    [[nodiscard]] Shape outputShape() const { return a.shape(); }
-
-    void evalInto(TensorView<T> &out) const { Ops<Device, T>::sub(out.data(), a.data(), b.data(), a.size()); }
-};
-
-template <class Device, typename T>
-struct ElemwiseMulExpr {
-    using value_type = T;
-    TensorView<T> a;
-    TensorView<T> b;
-
-    [[nodiscard]] Shape outputShape() const { return a.shape(); }
-
-    void evalInto(TensorView<T> &out) const { Ops<Device, T>::mul(out.data(), a.data(), b.data(), a.size()); }
-};
-
-template <class Device, typename T>
-struct ElemwiseDivExpr {
-    using value_type = T;
-    TensorView<T> a;
-    TensorView<T> b;
-
-    [[nodiscard]] Shape outputShape() const { return a.shape(); }
-
-    void evalInto(TensorView<T> &out) const { Ops<Device, T>::div(out.data(), a.data(), b.data(), a.size()); }
+    void evalInto(TensorView<T> &out) const { Kernel(out.data(), a.data(), b.data(), a.size()); }
 };
 
 // ── SiluExpr ──────────────────────────────────────────────────────────────────
 
 template <class Device, typename T>
 struct SiluExpr {
-    using value_type = T;
     TensorView<T> x;
 
     [[nodiscard]] Shape outputShape() const { return x.shape(); }
@@ -107,7 +71,6 @@ struct SiluExpr {
 
 template <class Device, typename T>
 struct RopeExpr {
-    using value_type = T;
     TensorView<T> q;         // (..., seq, dim) or (dim,)
     mutable TensorView<T> k; // (..., seq, kv_dim) or (kv_dim,), rotated in-place as a side effect
     int pos;                 // position of the first entry of each sequence
@@ -139,7 +102,6 @@ struct RopeExpr {
 
 template <class Device, typename T>
 struct ScaledDotProductAttentionExpr {
-    using value_type = T;
     TensorView<T> query;           // ([batch,] n_heads, n_queries, head_size)
     TensorView<T> key;             // ([batch,] kv_heads, n_keys, head_size)
     TensorView<T> value;           // ([batch,] kv_heads, n_keys, head_size)
@@ -243,25 +205,25 @@ template <class Device, typename T>
 // ── Operator overloads ────────────────────────────────────────────────────────
 
 template <class Device, typename T>
-[[nodiscard]] auto operator+(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElemwiseAddExpr<Device, T> {
+[[nodiscard]] auto operator+(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElementwiseExpr<Device, T, Ops<Device, T>::add> {
     requireContiguous("elementwise op", lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
 
 template <class Device, typename T>
-[[nodiscard]] auto operator-(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElemwiseSubExpr<Device, T> {
+[[nodiscard]] auto operator-(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElementwiseExpr<Device, T, Ops<Device, T>::sub> {
     requireContiguous("elementwise op", lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
 
 template <class Device, typename T>
-[[nodiscard]] auto operator*(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElemwiseMulExpr<Device, T> {
+[[nodiscard]] auto operator*(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElementwiseExpr<Device, T, Ops<Device, T>::mul> {
     requireContiguous("elementwise op", lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
 
 template <class Device, typename T>
-[[nodiscard]] auto operator/(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElemwiseDivExpr<Device, T> {
+[[nodiscard]] auto operator/(const Tensor<Device, T> &lhs, const Tensor<Device, T> &rhs) -> ElementwiseExpr<Device, T, Ops<Device, T>::div> {
     requireContiguous("elementwise op", lhs, rhs);
     return {TensorView<T>{lhs}, TensorView<T>{rhs}};
 }
