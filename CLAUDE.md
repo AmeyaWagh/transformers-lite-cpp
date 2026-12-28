@@ -40,8 +40,8 @@ This is a **header-only C++20 library** (`namespace transformers_lite`) for tran
 
 | Header | Purpose |
 |---|---|
-| `memory.hpp` | `Memory<COMPUTE, T>` — owns a heap buffer; `CPU<T>`, `CUDA<T>`, `AVX512<T>` backend tags |
-| `tensor.hpp` | `Shape` (row-major strides, slice/offset), `TensorView<T>` (non-owning), `Tensor<COMPUTE,T>` (owns `Memory`) |
+| `memory.hpp` | `Memory<Device, T>` — owns a heap buffer, allocated by a backend such as `CPU` |
+| `tensor.hpp` | `Shape` (row-major strides, slice/offset), `TensorView<T>` (non-owning), `Tensor<Device,T>` (owns `Memory`) |
 | `ops.hpp` | Free functions operating on `TensorView<T>`: `matmul`, `rmsNorm`, `softmax`, `silu_inpl`, `add`, `hadamard_prod`, `dot_prod`, `argmax`, `setZero` |
 | `transformer.hpp` | `MultiheadAttention`, `FeedForward`, `TransformerBlock`, `Linear`, `Transformer`; `TransformerConfig` and `TransformerWeights` structs |
 | `kv_cache.hpp` | `KVCache` — one sequence's keys and values for one attention layer |
@@ -50,13 +50,14 @@ This is a **header-only C++20 library** (`namespace transformers_lite`) for tran
 
 ### Key design patterns
 
-- **`Tensor<COMPUTE, T>` vs `TensorView<T>`**: `Tensor` owns memory (via `Memory<COMPUTE,T>`); `TensorView` is a non-owning pointer+shape pair. Ops take `TensorView&` so they work on slices of larger tensors without copies.
-- **Backend template parameter**: `COMPUTE` is a template-template parameter (`CPU`, `CUDA`, `AVX512`). Only `CPU` is implemented. All ops are currently CPU-only.
+- **`Tensor<Device, T>` vs `TensorView<T>`**: `Tensor` owns memory (via `Memory<Device,T>`); `TensorView` is a non-owning pointer+shape pair. Ops take `TensorView&` so they work on slices of larger tensors without copies.
+- **Backend template parameter**: `Device` is an ordinary struct such as `CPU`, with an `Allocator<T>` and `fill`, `copy` and `get` functions. Only `CPU` is implemented; AVX-512 is chosen inside its ops at compile time. All ops are currently CPU-only.
 - **`Shape` and strides**: Dimensions and strides are stored inline (at most `Shape::kMaxDims` = 8), so copying a `Shape` never allocates. `shape(i, j)` returns the memory offset of an element; `shape.slice(i)` and `shape.offset(i)` give the shape and element offset of a sub-tensor. `==` compares dimensions only.
 - **Strided views**: `transpose`, `narrow` and `slice` return views that may not be contiguous. Kernels read raw pointers and ignore strides, so every op must call `requireContiguous` on its inputs. The exception is `scaledDotProductAttention`, which follows strides and only needs contiguous rows (last dimension). `operator()` and `operator[]` follow strides. Copying a `Tensor`, or calling `contiguous()`, gives a packed copy.
 - **KV cache**: Layers hold no sequence state. The caller owns a `KVCache` (`keys` and `values`, each `(batch, seq_len, kv_dim)`) and passes it to `MultiheadAttention::forward(query, key, value, cache, pos)` and `TransformerBlock::forward`, so one set of weights can serve several sequences. `Transformer::makeCache(batchSize = 1)` returns one per layer; `Transformer::forward(tokens, pos)` uses a cache owned by the model. Layers still reuse working buffers, so an instance is not thread-safe. Cached keys already have RoPE applied. A single sequence is computed directly in the cache; a batch is computed in a buffer and then copied in.
 - **Leading dimensions**: Ops and layers work on the last dimension and treat the ones before it as rows, so `(dim,)`, `(seq, dim)` and `(batch, seq, dim)` all work. `pos` is the position of the first entry along `seq`. Output buffers are resized when the input shape changes, which only allocates if they grow.
-- **Creating layers**: Constructors take sizes and own randomly initialized weights. `LayerBase::loadStateDict(stateDict, weightMapping = {}, strict = true)` copies weights in, like PyTorch's `load_state_dict`. It is written once, on top of each layer's `stateDict()`, which returns views of its weights and adds sub-layers with `addLayerWeights(prefix, ...)`. A new layer only needs to provide `stateDict()`. The mapping goes from the layer's name to the name in the state dict.
+- **Readable templates**: Layers should read like PyTorch code. At the top of a class, name the types it uses once (`using Tensor = transformers_lite::Tensor<Device, T>;`) and use the short names below. Keep `forward` to the main steps and move checks, buffer handling and cache updates into named private functions. See `attention.hpp`.
+- **Creating layers**: Constructors take sizes and own randomly initialized weights. `Module::loadStateDict(stateDict, weightMapping = {}, strict = true)` copies weights in, like PyTorch's `load_state_dict`. It is written once, on top of each layer's `stateDict()`, which returns views of its weights and adds sub-layers with `addLayerWeights(prefix, ...)`. A new layer derives from `Module<Device, T>` and overrides `stateDict()`. The mapping goes from the layer's name to the name in the state dict.
 - **`TransformerBlock` forward**: RMSNorm → MultiheadAttention (includes the output projection) → residual add → RMSNorm → FFN (SwiGLU: `silu(w1(x)) * w3(x)`) → residual add.
 - **`Transformer::forward`**: Takes one token, `(seq,)` or `(batch, seq)`; looks up token embeddings, copies to device tensor, runs all `TransformerBlock` layers, applies final RMSNorm, runs `Linear` classifier, copies logits back to CPU.
 - OpenMP `#pragma omp parallel for` is used in `matmulCPU` and the multi-head attention loop; silently ignored without OpenMP support.

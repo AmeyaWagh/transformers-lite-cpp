@@ -20,15 +20,17 @@ inline void manualSeed(uint64_t seed) {
 }
 
 /** @brief Tensor filled with one value. */
-template <template <class> class COMPUTE, std::floating_point T> [[nodiscard]] auto fullTensor(const Shape &shape, T value) -> Tensor<COMPUTE, T> {
-    Tensor<COMPUTE, T> result(shape);
-    COMPUTE<T>::fill(result.data(), result.size(), value);
+template <class Device, std::floating_point T>
+[[nodiscard]] auto fullTensor(const Shape &shape, T value) -> Tensor<Device, T> {
+    Tensor<Device, T> result(shape);
+    Device::fill(result.data(), result.size(), value);
     return result;
 }
 
 /** @brief Tensor with entries drawn uniformly from [-bound, bound). */
-template <template <class> class COMPUTE, std::floating_point T> [[nodiscard]] auto uniformTensor(const Shape &shape, T bound) -> Tensor<COMPUTE, T> {
-    Tensor<COMPUTE, T> result(shape);
+template <class Device, std::floating_point T>
+[[nodiscard]] auto uniformTensor(const Shape &shape, T bound) -> Tensor<Device, T> {
+    Tensor<Device, T> result(shape);
     std::uniform_real_distribution<T> distribution(-bound, bound);
     for (size_t i = 0; i < result.size(); ++i) {
         result[i] = distribution(defaultGenerator());
@@ -37,8 +39,9 @@ template <template <class> class COMPUTE, std::floating_point T> [[nodiscard]] a
 }
 
 /** @brief Tensor with entries drawn from the standard normal distribution. */
-template <template <class> class COMPUTE, std::floating_point T> [[nodiscard]] auto normalTensor(const Shape &shape) -> Tensor<COMPUTE, T> {
-    Tensor<COMPUTE, T> result(shape);
+template <class Device, std::floating_point T>
+[[nodiscard]] auto normalTensor(const Shape &shape) -> Tensor<Device, T> {
+    Tensor<Device, T> result(shape);
     std::normal_distribution<T> distribution;
     for (size_t i = 0; i < result.size(); ++i) {
         result[i] = distribution(defaultGenerator());

@@ -202,7 +202,7 @@ Sequences in a batch advance together, so their prompts must have the same lengt
 
 Most custom ops only require a new **expression struct** — no changes to the library internals.
 
-An expression must satisfy the `TensorExpr<E, COMPUTE, T>` concept:
+An expression must satisfy the `TensorExpr<E, Device, T>` concept:
 
 | Method | Description |
 |---|---|
@@ -218,7 +218,7 @@ An expression must satisfy the `TensorExpr<E, COMPUTE, T>` concept:
 
 namespace transformers_lite {
 
-template <template <class> class COMPUTE, typename T>
+template <class Device, typename T>
 struct ClampExpr {
     using value_type = T;
     TensorView<T> x;
@@ -232,8 +232,8 @@ struct ClampExpr {
     }
 };
 
-template <template <class> class COMPUTE, typename T>
-auto clamp(const Tensor<COMPUTE, T>& x, T low, T high) -> ClampExpr<COMPUTE, T> {
+template <class Device, typename T>
+auto clamp(const Tensor<Device, T>& x, T low, T high) -> ClampExpr<Device, T> {
     return {TensorView<T>{x}, low, high};
 }
 
@@ -253,8 +253,8 @@ y = clamp(x, 0.f, 1.f); // y == [0, 0.5, 1, 1]
 
 ### When you also need a new backend kernel
 
-If the op is compute-intensive and needs an AVX-512 (or future CUDA) fast path, add the dispatch inside `evalInto` using the existing `Ops<COMPUTE, T>` pattern:
+If the op is compute-intensive and needs an AVX-512 (or future CUDA) fast path, add the dispatch inside `evalInto` using the existing `Ops<Device, T>` pattern:
 
 1. Add the method to `Ops<CPU, T>` in `include/transformers-lite/core/ops/cpu_ops.hpp`.
 2. Add an AVX-512 implementation in `include/transformers-lite/core/ops/avx512_ops.hpp` under `#ifdef __AVX512F__`, then dispatch with `if constexpr` inside the `Ops<CPU, T>` method.
-3. Call `Ops<COMPUTE, T>::yourMethod(...)` from `evalInto`.
+3. Call `Ops<Device, T>::yourMethod(...)` from `evalInto`.

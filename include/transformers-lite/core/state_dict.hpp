@@ -20,7 +20,8 @@ using WeightMapping = std::map<std::string, std::string>;
  *
  * @tparam T element type of the stored TensorViews
  */
-template <typename T> class StateDict {
+template <typename T>
+class StateDict {
  public:
     using map_type = std::unordered_map<std::string, TensorView<T>>;
 

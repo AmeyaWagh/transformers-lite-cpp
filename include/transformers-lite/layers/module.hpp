@@ -1,7 +1,5 @@
 #pragma once
 #include <algorithm>
-#include <concepts>
-#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -21,31 +19,29 @@ struct LoadResult {
 };
 
 /**
- * @brief CRTP base for all layer types.
+ * @brief Base class of all layers, like torch.nn.Module.
  *
- * Provides the three standard type aliases (value_type, compute, ptr) that
- * every layer must expose, and loadStateDict(). Derived must provide
- * stateDict() const, returning views of all its weights by name, including
- * those of its sub-layers. Copy is deleted — layers own their weights
- * and should not be silently shallow-copied. Move is defaulted so layers can
- * be stored in containers via std::move.
+ * A layer owns its weights and provides two things:
+ *   - stateDict(), which returns views of all its weights by name, including those of its sub-layers
+ *   - forward(...), whose arguments depend on the layer, so it is not declared here
  *
- * @tparam COMPUTE compute backend (e.g. CPU, CUDA, AVX512)
- * @tparam T       element type (e.g. float)
- * @tparam Derived the concrete layer class (CRTP parameter)
+ * Layers can be moved but not copied.
+ *
+ * @tparam Device where to store and compute, e.g. CPU
+ * @tparam T element type, e.g. float
  */
-template <template <class> class COMPUTE, class T, typename Derived> class LayerBase {
+template <class Device, class T>
+class Module {
  public:
-    using value_type = T;
-    using compute = COMPUTE<T>;
-    using ptr = std::unique_ptr<Derived>;
+    Module() = default;
+    virtual ~Module() = default;
+    Module(Module &&) noexcept = default;
+    Module &operator=(Module &&) noexcept = default;
+    Module(const Module &) = delete;
+    Module &operator=(const Module &) = delete;
 
-    LayerBase() = default;
-    LayerBase(LayerBase &&) noexcept = default;
-    LayerBase &operator=(LayerBase &&) noexcept = default;
-
-    LayerBase(const LayerBase &) = delete;
-    LayerBase &operator=(const LayerBase &) = delete;
+    /** @brief Views of all weights by name. Valid while this layer exists. */
+    [[nodiscard]] virtual auto stateDict() const -> StateDict<T> = 0;
 
     /**
      * @brief Copy weights into this layer and its sub-layers, like torch.nn.Module.load_state_dict.
@@ -61,7 +57,7 @@ template <template <class> class COMPUTE, class T, typename Derived> class Layer
      * @throws std::invalid_argument if strict and names do not match, if a shape differs, or if weightMapping has a name this layer lacks
      */
     auto loadStateDict(const StateDict<T> &stateDict, const WeightMapping &weightMapping = {}, bool strict = true) -> LoadResult {
-        const StateDict<T> own = static_cast<const Derived &>(*this).stateDict();
+        const StateDict<T> own = this->stateDict();
         for (const auto &[name, source] : weightMapping) {
             if (!own.contains(name)) {
                 throw std::invalid_argument("loadStateDict: weightMapping has '" + name + "', which is not a weight of this layer");
@@ -104,7 +100,7 @@ template <template <class> class COMPUTE, class T, typename Derived> class Layer
                 continue;
             }
             if (from.isContiguous()) {
-                COMPUTE<T>::copy(from.data(), to.data(), to.size());
+                Device::copy(from.data(), to.data(), to.size());
             } else {
                 for (size_t i = 0; i < to.size(); ++i) {
                     to[i] = from[i];
@@ -114,9 +110,6 @@ template <template <class> class COMPUTE, class T, typename Derived> class Layer
         return result;
     }
 
- protected:
-    ~LayerBase() = default; // non-virtual: never deleted through a base pointer
-
  private:
     static auto join(const std::vector<std::string> &names) -> std::string {
         std::string result;
@@ -125,30 +118,6 @@ template <template <class> class COMPUTE, class T, typename Derived> class Layer
         }
         return result;
     }
-};
-
-// ── Concepts ──────────────────────────────────────────────────────────────────
-
-/**
- * @brief Satisfied by any type that exposes the standard layer type aliases.
- */
-template <typename L>
-concept AnyLayer = requires {
-    typename L::value_type;
-    typename L::compute;
-    typename L::ptr;
-};
-
-/**
- * @brief Satisfied when L::forward is callable with the given argument types.
- *
- * Usage examples:
- *   LayerWith<Linear<CPU,float>, const Tensor<CPU,float>&, Tensor<CPU,float>&>
- *   LayerWith<TransformerBlock<CPU,float>, Tensor<CPU,float>&, KVCache<CPU,float>&, int>
- */
-template <typename L, typename... Args>
-concept LayerWith = AnyLayer<L> && requires(L &l, Args... args) {
-    { l.forward(args...) } -> std::same_as<void>;
 };
 
 } // namespace transformers_lite
