@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(transformers-lite
-    VERSION 0.1.0
+    VERSION 0.2.0
     LANGUAGES CXX
     DESCRIPTION "Transformer inference in C++"
 )

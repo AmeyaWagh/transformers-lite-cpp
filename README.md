@@ -6,6 +6,8 @@ Transformer inference in C++. A header-only library providing tensor operations 
 
 The library has **zero external dependencies** — it relies only on the C++ standard library. OpenMP `#pragma` directives are used in a few hot loops for optional parallelism but are silently ignored by compilers without OpenMP support.
 
+See the [changelog](Changelog.md) for what changed in each version.
+
 ## Requirements
 
 - CMake 3.16+

@@ -1,0 +1,52 @@
+# Changelog
+
+The version number is set in `CMakeLists.txt`, and the Python package uses the same one. Until 1.0.0, a new minor version (0.x.0) can contain breaking changes.
+
+## 0.2.0 (unreleased)
+
+Refactors the layers to look and behave more like PyTorch's ([#5](https://github.com/AmeyaWagh/transformers-lite-cpp/pull/5)).
+
+### Breaking changes
+
+- **`matmul(x, weight)` is now `linear(x, weight)`.** `matmul(input, other)` is a true matrix multiply, like `torch.matmul`. An old call with a square weight still runs but gives different numbers.
+- **Arguments have PyTorch's names:** `dim` is now `embed_dim`, `n_heads` is `num_heads`, `n_kv_heads` is `num_kv_heads`, `n_layers` is `num_layers` and `head_size` is `head_dim`, including in `TransformerConfig`. In C++, `dim()`, `inDim()` and `outDim()` are now `embedDim()`, `inFeatures()` and `outFeatures()`.
+- `Attention` is now `MultiheadAttention`. Its `forward(query, key, value, cache, pos)` includes the output projection.
+- `MultiheadAttention` and `TransformerBlock` take a `KVCache` from the caller instead of storing the sequence themselves.
+- Layer constructors take sizes instead of weights. Load weights with `loadStateDict`, which copies them. `initializeLayer` is gone.
+- `scaledDotProductAttention` takes `(heads, seq, head_dim)` tensors, as in PyTorch. The signatures with `pos` and explicit sizes are gone, and so are `scaledDotProductAttentionAVX512` and `matmulAVX512`.
+- `TransformerWeights` and the `Transformer` constructor that took it are gone. Pass a `StateDict` instead.
+- `+`, `-`, `*` and `/` need equal shapes, not only the same number of elements.
+- Tensors have at most 8 dimensions, and `Shape::getNamesVec()` is gone.
+- Backends such as `CPU` are plain structs: `CPU<T>::copy(...)` is now `CPU::copy(...)`.
+- `layers/layer.hpp` is now `layers/module.hpp`. The `AnyLayer` and `LayerWith` concepts and the layers' `compute`, `ptr` and `value_type` aliases are gone.
+
+### Added
+
+- Layers and most ops accept sequences and batches: `(embed_dim,)`, `(seq, embed_dim)` or `(batch, seq, embed_dim)`. A whole prompt gives the same logits as one token at a time, but faster.
+- `KVCache` and `Transformer::makeCache()`, so one model can serve several sequences.
+- `loadStateDict` with name mapping and a non-strict mode, like PyTorch's `load_state_dict`.
+- Random weight initialization with PyTorch's distributions, and `manualSeed`.
+- `RMSNorm` and `Embedding` layers.
+- `layer(x)` as a short form of `layer.forward(x)`.
+- `transpose`, `narrow` and `contiguous` on tensors.
+- README sections on coming from PyTorch, AVX-512, and adding your own op and layer.
+
+### Changed
+
+- With AVX-512, `silu` is vectorized and `softmax` fully so. `rope` is faster in all builds.
+- `TransformerBlock` and `TransformerConfig` have their own headers. `transformer.hpp` still includes all layers.
+
+### Fixed
+
+- `+`, `-`, `*` and `/` on tensors of different sizes read past the end of the smaller one in C++. They now throw `std::invalid_argument`.
+- In C++, a token outside the vocabulary now throws `std::out_of_range`. Only negative tokens were checked before, by an `assert`.
+
+## 0.1.0
+
+The first version, without a tagged release. Covers everything up to [#4](https://github.com/AmeyaWagh/transformers-lite-cpp/pull/4), merged on 2026-12-27.
+
+- Header-only C++20 library without dependencies: `Tensor` and `TensorView`, ops as expression templates, and optional AVX-512 kernels.
+- `Linear`, `FeedForward`, `Attention`, `TransformerBlock` and `Transformer` layers, with RoPE, a key/value cache and grouped-query attention.
+- State dicts for loading weights.
+- Optional Python bindings, tested against PyTorch.
+- CI with GCC and Clang.
