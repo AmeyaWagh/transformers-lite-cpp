@@ -72,6 +72,24 @@ inline void scaleAVX512(float *out, const float *src, float scalar, size_t len) 
     }
 }
 
+/** @brief Sum of the 16 floats of a vector. */
+inline float sumAVX512(__m512 x) {
+    x = _mm512_add_ps(x, _mm512_permute_ps(x, 0b01'00'11'10)); // in each group of 4 floats: 0 + 2 and 1 + 3
+    x = _mm512_add_ps(x, _mm512_permute_ps(x, 0b10'11'00'01)); // then both of these
+    const __m256 half = _mm256_add_ps(_mm512_castps512_ps256(x), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(x), 1)));
+    return _mm_cvtss_f32(_mm_add_ss(_mm256_castps256_ps128(half), _mm256_extractf128_ps(half, 1)));
+}
+
+/** @brief The sums of the 16 floats of each of four vectors, added in the same order as in sumAVX512. */
+inline __m128 sumEachAVX512(__m512 a, __m512 b, __m512 c, __m512 d) {
+    // Interleave a with c and b with d, then both results, so that each step adds up vectors that hold sums of all four.
+    const __m512 ac = _mm512_add_ps(_mm512_unpacklo_ps(a, c), _mm512_unpackhi_ps(a, c));
+    const __m512 bd = _mm512_add_ps(_mm512_unpacklo_ps(b, d), _mm512_unpackhi_ps(b, d));
+    const __m512 abcd = _mm512_add_ps(_mm512_unpacklo_ps(ac, bd), _mm512_unpackhi_ps(ac, bd));
+    const __m256 half = _mm256_add_ps(_mm512_castps512_ps256(abcd), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(abcd), 1)));
+    return _mm_add_ps(_mm256_castps256_ps128(half), _mm256_extractf128_ps(half, 1));
+}
+
 /** @brief Dot product of two float arrays using AVX-512. */
 inline float dotAVX512(const float *lhs, const float *rhs, size_t len) {
     __m512 sum = _mm512_setzero_ps();
@@ -83,7 +101,7 @@ inline float dotAVX512(const float *lhs, const float *rhs, size_t len) {
         const __mmask16 mask = firstAVX512(len - i);
         sum = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(mask, lhs + i), _mm512_maskz_loadu_ps(mask, rhs + i), sum);
     }
-    return _mm512_reduce_add_ps(sum);
+    return sumAVX512(sum);
 }
 
 /**
@@ -101,9 +119,12 @@ inline float dotAVX512(const float *lhs, const float *rhs, size_t len) {
 template <size_t Rows, size_t Cols>
 inline void dotBlockAVX512(float *out, size_t outStride, const float *input, const float *other, size_t inner, bool prefetchNext) {
     __m512 sums[Rows][Cols];
-    for (auto &row : sums) {
-        for (auto &sum : row) {
-            sum = _mm512_setzero_ps();
+    // Unrolling every loop over the sums lets GCC keep them in registers.
+#pragma GCC unroll 8
+    for (size_t r = 0; r < Rows; ++r) {
+#pragma GCC unroll 8
+        for (size_t c = 0; c < Cols; ++c) {
+            sums[r][c] = _mm512_setzero_ps();
         }
     }
 
@@ -138,9 +159,15 @@ inline void dotBlockAVX512(float *out, size_t outStride, const float *input, con
         addProducts([i, mask](const float *start) { return _mm512_maskz_loadu_ps(mask, start + i); });
     }
 
+#pragma GCC unroll 8
     for (size_t r = 0; r < Rows; ++r) {
-        for (size_t c = 0; c < Cols; ++c) {
-            out[(r * outStride) + c] = _mm512_reduce_add_ps(sums[r][c]);
+        float *out_row = out + (r * outStride);
+        if constexpr (Cols == 4) {
+            _mm_storeu_ps(out_row, sumEachAVX512(sums[r][0], sums[r][1], sums[r][2], sums[r][3]));
+        } else {
+            for (size_t c = 0; c < Cols; ++c) {
+                out_row[c] = sumAVX512(sums[r][c]);
+            }
         }
     }
 }
@@ -257,21 +284,11 @@ inline void addScaledAVX512(float *out, const float *src, float scalar, size_t l
     }
 }
 
-/** @brief The sums of the 16 floats of each of four vectors. */
-inline __m128 sumEachAVX512(__m512 a, __m512 b, __m512 c, __m512 d) {
-    // Interleave a with c and b with d, then both results, so that each step adds up vectors that hold sums of all four.
-    const __m512 ac = _mm512_add_ps(_mm512_unpacklo_ps(a, c), _mm512_unpackhi_ps(a, c));
-    const __m512 bd = _mm512_add_ps(_mm512_unpacklo_ps(b, d), _mm512_unpackhi_ps(b, d));
-    const __m512 abcd = _mm512_add_ps(_mm512_unpacklo_ps(ac, bd), _mm512_unpackhi_ps(ac, bd));
-    const __m256 half = _mm256_add_ps(_mm512_castps512_ps256(abcd), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(abcd), 1)));
-    return _mm_add_ps(_mm256_castps256_ps128(half), _mm256_extractf128_ps(half, 1));
-}
-
 /**
  * @brief Dot products of one vector with each of count rows, which are stride apart: out[r] = dot(rows + r * stride, vec).
  *
  * Takes 4 rows at a time. That is faster mostly because the sums of short rows, such as the keys of one attention head, are
- * added up together at the end. The results can differ from dotAVX512 in the last digits.
+ * added up together at the end.
  */
 inline void dotEachAVX512(float *out, const float *vec, const float *rows, size_t stride, size_t len, size_t count) {
     size_t r = 0;

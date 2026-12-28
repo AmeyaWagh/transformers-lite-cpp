@@ -176,6 +176,21 @@ TEST(MatmulByColumnAVX512, IsIdenticalToSingleDotProducts) {
     }
 }
 
+TEST(DotEachAVX512, IsIdenticalToSingleDotProducts) {
+    using O = Ops<CPU, float>;
+    const size_t count = 9;
+    for (const size_t len : {1, 7, 8, 9, 15, 16, 17, 48, 65}) {
+        std::vector<float> rows(count * len), vec(len), dots(count);
+        for (size_t i = 0; i < rows.size(); ++i)
+            rows[i] = std::sin(0.7f * static_cast<float>(i));
+        for (size_t i = 0; i < len; ++i)
+            vec[i] = std::cos(1.3f * static_cast<float>(i));
+        O::dotEach(dots.data(), vec.data(), rows.data(), len, len, count);
+        for (size_t r = 0; r < count; ++r)
+            EXPECT_EQ(dots[r], O::dot(rows.data() + (r * len), vec.data(), len)) << "len " << len << ", row " << r;
+    }
+}
+
 // ── attention ─────────────────────────────────────────────────────────────────────
 
 TEST(ScaledDotProductAttentionAVX512, ZeroQKGivesUniformAttentionOverV) {

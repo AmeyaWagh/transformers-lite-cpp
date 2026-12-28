@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <gtest/gtest.h>
 
 #include <transformers-lite/core/tensor.hpp>
@@ -51,4 +52,13 @@ TEST(MemoryLifecycle, CopyConstructFromEmpty) {
     Tensor<CPU, float> a;
     Tensor<CPU, float> b(a);
     (void)b;
+}
+
+TEST(MemoryLifecycle, StartsAtACacheLine) {
+    for (const size_t size : {1, 3, 100, 5000}) {
+        const Memory<CPU, float> floats(size);
+        const Memory<CPU, double> doubles(size);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(floats.data()) % 64, 0U) << size;
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(doubles.data()) % 64, 0U) << size;
+    }
 }
