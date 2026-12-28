@@ -4,6 +4,7 @@
 #include <new>
 #include <type_traits>
 
+#include "../types.hpp"
 #include "xpu.hpp"
 
 namespace transformers_lite {
@@ -45,9 +46,16 @@ struct CPU {
     static void fill(T *data, size_t numElements, std::type_identity_t<T> val) {
         std::fill(data, data + numElements, val);
     }
-    template <class T>
-    static void copy(const T *src, T *dest, size_t numElements) {
-        std::memcpy(dest, src, numElements * sizeof(T));
+    /** @brief Copy elements, converting them if the types differ. */
+    template <class To, ConvertsTo<To> From>
+    static void copy(const From *src, To *dest, size_t numElements) {
+        if constexpr (std::is_same_v<From, To>) {
+            std::memcpy(dest, src, numElements * sizeof(To));
+        } else {
+            for (size_t i = 0; i < numElements; ++i) {
+                dest[i] = static_cast<To>(src[i]);
+            }
+        }
     }
     template <class T>
     static auto get(T *data, size_t index) -> T & {

@@ -1,4 +1,5 @@
 #pragma once
+#include "../core/dtype.hpp"
 #include "../core/ops.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"
@@ -14,15 +15,16 @@ namespace transformers_lite {
  * @brief A single transformer block consisting of attention, feed-forward, and residual connections.
  *
  * @tparam Device where to store and compute, e.g. CPU
- * @tparam T datatype
+ * @tparam DType float, or a struct like BFloat16Weights to store the weights in another type, see dtype.hpp
  */
-template <class Device, class T>
-class TransformerBlock : public Module<Device, T> {
-    using Tensor = transformers_lite::Tensor<Device, T>;
-    using KVCache = transformers_lite::KVCache<Device, T>;
-    using MultiheadAttention = transformers_lite::MultiheadAttention<Device, T>;
-    using FeedForward = transformers_lite::FeedForward<Device, T>;
-    using RMSNorm = transformers_lite::RMSNorm<Device, T>;
+template <class Device, class DType>
+class TransformerBlock : public Module<Device, DType> {
+    using Tensor = transformers_lite::Tensor<Device, ComputeType<DType>>;
+    using StateDict = transformers_lite::StateDict<WeightType<DType>>;
+    using KVCache = transformers_lite::KVCache<Device, ComputeType<DType>>;
+    using MultiheadAttention = transformers_lite::MultiheadAttention<Device, DType>;
+    using FeedForward = transformers_lite::FeedForward<Device, DType>;
+    using RMSNorm = transformers_lite::RMSNorm<Device, DType>;
 
  public:
     /**
@@ -38,8 +40,8 @@ class TransformerBlock : public Module<Device, T> {
 
     /** @brief Views of all weights by name: "attention.*" (see MultiheadAttention), "feedforward.*", "attention_norm.weight" and
      * "ffn_norm.weight". Valid while this layer exists. */
-    [[nodiscard]] auto stateDict() const -> StateDict<T> override {
-        StateDict<T> weights;
+    [[nodiscard]] auto stateDict() const -> StateDict override {
+        StateDict weights;
         weights.addLayerWeights("attention", m_attention.stateDict());
         weights.addLayerWeights("feedforward", m_feedforward.stateDict());
         weights.addLayerWeights("attention_norm", m_attention_norm.stateDict());

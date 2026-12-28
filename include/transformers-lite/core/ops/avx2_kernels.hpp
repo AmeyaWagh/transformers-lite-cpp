@@ -14,6 +14,10 @@ namespace transformers_lite {
 
 /** @brief Kernels for float that use AVX2. */
 struct AVX2Kernels : PlainKernels<float> {
+    // For weights of other types. The versions for float are below.
+    using PlainKernels::dot;
+    using PlainKernels::matmulByColumn;
+
     /** @brief Mask that selects the first min(count, 8) floats of a vector, for the end of an array. */
     static __m256i maskFirst(size_t count) {
         return _mm256_cmpgt_epi32(_mm256_set1_epi32(static_cast<int>(std::min<size_t>(count, 8))), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));

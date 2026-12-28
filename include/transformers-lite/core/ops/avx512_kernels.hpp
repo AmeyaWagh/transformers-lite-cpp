@@ -15,6 +15,10 @@ namespace transformers_lite {
 
 /** @brief Kernels for float that use AVX-512. */
 struct AVX512Kernels : PlainKernels<float> {
+    // For weights of other types. The versions for float are below.
+    using PlainKernels::dot;
+    using PlainKernels::matmulByColumn;
+
     /** @brief Mask that selects the first min(count, 16) floats of a vector, for the end of an array. */
     static __mmask16 maskFirst(size_t count) { return count >= 16 ? __mmask16(0xFFFF) : static_cast<__mmask16>((1U << count) - 1U); }
 

@@ -4,6 +4,7 @@
 #include <utility>
 #include <vector>
 
+#include "../core/dtype.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"
 #include "embedding.hpp"
@@ -20,16 +21,17 @@ namespace transformers_lite {
  * @brief Complete Transformer model composed of stacked TransformerBlocks and a final linear layer.
  *
  * @tparam Device where to store and compute, e.g. CPU
- * @tparam T datatype
+ * @tparam DType float, or a struct like BFloat16Weights to store the weights in another type, see dtype.hpp
  */
-template <class Device, class T>
-class Transformer : public Module<Device, T> {
-    using Tensor = transformers_lite::Tensor<Device, T>;
-    using KVCache = transformers_lite::KVCache<Device, T>;
-    using Embedding = transformers_lite::Embedding<Device, T>;
-    using Linear = transformers_lite::Linear<Device, T>;
-    using RMSNorm = transformers_lite::RMSNorm<Device, T>;
-    using TransformerBlock = transformers_lite::TransformerBlock<Device, T>;
+template <class Device, class DType>
+class Transformer : public Module<Device, DType> {
+    using Tensor = transformers_lite::Tensor<Device, ComputeType<DType>>;
+    using StateDict = transformers_lite::StateDict<WeightType<DType>>;
+    using KVCache = transformers_lite::KVCache<Device, ComputeType<DType>>;
+    using Embedding = transformers_lite::Embedding<Device, DType>;
+    using Linear = transformers_lite::Linear<Device, DType>;
+    using RMSNorm = transformers_lite::RMSNorm<Device, DType>;
+    using TransformerBlock = transformers_lite::TransformerBlock<Device, DType>;
 
  public:
     using cache_type = std::vector<KVCache>; ///< one KVCache per layer
@@ -54,14 +56,17 @@ class Transformer : public Module<Device, T> {
      * @brief Construct a model and copy its weights from a state dict, see loadStateDict().
      *
      * @param config transformer hyperparameters
-     * @param stateDict flat map of weight name → tensor view
+     * @param stateDict flat map of weight name → tensor view, of any element type
      */
-    Transformer(const TransformerConfig &config, const StateDict<T> &stateDict) : Transformer(config) { this->loadStateDict(stateDict); }
+    template <ConvertsTo<WeightType<DType>> From = WeightType<DType>>
+    Transformer(const TransformerConfig &config, const transformers_lite::StateDict<From> &stateDict) : Transformer(config) {
+        this->loadStateDict(stateDict);
+    }
 
     /** @brief Views of all weights by name: "token_embedding_table.weight", "layers.N.*" (see TransformerBlock), "rms_final.weight" and "output.weight". Valid
      * while this layer exists. */
-    [[nodiscard]] auto stateDict() const -> StateDict<T> override {
-        StateDict<T> weights;
+    [[nodiscard]] auto stateDict() const -> StateDict override {
+        StateDict weights;
         weights.addLayerWeights("token_embedding_table", m_token_embedding.stateDict());
         weights.addLayerWeights("rms_final", m_norm.stateDict());
         weights.addLayerWeights("output", m_output.stateDict());

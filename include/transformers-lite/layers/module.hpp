@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "../core/dtype.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"
 
@@ -29,10 +30,12 @@ struct LoadResult {
  * Layers can be moved but not copied.
  *
  * @tparam Device where to store and compute, e.g. CPU
- * @tparam T element type, e.g. float
+ * @tparam DType float, or a struct like BFloat16Weights to store the weights in another type, see dtype.hpp
  */
-template <class Device, class T>
+template <class Device, class DType>
 class Module {
+    using Weight = WeightType<DType>;
+
  public:
     Module() = default;
     virtual ~Module() = default;
@@ -42,7 +45,7 @@ class Module {
     Module &operator=(const Module &) = delete;
 
     /** @brief Views of all weights by name. Valid while this layer exists. */
-    [[nodiscard]] virtual auto stateDict() const -> StateDict<T> = 0;
+    [[nodiscard]] virtual auto stateDict() const -> StateDict<Weight> = 0;
 
     /**
      * @brief Copy weights into this layer and its sub-layers, like torch.nn.Module.load_state_dict.
@@ -50,15 +53,17 @@ class Module {
      * Everything is checked first, so the layer is unchanged if this throws. stateDict is not needed afterwards.
      * A KVCache filled with the old weights is no longer valid.
      *
-     * @param stateDict weights to copy; may be strided views
+     * @param stateDict weights to copy; may be strided views, and of another type than this layer's weights. Converting to
+     *        bfloat16 or float16 rounds them, and values above 65504 become infinity in float16.
      * @param weightMapping names in stateDict of weights stored under another name than in stateDict() of this layer, e.g.
      *        {{"wq.weight", "q_proj.weight"}}. Several weights may be mapped to the same entry.
      * @param strict require the names to match exactly; otherwise load what matches
      * @return the names that did not match, which can only be non-empty if strict is false
      * @throws std::invalid_argument if strict and names do not match, if a shape differs, or if weightMapping has a name this layer lacks
      */
-    auto loadStateDict(const StateDict<T> &stateDict, const WeightMapping &weightMapping = {}, bool strict = true) -> LoadResult {
-        const StateDict<T> own = this->stateDict();
+    template <ConvertsTo<Weight> From = Weight>
+    auto loadStateDict(const StateDict<From> &stateDict, const WeightMapping &weightMapping = {}, bool strict = true) -> LoadResult {
+        const StateDict<Weight> own = this->stateDict();
         for (const auto &[name, source] : weightMapping) {
             if (!own.contains(name)) {
                 throw std::invalid_argument("loadStateDict: weightMapping has '" + name + "', which is not a weight of this layer");
@@ -67,7 +72,7 @@ class Module {
 
         LoadResult result;
         std::set<std::string> used;
-        std::vector<std::pair<TensorView<T>, TensorView<T>>> copies; // (from, to)
+        std::vector<std::pair<TensorView<From>, TensorView<Weight>>> copies; // (from, to)
         for (const auto &[name, weight] : own) {
             const auto mapped = weightMapping.find(name);
             const std::string &source = mapped == weightMapping.end() ? name : mapped->second;
@@ -76,7 +81,7 @@ class Module {
                 continue;
             }
             used.insert(source);
-            const TensorView<T> &from = stateDict.at(source);
+            const TensorView<From> &from = stateDict.at(source);
             if (from.shape() != weight.shape()) {
                 std::ostringstream message;
                 message << "loadStateDict: weight '" << source << "' must have shape " << weight.shape() << ", got " << from.shape();
@@ -97,14 +102,14 @@ class Module {
         }
 
         for (auto &[from, to] : copies) {
-            if (from.data() == to.data()) {
+            if (static_cast<const void *>(from.data()) == to.data()) {
                 continue;
             }
             if (from.isContiguous()) {
                 Device::copy(from.data(), to.data(), to.size());
             } else {
                 for (size_t i = 0; i < to.size(); ++i) {
-                    to[i] = from[i];
+                    to[i] = static_cast<Weight>(from[i]);
                 }
             }
         }
