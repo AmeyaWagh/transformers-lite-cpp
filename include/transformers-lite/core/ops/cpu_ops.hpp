@@ -43,8 +43,8 @@ struct Ops<CPU, T> : CPUKernels<T> {
     }
 
     /** @brief RMS normalization of one row. */
-    static void rmsNorm(T *out, const T *src, const T *weight, size_t len) {
-        const T mean_square = (Kernels::dot(src, src, len) / static_cast<T>(len)) + static_cast<T>(1e-5);
+    static void rmsNorm(T *out, const T *src, const T *weight, size_t len, T eps) {
+        const T mean_square = (Kernels::dot(src, src, len) / static_cast<T>(len)) + eps;
         Kernels::scale(out, src, static_cast<T>(1) / std::sqrt(mean_square), len);
         Kernels::mul(out, out, weight, len);
     }
@@ -74,12 +74,11 @@ struct Ops<CPU, T> : CPUKernels<T> {
         }
     }
 
-    /** @brief Rotate one query row and one key row, each with all heads concatenated. */
-    static void rope(T *query, T *key, int pos, size_t headDim, size_t embedDim, size_t kvDim) {
+    /** @brief Rotate one query row and one key row, each with all heads concatenated. frequencies has headDim / 2 values. */
+    static void rope(T *query, T *key, int pos, const T *frequencies, size_t headDim, size_t embedDim, size_t kvDim) {
         for (size_t index = 0; index < headDim; index += 2) {
             // The angle depends only on the index within the head, so all heads share it.
-            const T freq = static_cast<T>(1) / std::pow(static_cast<T>(10000), index / static_cast<T>(headDim));
-            const T theta = static_cast<T>(pos) * freq;
+            const T theta = static_cast<T>(pos) * frequencies[index / 2];
             const T fcr = std::cos(theta);
             const T fci = std::sin(theta);
             const auto rotateHeads = [&](T *vec, size_t len) {

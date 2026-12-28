@@ -9,7 +9,7 @@
 namespace transformers_lite {
 
 /**
- * @brief RMS normalization of the last dimension, like torch.nn.RMSNorm with eps=1e-5.
+ * @brief RMS normalization of the last dimension, like torch.nn.RMSNorm like in Llama 2 with eps=1e-5 by default.
  *
  * @tparam Device where to store and compute, e.g. CPU
  * @tparam DType float, or a struct like BFloat16Weights to store the weights in another type, see dtype.hpp
@@ -22,7 +22,7 @@ class RMSNorm : public Module<Device, DType> {
 
  public:
     /** @brief Construct a layer whose weights are all 1. normalizedShape is the size of the last dimension. */
-    explicit RMSNorm(size_t normalizedShape) : m_weight(fullTensor<Device, WeightType<DType>>(Shape(normalizedShape), 1)) {}
+    explicit RMSNorm(size_t normalizedShape, float eps = 1e-5F) : m_weight(fullTensor<Device, WeightType<DType>>(Shape(normalizedShape), 1)), m_eps(eps) {}
 
     /** @brief Views of all weights by name: "weight", (normalized_shape,). Valid while this layer exists. */
     [[nodiscard]] auto stateDict() const -> StateDict override {
@@ -38,7 +38,7 @@ class RMSNorm : public Module<Device, DType> {
      * @return reference to the layer-owned output buffer, same shape as input
      */
     Tensor &forward(const Tensor &input) {
-        m_out = rmsNorm(input, m_weight);
+        m_out = rmsNorm(input, m_weight, m_eps);
         return m_out;
     }
     Tensor &operator()(const Tensor &input) { return forward(input); }
@@ -48,7 +48,8 @@ class RMSNorm : public Module<Device, DType> {
 
  private:
     Weight m_weight; // (normalized_shape,)
-    Tensor m_out;    // same shape as the last input
+    float m_eps;
+    Tensor m_out; // same shape as the last input
 };
 
 } // namespace transformers_lite
