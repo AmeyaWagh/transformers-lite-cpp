@@ -8,7 +8,7 @@ using namespace transformers_lite;
 #if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX2F__)
 #include <cmath>
 #include <limits>
-#include <transformers-lite/core/ops/avx2_ops.hpp>
+#include <transformers-lite/core/ops/avx2_kernels.hpp>
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -24,7 +24,7 @@ static std::vector<float> wave(size_t len, float step) {
 
 static float expOne(float x) {
     float out[8];
-    _mm256_storeu_ps(out, expAVX2(_mm256_set1_ps(x)));
+    _mm256_storeu_ps(out, AVX2Kernels::exp(_mm256_set1_ps(x)));
     return out[0];
 }
 
@@ -109,7 +109,7 @@ TEST(MatmulByColumnAVX2, IsIdenticalToSingleDotProducts) {
                 Ops<CPU, float>::matmulByColumn(out.data(), input.data(), other.data(), inner, cols, rows);
                 for (size_t r = 0; r < rows; ++r)
                     for (size_t c = 0; c < cols; ++c)
-                        ASSERT_EQ(out[(r * cols) + c], dotAVX2(other.data() + (c * inner), input.data() + (r * inner), inner))
+                        ASSERT_EQ(out[(r * cols) + c], AVX2Kernels::dot(other.data() + (c * inner), input.data() + (r * inner), inner))
                             << "inner " << inner << ", " << rows << " x " << cols << ", at " << r << " " << c;
             }
         }
