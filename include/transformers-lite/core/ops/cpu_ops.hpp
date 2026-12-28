@@ -180,7 +180,21 @@ struct Ops<CPU, T> {
         mul(out, out, weight, len);
     }
 
+    /** @brief SiLU: out[i] = src[i] / (1 + exp(-src[i])), split across threads if there are many elements. */
     static void silu(T *out, const T *src, size_t len) {
+        // Starting threads takes a microsecond or two. One thread computes about 8 chunks in that time with AVX2 or AVX-512.
+        constexpr size_t chunk_len = 1024;
+        const size_t num_chunks = (len + chunk_len - 1) / chunk_len;
+        size_t i;
+#pragma omp parallel for private(i) if (num_chunks > 8)
+        for (i = 0; i < num_chunks; i++) {
+            const size_t begin = i * chunk_len;
+            siluChunk(out + begin, src + begin, std::min(chunk_len, len - begin));
+        }
+    }
+
+    /** @brief SiLU of one chunk, on the calling thread. */
+    static void siluChunk(T *out, const T *src, size_t len) {
         if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
             siluAVX512(out, src, len);
         } else if constexpr (kCPUAccelerator == CPUAccelerator::AVX2 && std::is_same_v<T, float>) {

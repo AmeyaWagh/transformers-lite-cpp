@@ -113,6 +113,22 @@ TEST(RowKernelsCPU, DotEachAndWeightedSumAreExactForEveryShape) {
     }
 }
 
+TEST(SiluCPU, SplittingAcrossThreadsDoesNotChangeResults) {
+    using O = Ops<CPU, float>;
+    // Around one chunk of 1024 and the 8 chunks from which threads are used
+    for (const size_t len : {0, 1, 1023, 1024, 1025, 8191, 8192, 8193, 20001}) {
+        std::vector<float> x(len), expected(len), out(len);
+        for (size_t i = 0; i < len; ++i) {
+            x[i] = 8.f * std::sin(0.37f * static_cast<float>(i));
+            O::silu(&expected[i], &x[i], 1);
+        }
+        O::silu(out.data(), x.data(), len);
+        EXPECT_EQ(out, expected) << len;
+        O::silu(x.data(), x.data(), len); // in place, as in FeedForward
+        EXPECT_EQ(x, expected) << len;
+    }
+}
+
 // ── matmul ───────────────────────────────────────────────────────────────────
 
 TEST(MatmulCPU, MultipliesByColumnsOfOther) {
