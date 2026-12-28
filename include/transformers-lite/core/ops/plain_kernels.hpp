@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <type_traits>
+#include <vector>
 
 #include "../types.hpp"
 
@@ -102,6 +104,15 @@ struct PlainKernels {
         size_t c;
 #pragma omp parallel for private(c)
         for (c = 0; c < cols; c++) {
+            if constexpr (!std::is_same_v<W, T>) {
+                if (numRows > 1) { // convert the column only once
+                    const std::vector<T> column(other + (c * inner), other + ((c + 1) * inner));
+                    for (size_t r = 0; r < numRows; r++) {
+                        out[(r * cols) + c] = dot(column.data(), input + (r * inner), inner);
+                    }
+                    continue;
+                }
+            }
             // All input rows for one column, so that other is read from memory only once.
             for (size_t r = 0; r < numRows; r++) {
                 out[(r * cols) + c] = dot(other + (c * inner), input + (r * inner), inner);

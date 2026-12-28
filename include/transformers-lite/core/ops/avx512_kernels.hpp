@@ -15,12 +15,36 @@ namespace transformers_lite {
 
 /** @brief Kernels for float that use AVX-512. */
 struct AVX512Kernels : PlainKernels<float> {
-    // For weights of other types. The versions for float are below.
-    using PlainKernels::dot;
-    using PlainKernels::matmulByColumn;
-
     /** @brief Mask that selects the first min(count, 16) floats of a vector, for the end of an array. */
     static __mmask16 maskFirst(size_t count) { return count >= 16 ? __mmask16(0xFFFF) : static_cast<__mmask16>((1U << count) - 1U); }
+
+    // load reads the next 16 values as float, whatever type they are stored in. The kernels for weights are the same for all types
+    // apart from this, so the results are those of the same weights stored as float.
+    static __m512 load(const float *src) { return _mm512_loadu_ps(src); }
+    static __m512 load(const bfloat16 *src) { // the upper half of a float
+        const __m512i bits = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(src)));
+        return _mm512_castsi512_ps(_mm512_slli_epi32(bits, 16));
+    }
+    static __m512 load(const float16 *src) { return _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(src))); }
+    template <ConvertsTo<float> W>
+    static __m512 load(const W *src) {
+        float values[16];
+        for (size_t i = 0; i < 16; ++i) {
+            values[i] = static_cast<float>(src[i]);
+        }
+        return _mm512_loadu_ps(values);
+    }
+
+    /** @brief Like load, but reads only the first count values, for the end of an array. The others are 0. */
+    static __m512 loadFirst(const float *src, size_t count) { return _mm512_maskz_loadu_ps(maskFirst(count), src); }
+    template <ConvertsTo<float> W>
+    static __m512 loadFirst(const W *src, size_t count) {
+        W values[16] = {};
+        for (size_t i = 0; i < std::min<size_t>(count, 16); ++i) {
+            values[i] = src[i];
+        }
+        return load(values);
+    }
 
     /** @brief Element-wise addition of two float arrays using AVX-512. */
     static void add(float *out, const float *lhs, const float *rhs, size_t len) {
@@ -97,15 +121,15 @@ struct AVX512Kernels : PlainKernels<float> {
     }
 
     /** @brief Dot product of two float arrays using AVX-512. */
-    static float dot(const float *lhs, const float *rhs, size_t len) {
+    template <ConvertsTo<float> W>
+    static float dot(const W *lhs, const float *rhs, size_t len) {
         __m512 sum = _mm512_setzero_ps();
         size_t i = 0;
         for (; i + 16 <= len; i += 16) {
-            sum = _mm512_fmadd_ps(_mm512_loadu_ps(lhs + i), _mm512_loadu_ps(rhs + i), sum);
+            sum = _mm512_fmadd_ps(load(lhs + i), load(rhs + i), sum);
         }
         if (i < len) {
-            const __mmask16 mask = maskFirst(len - i);
-            sum = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(mask, lhs + i), _mm512_maskz_loadu_ps(mask, rhs + i), sum);
+            sum = _mm512_fmadd_ps(loadFirst(lhs + i, len - i), loadFirst(rhs + i, len - i), sum);
         }
         return horizontalSum(sum);
     }
@@ -122,8 +146,8 @@ struct AVX512Kernels : PlainKernels<float> {
      * @param other Cols columns of inner values, stored one after another
      * @param prefetchNext start loading the next Cols columns from memory, because the CPU doesn't predict this access pattern well
      */
-    template <size_t Rows, size_t Cols>
-    static void dotBlock(float *out, size_t outStride, const float *input, const float *other, size_t inner, bool prefetchNext) {
+    template <size_t Rows, size_t Cols, class W>
+    static void dotBlock(float *out, size_t outStride, const float *input, const W *other, size_t inner, bool prefetchNext) {
         __m512 sums[Rows][Cols];
         // Unrolling every loop over the sums lets GCC keep them in registers.
 #pragma GCC unroll 8
@@ -134,16 +158,16 @@ struct AVX512Kernels : PlainKernels<float> {
             }
         }
 
-        // Add the products of the next 16 values to each sum. load reads them, given a pointer to the start of a row or column.
-        const auto addProducts = [&](auto load) {
+        // Add the products of the next 16 values to each sum. loadNext reads them, given a pointer to the start of a row or column.
+        const auto addProducts = [&](auto loadNext) {
             __m512 columns[Cols];
 #pragma GCC unroll 8
             for (size_t c = 0; c < Cols; ++c) {
-                columns[c] = load(other + (c * inner));
+                columns[c] = loadNext(other + (c * inner));
             }
 #pragma GCC unroll 8
             for (size_t r = 0; r < Rows; ++r) {
-                const __m512 row = load(input + (r * inner));
+                const __m512 row = loadNext(input + (r * inner));
 #pragma GCC unroll 8
                 for (size_t c = 0; c < Cols; ++c) {
                     sums[r][c] = _mm512_fmadd_ps(columns[c], row, sums[r][c]);
@@ -158,11 +182,10 @@ struct AVX512Kernels : PlainKernels<float> {
                     _mm_prefetch(reinterpret_cast<const char *>(other + (c * inner) + i), _MM_HINT_T0);
                 }
             }
-            addProducts([i](const float *start) { return _mm512_loadu_ps(start + i); });
+            addProducts([i](const auto *start) { return load(start + i); });
         }
         if (i < inner) {
-            const __mmask16 mask = maskFirst(inner - i);
-            addProducts([i, mask](const float *start) { return _mm512_maskz_loadu_ps(mask, start + i); });
+            addProducts([i, inner](const auto *start) { return loadFirst(start + i, inner - i); });
         }
 
 #pragma GCC unroll 8
@@ -179,8 +202,8 @@ struct AVX512Kernels : PlainKernels<float> {
     }
 
     /** @brief Dot products of all input rows with Cols columns of other: blocks of Rows rows, then one smaller block for the rest. */
-    template <size_t Rows, size_t Cols>
-    static void dotRows(float *out, size_t outStride, const float *input, const float *other, size_t inner, size_t numRows, bool prefetchNext) {
+    template <size_t Rows, size_t Cols, class W>
+    static void dotRows(float *out, size_t outStride, const float *input, const W *other, size_t inner, size_t numRows, bool prefetchNext) {
         size_t r = 0;
         for (; r + Rows <= numRows; r += Rows) {
             dotBlock<Rows, Cols>(out + (r * outStride), outStride, input + (r * inner), other, inner, prefetchNext && r == 0);
@@ -196,7 +219,8 @@ struct AVX512Kernels : PlainKernels<float> {
      * The 24 sums, 4 columns and a row fit in the 32 AVX-512 registers. With fewer than 6 rows, most of the time goes to loading
      * other from memory, and it is faster to read one column at a time. For a single row, calling dot is fastest.
      */
-    static void matmulByColumn(float *out, const float *input, const float *other, size_t inner, size_t cols, size_t numRows) {
+    template <ConvertsTo<float> W>
+    static void matmulByColumn(float *out, const float *input, const W *other, size_t inner, size_t cols, size_t numRows) {
         constexpr size_t block_rows = 6;
         constexpr size_t block_cols = 4;
         const size_t num_blocks = (cols + block_cols - 1) / block_cols;

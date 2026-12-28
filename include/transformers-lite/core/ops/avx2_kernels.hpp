@@ -14,13 +14,42 @@ namespace transformers_lite {
 
 /** @brief Kernels for float that use AVX2. */
 struct AVX2Kernels : PlainKernels<float> {
-    // For weights of other types. The versions for float are below.
-    using PlainKernels::dot;
-    using PlainKernels::matmulByColumn;
-
     /** @brief Mask that selects the first min(count, 8) floats of a vector, for the end of an array. */
     static __m256i maskFirst(size_t count) {
         return _mm256_cmpgt_epi32(_mm256_set1_epi32(static_cast<int>(std::min<size_t>(count, 8))), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    }
+
+    // load reads the next 8 values as float, whatever type they are stored in. The kernels for weights are the same for all types
+    // apart from this, so the results are those of the same weights stored as float.
+    static __m256 load(const float *src) { return _mm256_loadu_ps(src); }
+    static __m256 load(const bfloat16 *src) { // the upper half of a float
+        const __m256i bits = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(src)));
+        return _mm256_castsi256_ps(_mm256_slli_epi32(bits, 16));
+    }
+#ifdef __F16C__ // set by -mf16c. Without it, the plain loop below converts float16.
+    static __m256 load(const float16 *src) { return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(src))); }
+#endif
+    template <ConvertsTo<float> W>
+    static __m256 load(const W *src) {
+        float values[8];
+        for (size_t i = 0; i < 8; ++i) {
+            values[i] = static_cast<float>(src[i]);
+        }
+        return _mm256_loadu_ps(values);
+    }
+
+    /** @brief Like load, but reads only the first count values, for the end of an array. The others are 0. */
+    static __m256 loadFirst(const float *src, size_t count) {
+        const __m256i mask = maskFirst(count);
+        return _mm256_maskload_ps(src, mask);
+    }
+    template <ConvertsTo<float> W>
+    static __m256 loadFirst(const W *src, size_t count) {
+        W values[8] = {};
+        for (size_t i = 0; i < std::min<size_t>(count, 8); ++i) {
+            values[i] = src[i];
+        }
+        return load(values);
     }
 
     /** @brief Sum of the 8 floats of a vector. */
@@ -41,21 +70,20 @@ struct AVX2Kernels : PlainKernels<float> {
     }
 
     /** @brief Dot product of two float arrays using AVX2, with one sum for the first 8 and one for the last 8 of every 16 floats. */
-    static float dot(const float *lhs, const float *rhs, size_t len) {
+    template <ConvertsTo<float> W>
+    static float dot(const W *lhs, const float *rhs, size_t len) {
         __m256 first = _mm256_setzero_ps();
         __m256 last = _mm256_setzero_ps();
         size_t i = 0;
         for (; i + 16 <= len; i += 16) {
-            first = _mm256_fmadd_ps(_mm256_loadu_ps(lhs + i), _mm256_loadu_ps(rhs + i), first);
-            last = _mm256_fmadd_ps(_mm256_loadu_ps(lhs + i + 8), _mm256_loadu_ps(rhs + i + 8), last);
+            first = _mm256_fmadd_ps(load(lhs + i), load(rhs + i), first);
+            last = _mm256_fmadd_ps(load(lhs + i + 8), load(rhs + i + 8), last);
         }
         if (i < len) {
-            const __m256i mask = maskFirst(len - i);
-            first = _mm256_fmadd_ps(_mm256_maskload_ps(lhs + i, mask), _mm256_maskload_ps(rhs + i, mask), first);
+            first = _mm256_fmadd_ps(loadFirst(lhs + i, len - i), loadFirst(rhs + i, len - i), first);
         }
         if (i + 8 < len) {
-            const __m256i mask = maskFirst(len - i - 8);
-            last = _mm256_fmadd_ps(_mm256_maskload_ps(lhs + i + 8, mask), _mm256_maskload_ps(rhs + i + 8, mask), last);
+            last = _mm256_fmadd_ps(loadFirst(lhs + i + 8, len - i - 8), loadFirst(rhs + i + 8, len - i - 8), last);
         }
         return horizontalSum(_mm256_add_ps(first, last));
     }
@@ -69,8 +97,8 @@ struct AVX2Kernels : PlainKernels<float> {
      * @param begin 0 for the first 8 of every 16 floats, 8 for the last 8
      * @param prefetchNext start loading the next Cols columns from memory, because the CPU doesn't predict this access pattern well
      */
-    template <size_t Rows, size_t Cols>
-    [[gnu::noinline]] static void sumBlock(__m256 *sums, const float *input, const float *other, size_t inner, size_t begin, bool prefetchNext) {
+    template <size_t Rows, size_t Cols, class W>
+    [[gnu::noinline]] static void sumBlock(__m256 *sums, const float *input, const W *other, size_t inner, size_t begin, bool prefetchNext) {
         __m256 block[Rows][Cols]; // a local copy, so that the compiler keeps the sums in registers
 #pragma GCC unroll 8
         for (size_t r = 0; r < Rows; ++r) {
@@ -80,16 +108,16 @@ struct AVX2Kernels : PlainKernels<float> {
             }
         }
 
-        // Add the products of the next 8 values to each sum. load reads them, given a pointer to the start of a row or column.
-        const auto addProducts = [&](auto load) {
+        // Add the products of the next 8 values to each sum. loadNext reads them, given a pointer to the start of a row or column.
+        const auto addProducts = [&](auto loadNext) {
             __m256 columns[Cols];
 #pragma GCC unroll 8
             for (size_t c = 0; c < Cols; ++c) {
-                columns[c] = load(other + (c * inner));
+                columns[c] = loadNext(other + (c * inner));
             }
 #pragma GCC unroll 8
             for (size_t r = 0; r < Rows; ++r) {
-                const __m256 row = load(input + (r * inner));
+                const __m256 row = loadNext(input + (r * inner));
 #pragma GCC unroll 8
                 for (size_t c = 0; c < Cols; ++c) {
                     block[r][c] = _mm256_fmadd_ps(columns[c], row, block[r][c]);
@@ -104,11 +132,10 @@ struct AVX2Kernels : PlainKernels<float> {
                     _mm_prefetch(reinterpret_cast<const char *>(other + (c * inner) + i), _MM_HINT_T0);
                 }
             }
-            addProducts([i](const float *start) { return _mm256_loadu_ps(start + i); });
+            addProducts([i](const auto *start) { return load(start + i); });
         }
         if (i < inner) {
-            const __m256i mask = maskFirst(inner - i);
-            addProducts([i, mask](const float *start) { return _mm256_maskload_ps(start + i, mask); });
+            addProducts([i, inner](const auto *start) { return loadFirst(start + i, inner - i); });
         }
 
 #pragma GCC unroll 8
@@ -130,8 +157,8 @@ struct AVX2Kernels : PlainKernels<float> {
      * @param input Rows rows of inner values
      * @param other Cols columns of inner values, stored one after another
      */
-    template <size_t Rows, size_t Cols>
-    static void dotBlock(float *out, size_t outStride, const float *input, const float *other, size_t inner, bool prefetchNext) {
+    template <size_t Rows, size_t Cols, class W>
+    static void dotBlock(float *out, size_t outStride, const float *input, const W *other, size_t inner, bool prefetchNext) {
         __m256 first[Rows * Cols];
         __m256 last[Rows * Cols];
         sumBlock<Rows, Cols>(first, input, other, inner, 0, prefetchNext);
@@ -152,8 +179,8 @@ struct AVX2Kernels : PlainKernels<float> {
     }
 
     /** @brief Dot products of all input rows with Cols columns of other: blocks of Rows rows, then one smaller block for the rest. */
-    template <size_t Rows, size_t Cols>
-    static void dotRows(float *out, size_t outStride, const float *input, const float *other, size_t inner, size_t numRows, bool prefetchNext) {
+    template <size_t Rows, size_t Cols, class W>
+    static void dotRows(float *out, size_t outStride, const float *input, const W *other, size_t inner, size_t numRows, bool prefetchNext) {
         size_t r = 0;
         for (; r + Rows <= numRows; r += Rows) {
             dotBlock<Rows, Cols>(out + (r * outStride), outStride, input + (r * inner), other, inner, prefetchNext && r == 0);
@@ -169,7 +196,8 @@ struct AVX2Kernels : PlainKernels<float> {
      * The 12 sums, 3 columns and a row fit in the 16 AVX2 registers. With only a few rows, most of the time goes to loading
      * other from memory, and it is faster to read one column at a time.
      */
-    static void matmulByColumn(float *out, const float *input, const float *other, size_t inner, size_t cols, size_t numRows) {
+    template <ConvertsTo<float> W>
+    static void matmulByColumn(float *out, const float *input, const W *other, size_t inner, size_t cols, size_t numRows) {
         constexpr size_t block_rows = 4;
         constexpr size_t block_cols = 3;
         constexpr size_t min_rows = 8;

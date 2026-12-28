@@ -443,3 +443,34 @@ TEST(ScaledDotProductAttentionCPU, RejectsBadShapesAndLayouts) {
     rejects(q, badRows, kv, att);
     rejects(q, kv, badRows, att);
 }
+
+// ── Weights of other types ────────────────────────────────────────────────────
+
+// Each type has its own way to load weights, but the results must be exactly those of the same weights stored as float.
+template <class W>
+static void expectSameAsFloatWeights() {
+    // Sizes around those of the SIMD vectors and blocks. The buffers have exactly the needed length, so ASan catches a read past the end.
+    for (const size_t inner : {1, 7, 8, 9, 15, 16, 17, 31, 48, 50}) {
+        for (const size_t rows : {1, 2, 5, 6, 7, 8, 9, 13}) {
+            for (const size_t cols : {1, 3, 4, 5, 7}) {
+                std::vector<float> input(rows * inner), rounded(cols * inner);
+                std::vector<W> weights(cols * inner);
+                for (size_t i = 0; i < input.size(); ++i)
+                    input[i] = std::sin(0.7f * static_cast<float>(i + 1));
+                for (size_t i = 0; i < weights.size(); ++i) {
+                    weights[i] = static_cast<W>(5.f * std::cos(1.3f * static_cast<float>(i)));
+                    rounded[i] = static_cast<float>(weights[i]);
+                }
+                std::vector<float> actual(rows * cols), expected(rows * cols);
+                Ops<CPU, float>::matmulByColumn(actual.data(), input.data(), weights.data(), inner, cols, rows);
+                Ops<CPU, float>::matmulByColumn(expected.data(), input.data(), rounded.data(), inner, cols, rows);
+                ASSERT_EQ(actual, expected) << "inner " << inner << ", " << rows << " x " << cols;
+            }
+        }
+    }
+}
+
+TEST(WeightTypes, MatmulByColumnIsIdenticalToFloatWeights) {
+    expectSameAsFloatWeights<bfloat16>();
+    expectSameAsFloatWeights<float16>();
+}
