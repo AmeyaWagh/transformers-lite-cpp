@@ -100,7 +100,7 @@ TEST(ArithmeticAVX2, MatchesScalarReference) {
 // ── matrix products ───────────────────────────────────────────────────────────
 
 TEST(MatmulByColumnAVX2, IsIdenticalToSingleDotProducts) {
-    // Row and column counts around the block size of 4 by 3, and the 6 rows from which blocks are used
+    // Row and column counts around the block size of 4 by 3, and the 8 rows from which blocks are used
     for (const size_t inner : {1, 7, 8, 9, 15, 16, 17, 48, 50}) {
         for (size_t rows = 1; rows <= 18; ++rows) {
             for (size_t cols = 1; cols <= 9; ++cols) {

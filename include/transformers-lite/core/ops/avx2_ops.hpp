@@ -17,9 +17,19 @@ inline __m256i firstAVX2(size_t count) {
 
 /** @brief Sum of the 8 floats of a vector. */
 inline float sumAVX2(__m256 x) {
-    __m128 sum = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
-    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    __m128 sum = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1)); // 4 sums: 0 + 4, 1 + 5, 2 + 6 and 3 + 7
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));                                  // the first plus the third, the second plus the fourth
     return _mm_cvtss_f32(_mm_add_ss(sum, _mm_movehdup_ps(sum)));
+}
+
+/** @brief The sums of the 8 floats of each of four vectors, added in the same order as in sumAVX2. */
+inline __m128 sumEachAVX2(__m256 a, __m256 b, __m256 c, __m256 d) {
+    const __m256 ab = _mm256_add_ps(_mm256_permute2f128_ps(a, b, 0x20), _mm256_permute2f128_ps(a, b, 0x31));
+    const __m256 cd = _mm256_add_ps(_mm256_permute2f128_ps(c, d, 0x20), _mm256_permute2f128_ps(c, d, 0x31));
+    const __m256 sums = _mm256_add_ps(_mm256_unpacklo_ps(ab, cd), _mm256_unpackhi_ps(ab, cd)); // two per input, in the order a, c, a, c, b, d, b, d
+    const __m128 ac = _mm256_castps256_ps128(sums);
+    const __m128 bd = _mm256_extractf128_ps(sums, 1);
+    return _mm_add_ps(_mm_unpacklo_ps(ac, bd), _mm_unpackhi_ps(ac, bd));
 }
 
 /** @brief Dot product of two float arrays using AVX2, with one sum for the first 8 and one for the last 8 of every 16 floats. */
@@ -45,12 +55,14 @@ inline float dotAVX2(const float *lhs, const float *rhs, size_t len) {
 /**
  * @brief One of the two sums in dotAVX2, for each of Rows input rows with each of Cols columns of other.
  *
+ * Not inlined, because GCC may then keep the sums in memory instead of registers, which is only half as fast.
+ *
  * @param sums the results, Rows * Cols vectors
  * @param begin 0 for the first 8 of every 16 floats, 8 for the last 8
  * @param prefetchNext start loading the next Cols columns from memory, because the CPU doesn't predict this access pattern well
  */
 template <size_t Rows, size_t Cols>
-inline void sumBlockAVX2(__m256 *sums, const float *input, const float *other, size_t inner, size_t begin, bool prefetchNext) {
+[[gnu::noinline]] inline void sumBlockAVX2(__m256 *sums, const float *input, const float *other, size_t inner, size_t begin, bool prefetchNext) {
     __m256 block[Rows][Cols]; // a local copy, so that the compiler keeps the sums in registers
 #pragma GCC unroll 8
     for (size_t r = 0; r < Rows; ++r) {
@@ -117,8 +129,16 @@ inline void dotBlockAVX2(float *out, size_t outStride, const float *input, const
     sumBlockAVX2<Rows, Cols>(first, input, other, inner, 0, prefetchNext);
     sumBlockAVX2<Rows, Cols>(last, input, other, inner, 8, /*prefetchNext=*/false);
     for (size_t r = 0; r < Rows; ++r) {
-        for (size_t c = 0; c < Cols; ++c) {
-            out[(r * outStride) + c] = sumAVX2(_mm256_add_ps(first[(r * Cols) + c], last[(r * Cols) + c]));
+        float *out_row = out + (r * outStride);
+        const auto total = [&](size_t c) { return _mm256_add_ps(first[(r * Cols) + c], last[(r * Cols) + c]); };
+        if constexpr (Cols == 3) {
+            const __m128 sums = sumEachAVX2(total(0), total(1), total(2), _mm256_setzero_ps());
+            _mm_storel_pi(reinterpret_cast<__m64 *>(out_row), sums); // the first two
+            _mm_store_ss(out_row + 2, _mm_movehl_ps(sums, sums));
+        } else {
+            for (size_t c = 0; c < Cols; ++c) {
+                out_row[c] = sumAVX2(total(c));
+            }
         }
     }
 }
@@ -144,7 +164,7 @@ inline void dotRowsAVX2(float *out, size_t outStride, const float *input, const 
 inline void matmulByColumnAVX2(float *out, const float *input, const float *other, size_t inner, size_t cols, size_t numRows) {
     constexpr size_t block_rows = 4;
     constexpr size_t block_cols = 3;
-    constexpr size_t min_rows = 6;
+    constexpr size_t min_rows = 8;
     const size_t num_blocks = (cols + block_cols - 1) / block_cols;
     size_t b;
 #pragma omp parallel for private(b)
@@ -237,17 +257,11 @@ inline void addScaledAVX2(float *out, const float *src, float scalar, size_t len
     }
 }
 
-/** @brief The sums of the 8 floats of each of four vectors. */
-inline __m128 sumEachAVX2(__m256 a, __m256 b, __m256 c, __m256 d) {
-    const __m256 sums = _mm256_hadd_ps(_mm256_hadd_ps(a, b), _mm256_hadd_ps(c, d));
-    return _mm_add_ps(_mm256_castps256_ps128(sums), _mm256_extractf128_ps(sums, 1));
-}
-
 /**
  * @brief Dot products of one vector with each of count rows, which are stride apart: out[r] = dot(rows + r * stride, vec).
  *
  * Takes 4 rows at a time. That is faster mostly because the sums of short rows, such as the keys of one attention head, are
- * added up together at the end. The results can differ from dotAVX2 in the last digits.
+ * added up together at the end. Each row has one sum instead of the two in dotAVX2, so the last digits can differ.
  */
 inline void dotEachAVX2(float *out, const float *vec, const float *rows, size_t stride, size_t len, size_t count) {
     size_t r = 0;

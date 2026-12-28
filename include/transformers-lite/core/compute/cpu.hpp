@@ -1,7 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstring>
-#include <memory>
+#include <new>
 #include <type_traits>
 
 #include "xpu.hpp"
@@ -19,6 +19,18 @@ inline constexpr CPUAccelerator kCPUAccelerator = CPUAccelerator::AVX2;
 inline constexpr CPUAccelerator kCPUAccelerator = CPUAccelerator::NONE;
 #endif
 
+/** @brief Allocates memory that starts at a 64-byte cache line. SIMD kernels are faster if few of their vectors cross two lines. */
+template <class T>
+struct CPUAllocator {
+    using value_type = T;
+    static constexpr std::align_val_t kAlignment{64};
+
+    [[nodiscard]] T *allocate(size_t numElements) { return static_cast<T *>(::operator new(numElements * sizeof(T), kAlignment)); }
+    void deallocate(T *data, size_t /*numElements*/) noexcept { ::operator delete(data, kAlignment); }
+
+    friend bool operator==(const CPUAllocator & /*lhs*/, const CPUAllocator & /*rhs*/) { return true; }
+};
+
 /**
  * @brief The CPU backend: allocator and low-level memory functions.
  * Compute ops live in Ops<CPU, T> (see core/ops/cpu_ops.hpp).
@@ -27,7 +39,7 @@ struct CPU {
     static constexpr CPUAccelerator accelerator = kCPUAccelerator;
 
     template <class T>
-    using Allocator = std::allocator<T>;
+    using Allocator = CPUAllocator<T>;
 
     template <class T>
     static void fill(T *data, size_t numElements, std::type_identity_t<T> val) {
