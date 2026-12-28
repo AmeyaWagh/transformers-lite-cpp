@@ -44,7 +44,7 @@ if(ENABLE_CUDA)
 endif()
 
 if(ENABLE_AVX2)
-    target_compile_options(transformers_lite INTERFACE -mavx2 -mfma)
+    target_compile_options(transformers_lite INTERFACE -mavx2 -mfma -mf16c)
 endif()
 
 if(ENABLE_AVX512)

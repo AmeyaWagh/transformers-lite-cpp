@@ -433,14 +433,7 @@ class WeightTypeTest : public testing::Test {};
 using HalfWeights = testing::Types<BFloat16Weights, Float16Weights>;
 TYPED_TEST_SUITE(WeightTypeTest, HalfWeights);
 
-static void expectClose(const Tensor<CPU, float> &actual, const Tensor<CPU, float> &expected) {
-    ASSERT_EQ(actual.shape(), expected.shape());
-    for (size_t i = 0; i < expected.size(); ++i)
-        ASSERT_NEAR(actual[i], expected[i], 1e-5f * (1 + std::abs(expected[i])));
-}
-
-// The logits must be those of a float model with the same rounded weights. They can differ in the last digits, because the
-// AVX2 and AVX-512 kernels for float add up in another order.
+// The logits must be exactly those of a float model with the same rounded weights, because only loading the weights differs.
 TYPED_TEST(WeightTypeTest, MatchesFloatModelWithTheSameWeights) {
     Transformer<CPU, float> source(kConfig), rounded(kConfig);
     Transformer<CPU, TypeParam> model(kConfig, source.stateDict()); // rounds
@@ -460,7 +453,10 @@ TYPED_TEST(WeightTypeTest, MatchesFloatModelWithTheSameWeights) {
 
     std::vector<int> ids{1, 5, 0, 10, 3, 3, 7, 2, 9, 4, 8, 6};
     const TensorView<int> tokens(ids.data(), Shape(2, 6));
-    expectClose(model(tokens, 0), rounded(tokens, 0));
+    const auto &actual = model(tokens, 0), &expected = rounded(tokens, 0);
+    ASSERT_EQ(actual.shape(), expected.shape());
+    for (size_t i = 0; i < expected.size(); ++i)
+        ASSERT_EQ(actual[i], expected[i]);
 }
 
 TYPED_TEST(WeightTypeTest, PromptAndBatchMatchOneTokenAtATime) {

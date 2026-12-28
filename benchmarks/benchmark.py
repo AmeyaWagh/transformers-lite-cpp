@@ -14,6 +14,11 @@ Both sides use the same FLOP counts (see count_flops) and the same peak, which b
 that never touch memory. A low MFU can mean slow code, but also that the cores wait for memory: with one token, every
 weight is loaded for just one multiply-add.
 
+With --weights bfloat16 or float16, the C++ model stores its weights in that type and calculates in float32. PyTorch has no such
+mode, so its whole model has that type, as after model.to(torch.bfloat16), which is less accurate. On CPUs with AVX512-BF16,
+PyTorch multiplies bfloat16 numbers with instructions that do twice as many FLOPs as the float32 ones that the peak is
+measured with, so its MFU can be above 100%.
+
 Both sides get the same number of threads, but each chooses its own instructions. PyTorch's matrix multiplies use Intel MKL,
 which may not use AVX-512 on AMD CPUs: on a Ryzen 9 7950X, MKL 2026.2 used AVX2, and only 128-bit instructions for a single row.
 """
@@ -51,8 +56,8 @@ class Attention(nn.Module):
         self.wk = nn.Linear(c.embed_dim, kv_dim, bias=False)
         self.wv = nn.Linear(c.embed_dim, kv_dim, bias=False)
         self.wo = nn.Linear(c.embed_dim, c.embed_dim, bias=False)
-        self.keys = torch.zeros(c.num_kv_heads, c.seq_len, self.head_dim)
-        self.values = torch.zeros(c.num_kv_heads, c.seq_len, self.head_dim)
+        self.register_buffer("keys", torch.zeros(c.num_kv_heads, c.seq_len, self.head_dim), persistent=False)
+        self.register_buffer("values", torch.zeros(c.num_kv_heads, c.seq_len, self.head_dim), persistent=False)
 
     def forward(self, x, pos, rotation):
         seq, end = x.shape[0], pos + x.shape[0]
@@ -110,8 +115,8 @@ class Transformer(nn.Module):
 
 def rotate(x, rotation):
     """Apply RoPE to x (seq, heads, head_dim)."""
-    pairs = torch.view_as_complex(x.unflatten(-1, (-1, 2)))
-    return torch.view_as_real(pairs * rotation).flatten(-2)
+    pairs = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))  # there are no complex numbers of 16-bit types
+    return torch.view_as_real(pairs * rotation).flatten(-2).to(x.dtype)
 
 
 # ── Timing ────────────────────────────────────────────────────────────────────
@@ -142,10 +147,12 @@ def simd_flags(no_avx512):
     features = cpuinfo.read_text().split() if cpuinfo.exists() else []
     if "avx512f" in features and not no_avx512:
         return ["-mavx512f"]
-    return ["-mavx2", "-mfma"] if "avx2" in features and "fma" in features else []
+    return ["-mavx2", "-mfma", "-mf16c"] if {"avx2", "fma", "f16c"} <= set(features) else []
 
 
-def compile_cpp(folder, flags):
+def compile_cpp(folder, flags, weights):
+    if weights != "float32":
+        flags = [*flags, "-DBENCHMARK_DTYPE=" + {"bfloat16": "BFloat16Weights", "float16": "Float16Weights"}[weights]]
     command = [os.environ.get("CXX", "g++"), "-std=c++20", "-O3", "-DNDEBUG", "-fopenmp", *flags]
     binary = Path(folder) / "benchmark"
     subprocess.run([*command, f"-I{ROOT / 'include'}", ROOT / "benchmarks/benchmark.cpp", "-o", binary], check=True)
@@ -190,6 +197,10 @@ def run_pytorch(c, names, dump, threads):
     error = (logits - expected).abs().max().item()
     if not error < 1e-3:
         raise SystemExit(f"The C++ and PyTorch models disagree: logits differ by up to {error}")
+
+    dtype = getattr(torch, c.weights)
+    row, rows, hidden, weight, other, norm, query, key, value = (x.to(dtype) for x in (row, rows, hidden, weight, other, norm, query, key, value))
+    feedforward, model = feedforward.to(dtype), model.to(dtype)
 
     calls = {
         "add": lambda: rows + rows,
@@ -257,6 +268,7 @@ def main():
     parser.add_argument("--prompt", type=int, default=128, help="rows of the inputs, and tokens in the prompt (default: 128)")
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 4], help="default: 1 4")
     parser.add_argument("--seconds", type=float, default=0.4, help="time to spend on each benchmark (default: 0.4)")
+    parser.add_argument("--weights", choices=["float32", "bfloat16", "float16"], default="float32", help="type of the weights (default: float32)")
     parser.add_argument("--no-avx512", action="store_true", help="use at most AVX2 on both sides")
     parser.add_argument("--no-simd-flags", action="store_true", help="compile the C++ code without AVX2 or AVX-512 flags, as CMake does by default")
     c = parser.parse_args()
@@ -265,7 +277,7 @@ def main():
 
     flops = count_flops(c)
     with tempfile.TemporaryDirectory() as folder, torch.inference_mode():
-        binary, command = compile_cpp(folder, [] if c.no_simd_flags else simd_flags(c.no_avx512))
+        binary, command = compile_cpp(folder, [] if c.no_simd_flags else simd_flags(c.no_avx512), c.weights)
         print(f"C++:     {command}")
         print(f"PyTorch: {torch.__version__}, eager mode, {torch.backends.cpu.get_cpu_capability()}")
         for threads in c.threads:

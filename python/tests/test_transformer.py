@@ -167,3 +167,39 @@ def test_token_types():
             actual.forward(tokens, 0)
     with pytest.raises(IndexError):
         actual.forward([1] * (SEQ_LEN + 1), 0)
+
+
+WEIGHT_TYPES = [(tl.bfloat16_weights, torch.bfloat16), (tl.float16_weights, torch.float16)]
+
+
+@pytest.mark.parametrize("module,dtype", WEIGHT_TYPES)
+def test_weight_types(module, dtype):
+    """Logits are those of PyTorch with the same rounded weights, and exactly those of a float32 model with them."""
+    config = make_config(embed_dim=36)
+    model = randomize(reference.Transformer(**config))
+    weights = weights_of(model)
+    rounded = {name: value.to(dtype).float() for name, value in weights.items()}
+    model.load_state_dict(rounded)
+
+    actual = load(module.Transformer(tl.TransformerConfig(**config)), weights)  # rounds the weights itself
+    exact = load(tl.Transformer(tl.TransformerConfig(**config)), rounded)
+    tokens = random_tokens()
+    logits = actual(tokens, 0).numpy()
+    assert (logits == exact(tokens, 0).numpy()).all()
+    assert_close(actual(tokens, 0), model.double()(tokens), atol=1e-4)
+    check_sequence(actual, model, tokens)
+
+
+@pytest.mark.parametrize("module,dtype", WEIGHT_TYPES)
+def test_weights_are_rounded_like_pytorch(module, dtype):
+    weight = torch.randn(300, 100) * torch.logspace(-9, 6, 100)  # some are too small or too large for float16
+    layer = load(module.Linear(100, 300), {"weight": weight})
+    assert (layer.weight.numpy() == weight.to(dtype).float().numpy()).all()
+
+
+def test_loading_float16_weights():
+    weight = torch.randn(3, 4).half()
+    for module in (tl, tl.bfloat16_weights, tl.float16_weights):
+        layer = load(module.Linear(4, 3), {"weight": weight})
+        expected = weight.bfloat16() if module is tl.bfloat16_weights else weight
+        assert (layer.weight.numpy() == expected.float().numpy()).all()

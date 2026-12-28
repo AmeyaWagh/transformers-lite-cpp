@@ -216,7 +216,9 @@ void bindModule(Class &cls) {
                 if (!array) {
                     throw py::type_error("weight '" + name + "' cannot be converted to an array");
                 }
-                views[name] = tensors.emplace(name, tensorFromArray(array)).first->second;
+                // Weights saved as float16 become float32 without loss.
+                const bool is_half = array.dtype().kind() == 'f' && array.itemsize() == 2;
+                views[name] = tensors.emplace(name, tensorFromArray(is_half ? py::array(array.attr("astype")("float32")) : array)).first->second;
             }
             return self.m_layer.loadStateDict(views, mapping.value_or(WeightMapping()), strict);
         },
@@ -273,8 +275,10 @@ struct PyTransformerCache {
 };
 
 // ── Layers ────────────────────────────────────────────────────────────────────
-// forward() copies its result because the library reuses the output buffer on the next call.
+// forward() copies its result because the library reuses the output buffer on the next call. DType is the library's: float, or
+// a struct like BFloat16Weights.
 
+template <class DType>
 class PyLinear {
  public:
     PyLinear(int inFeatures, int outFeatures) : m_layer(positive("in_features", inFeatures), positive("out_features", outFeatures)) {}
@@ -284,11 +288,16 @@ class PyLinear {
         return {m_layer.forward(input)};
     }
 
-    [[nodiscard]] FloatTensor weight() const { return {m_layer.weight()}; }
+    [[nodiscard]] FloatTensor weight() const {
+        FloatTensor result(m_layer.weight().shape());
+        CPU::copy(m_layer.weight().data(), result.data(), result.size());
+        return result;
+    }
 
-    Linear<CPU, float> m_layer;
+    Linear<CPU, DType> m_layer;
 };
 
+template <class DType>
 class PyRMSNorm {
  public:
     explicit PyRMSNorm(int normalizedShape) : m_layer(positive("normalized_shape", normalizedShape)) {}
@@ -298,7 +307,7 @@ class PyRMSNorm {
         return {m_layer.forward(input)};
     }
 
-    RMSNorm<CPU, float> m_layer;
+    RMSNorm<CPU, DType> m_layer;
 };
 
 /** @brief Convert an int, or an array or CPU torch tensor of integers, checking that all are in [0, limit). */
@@ -319,15 +328,17 @@ Tensor<CPU, int> toTokens(const std::string &name, const py::object &input, size
     return tokens;
 }
 
+template <class DType>
 class PyEmbedding {
  public:
     PyEmbedding(int numEmbeddings, int embeddingDim) : m_layer(positive("num_embeddings", numEmbeddings), positive("embedding_dim", embeddingDim)) {}
 
     FloatTensor forward(const py::object &input) { return {m_layer.forward(toTokens("input", input, m_layer.numEmbeddings()))}; }
 
-    Embedding<CPU, float> m_layer;
+    Embedding<CPU, DType> m_layer;
 };
 
+template <class DType>
 class PyFeedForward {
  public:
     PyFeedForward(int embedDim, int hiddenDim) : m_layer(positive("embed_dim", embedDim), positive("hidden_dim", hiddenDim)) {}
@@ -337,7 +348,7 @@ class PyFeedForward {
         return {m_layer.forward(input)};
     }
 
-    FeedForward<CPU, float> m_layer;
+    FeedForward<CPU, DType> m_layer;
 };
 
 /** @brief Key/value width per position, after validating the head configuration. */
@@ -346,6 +357,7 @@ size_t checkedKvDim(size_t embedDim, int numHeads, int numKvHeads) {
     return embedDim / static_cast<size_t>(numHeads) * static_cast<size_t>(numKvHeads);
 }
 
+template <class DType>
 class PyMultiheadAttention {
  public:
     PyMultiheadAttention(int embedDim, int numHeads, std::optional<int> numKvHeads)
@@ -360,9 +372,10 @@ class PyMultiheadAttention {
 
     [[nodiscard]] size_t kvDim() const { return m_layer.kvDim(); }
 
-    MultiheadAttention<CPU, float> m_layer;
+    MultiheadAttention<CPU, DType> m_layer;
 };
 
+template <class DType>
 class PyTransformerBlock {
  public:
     PyTransformerBlock(int embedDim, int numHeads, int numKvHeads, int hiddenDim)
@@ -375,9 +388,10 @@ class PyTransformerBlock {
 
     [[nodiscard]] size_t kvDim() const { return m_layer.kvDim(); }
 
-    TransformerBlock<CPU, float> m_layer;
+    TransformerBlock<CPU, DType> m_layer;
 };
 
+template <class DType>
 class PyTransformer {
  public:
     explicit PyTransformer(const TransformerConfig &config) : m_layer(config), m_config(config), m_position(config.seq_len) {}
@@ -404,7 +418,7 @@ class PyTransformer {
 
     [[nodiscard]] TransformerConfig config() const { return m_config; }
 
-    Transformer<CPU, float> m_layer;
+    Transformer<CPU, DType> m_layer;
 
  private:
     TransformerConfig m_config;
@@ -417,6 +431,52 @@ TransformerConfig makeConfig(int embedDim, int hiddenDim, int numLayers, int num
     }
     requireHeads(embedDim, numHeads, numKvHeads);
     return {embedDim, hiddenDim, numLayers, numHeads, numKvHeads, vocabSize, seqLen};
+}
+
+/** @brief Add the classes for all layers with weights of one type to a module. */
+template <class DType>
+void bindLayers(py::module_ &m) {
+    // Constructors take sizes and initialize random weights; load_state_dict replaces them.
+    py::class_<PyLinear<DType>> linearClass(m, "Linear", "Linear layer without bias.");
+    linearClass.def(py::init<int, int>(), py::arg("in_features"), py::arg("out_features"))
+        .def_property_readonly("weight", &PyLinear<DType>::weight, "A copy of the weight (out_features, in_features).")
+        .def("forward", &PyLinear<DType>::forward, py::arg("input"));
+    bindModule<PyLinear<DType>>(linearClass);
+
+    py::class_<PyRMSNorm<DType>> pyRMSNorm(m, "RMSNorm", "RMS normalization of the last dimension with eps=1e-5.");
+    pyRMSNorm.def(py::init<int>(), py::arg("normalized_shape")).def("forward", &PyRMSNorm<DType>::forward, py::arg("input"));
+    bindModule<PyRMSNorm<DType>>(pyRMSNorm);
+
+    py::class_<PyEmbedding<DType>> pyEmbedding(m, "Embedding", "Lookup table with one vector per token.");
+    pyEmbedding.def(py::init<int, int>(), py::arg("num_embeddings"), py::arg("embedding_dim"))
+        .def("forward", &PyEmbedding<DType>::forward, py::arg("input"), "Return the vectors (..., embedding_dim) of integers of any shape.");
+    bindModule<PyEmbedding<DType>>(pyEmbedding);
+
+    py::class_<PyFeedForward<DType>> pyFeedForward(m, "FeedForward");
+    pyFeedForward.def(py::init<int, int>(), py::arg("embed_dim"), py::arg("hidden_dim")).def("forward", &PyFeedForward<DType>::forward, py::arg("input"));
+    bindModule<PyFeedForward<DType>>(pyFeedForward);
+
+    py::class_<PyMultiheadAttention<DType>> pyMultiheadAttention(m, "MultiheadAttention", "Multi-head self-attention with RoPE and a KV cache.");
+    pyMultiheadAttention.def(py::init<int, int, std::optional<int>>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads") = py::none())
+        .def_property_readonly("kv_dim", &PyMultiheadAttention<DType>::kvDim, "Key/value width, for creating a KVCache.")
+        .def("forward", &PyMultiheadAttention<DType>::forward, py::arg("query"), py::arg("key"), py::arg("value"), py::arg("cache"), py::arg("pos"),
+             "Causal attention for (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim) starting at position pos. For self-attention, pass the same "
+             "tensor three times.");
+    bindModule<PyMultiheadAttention<DType>>(pyMultiheadAttention);
+
+    py::class_<PyTransformerBlock<DType>> pyTransformerBlock(m, "TransformerBlock");
+    pyTransformerBlock.def(py::init<int, int, int, int>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads"), py::arg("hidden_dim"))
+        .def_property_readonly("kv_dim", &PyTransformerBlock<DType>::kvDim, "Key/value width, for creating a KVCache.")
+        .def("forward", &PyTransformerBlock<DType>::forward, py::arg("input"), py::arg("cache"), py::arg("pos"));
+    bindModule<PyTransformerBlock<DType>>(pyTransformerBlock);
+
+    py::class_<PyTransformer<DType>> pyTransformer(m, "Transformer");
+    pyTransformer.def(py::init<const TransformerConfig &>(), py::arg("config"))
+        .def_property_readonly("config", &PyTransformer<DType>::config)
+        .def("make_cache", &PyTransformer<DType>::makeCache, py::arg("batch_size") = 1, "Return an empty cache for one sequence or a batch of them.")
+        .def("forward", &PyTransformer<DType>::forward, py::arg("tokens"), py::arg("pos"), py::arg("cache") = py::none(),
+             "Return the logits (..., vocab_size) for an int, (seq,) or (batch, seq) tokens. Without a cache, uses one owned by the model.");
+    bindModule<PyTransformer<DType>>(pyTransformer);
 }
 
 } // namespace
@@ -467,26 +527,6 @@ PYBIND11_MODULE(transformers_lite, m) {
 
     m.def("manual_seed", &manualSeed, py::arg("seed"), "Seed random weight initialization. The values differ from PyTorch's.");
 
-    // Constructors take sizes and initialize random weights; load_state_dict replaces them.
-    py::class_<PyLinear> linearClass(m, "Linear", "Linear layer without bias.");
-    linearClass.def(py::init<int, int>(), py::arg("in_features"), py::arg("out_features"))
-        .def_property_readonly("weight", &PyLinear::weight, "A copy of the weight (out_features, in_features).")
-        .def("forward", &PyLinear::forward, py::arg("input"));
-    bindModule<PyLinear>(linearClass);
-
-    py::class_<PyRMSNorm> pyRMSNorm(m, "RMSNorm", "RMS normalization of the last dimension with eps=1e-5.");
-    pyRMSNorm.def(py::init<int>(), py::arg("normalized_shape")).def("forward", &PyRMSNorm::forward, py::arg("input"));
-    bindModule<PyRMSNorm>(pyRMSNorm);
-
-    py::class_<PyEmbedding> pyEmbedding(m, "Embedding", "Lookup table with one vector per token.");
-    pyEmbedding.def(py::init<int, int>(), py::arg("num_embeddings"), py::arg("embedding_dim"))
-        .def("forward", &PyEmbedding::forward, py::arg("input"), "Return the vectors (..., embedding_dim) of integers of any shape.");
-    bindModule<PyEmbedding>(pyEmbedding);
-
-    py::class_<PyFeedForward> pyFeedForward(m, "FeedForward");
-    pyFeedForward.def(py::init<int, int>(), py::arg("embed_dim"), py::arg("hidden_dim")).def("forward", &PyFeedForward::forward, py::arg("input"));
-    bindModule<PyFeedForward>(pyFeedForward);
-
     py::class_<PyKVCache>(m, "KVCache", "Keys and values of a sequence, or a batch of them, for one MultiheadAttention or TransformerBlock.")
         .def(py::init<int, int, int>(), py::arg("seq_len"), py::arg("kv_dim"), py::arg("batch_size") = 1)
         .def_property_readonly(
@@ -499,20 +539,6 @@ PYBIND11_MODULE(transformers_lite, m) {
             "length", [](const PyTransformerCache &self) { return self.position.filled(); }, "Number of positions filled.")
         .def("copy", [](const PyTransformerCache &self) { return PyTransformerCache(self); }, "Return an independent copy, to branch the sequence.");
 
-    py::class_<PyMultiheadAttention> pyMultiheadAttention(m, "MultiheadAttention", "Multi-head self-attention with RoPE and a KV cache.");
-    pyMultiheadAttention.def(py::init<int, int, std::optional<int>>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads") = py::none())
-        .def_property_readonly("kv_dim", &PyMultiheadAttention::kvDim, "Key/value width, for creating a KVCache.")
-        .def("forward", &PyMultiheadAttention::forward, py::arg("query"), py::arg("key"), py::arg("value"), py::arg("cache"), py::arg("pos"),
-             "Causal attention for (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim) starting at position pos. For self-attention, pass the same "
-             "tensor three times.");
-    bindModule<PyMultiheadAttention>(pyMultiheadAttention);
-
-    py::class_<PyTransformerBlock> pyTransformerBlock(m, "TransformerBlock");
-    pyTransformerBlock.def(py::init<int, int, int, int>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads"), py::arg("hidden_dim"))
-        .def_property_readonly("kv_dim", &PyTransformerBlock::kvDim, "Key/value width, for creating a KVCache.")
-        .def("forward", &PyTransformerBlock::forward, py::arg("input"), py::arg("cache"), py::arg("pos"));
-    bindModule<PyTransformerBlock>(pyTransformerBlock);
-
     py::class_<TransformerConfig>(m, "TransformerConfig")
         .def(py::init(&makeConfig), py::kw_only(), py::arg("embed_dim"), py::arg("hidden_dim"), py::arg("num_layers"), py::arg("num_heads"),
              py::arg("num_kv_heads"), py::arg("vocab_size"), py::arg("seq_len"))
@@ -524,11 +550,10 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def_readonly("vocab_size", &TransformerConfig::vocab_size)
         .def_readonly("seq_len", &TransformerConfig::seq_len);
 
-    py::class_<PyTransformer> pyTransformer(m, "Transformer");
-    pyTransformer.def(py::init<const TransformerConfig &>(), py::arg("config"))
-        .def_property_readonly("config", &PyTransformer::config)
-        .def("make_cache", &PyTransformer::makeCache, py::arg("batch_size") = 1, "Return an empty cache for one sequence or a batch of them.")
-        .def("forward", &PyTransformer::forward, py::arg("tokens"), py::arg("pos"), py::arg("cache") = py::none(),
-             "Return the logits (..., vocab_size) for an int, (seq,) or (batch, seq) tokens. Without a cache, uses one owned by the model.");
-    bindModule<PyTransformer>(pyTransformer);
+    // The layers are in this module with float32 weights, and in a submodule for each other weight type.
+    bindLayers<float>(m);
+    py::module_ bfloat16_weights = m.def_submodule("bfloat16_weights", "The layers with weights stored as bfloat16. They calculate in float32.");
+    bindLayers<BFloat16Weights>(bfloat16_weights);
+    py::module_ float16_weights = m.def_submodule("float16_weights", "The layers with weights stored as float16. They calculate in float32.");
+    bindLayers<Float16Weights>(float16_weights);
 }
