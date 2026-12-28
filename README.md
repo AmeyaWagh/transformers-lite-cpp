@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/AmeyaWagh/transformers-lite-cpp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AmeyaWagh/transformers-lite-cpp/actions/workflows/ci.yml?query=branch%3Amain)
 
-Transformer inference in C++. A header-only library providing tensor operations and transformer building blocks.
+Transformer inference in C++. A header-only library providing tensor operations and transformer building blocks, with names and behavior that [follow PyTorch](#coming-from-pytorch).
 
 The library has **zero external dependencies** — it relies only on the C++ standard library. OpenMP `#pragma` directives are used in a few hot loops for optional parallelism but are silently ignored by compilers without OpenMP support.
 
@@ -37,7 +37,7 @@ cd build && ctest --output-on-failure
 | `BUILD_TESTS` | `OFF` | Build the C++ tests (fetches GoogleTest) |
 | `BUILD_PYTHON` | `OFF` | Build the Python bindings (fetches pybind11); requires `ENABLE_ASAN=OFF` |
 | `ENABLE_ASAN` | `ON` | Build this project's targets with AddressSanitizer |
-| `ENABLE_AVX512` | `OFF` | Use the AVX-512 kernels; the CPU must support AVX-512F |
+| `ENABLE_AVX512` | `OFF` | Use the [AVX-512 kernels](#avx-512); the CPU must support AVX-512F |
 | `ENABLE_CUDA` | `OFF` | CUDA backend, not implemented yet |
 
 ## Python bindings (optional)
@@ -81,7 +81,17 @@ layer.load_state_dict({"weight": np.ones((4, 3), dtype=np.float32)})  # NumPy ar
 layer.forward(tl.Tensor(np.ones(3, dtype=np.float32)))
 ```
 
-The module also exposes the ops, `FeedForward`, `MultiheadAttention`, `TransformerBlock` and `Transformer`. See `python/tests` for comparisons against PyTorch.
+A whole model works the same way:
+
+```python
+config = tl.TransformerConfig(embed_dim=32, hidden_dim=64, num_layers=2, num_heads=4, num_kv_heads=2, vocab_size=100, seq_len=16)
+model = tl.Transformer(config)
+cache = model.make_cache()
+model.forward([5, 17, 42], 0, cache)  # logits (3, 100) for positions 0 to 2
+model.forward(7, 3, cache)            # logits (100,) for position 3
+```
+
+The module also exposes the ops, `FeedForward`, `MultiheadAttention`, `TransformerBlock` and `KVCache`. See `python/tests` for comparisons against PyTorch.
 
 ## Usage
 
@@ -113,6 +123,31 @@ int main() {
     std::cout << y(0) << " " << y(1) << "\n"; // 2 4
 }
 ```
+
+### Coming from PyTorch
+
+Arguments have PyTorch's names and order where there is a counterpart: `embed_dim`, `num_heads` and `input` in Python, and the same in camelCase in C++ (`embedDim`).
+
+| PyTorch | C++ | Python |
+|---|---|---|
+| `a + b`, `a - b`, `a * b`, `a / b` | same, for equal shapes (no broadcasting) | same |
+| `torch.matmul(input, other)` | `matmul(input, other)`, `other` must be 2-D | `tl.matmul(input, other)` |
+| `F.linear(input, weight)` | `linear(input, weight)` | `tl.linear(input, weight)` |
+| `F.silu(input)` | `silu(input)` | `tl.silu(input)` |
+| `F.rms_norm(input, (n,), weight, eps=1e-5)` | `rmsNorm(input, weight)` | `tl.rms_norm(input, weight)` |
+| `F.scaled_dot_product_attention(q, k, v, is_causal=True)` | `scaledDotProductAttention(q, k, v, scratch, true)` | `tl.scaled_dot_product_attention(q, k, v, is_causal=True)` |
+| `x.transpose(0, 1)`, `x.narrow(1, 0, 2)`, `x.view(2, 3)` | same, but `x.view(Shape(2, 3))` | same |
+| `nn.Linear(in, out, bias=False)` | `Linear<CPU, float>(in, out)` | `tl.Linear(in, out)` |
+| `nn.MultiheadAttention(embed_dim, num_heads, bias=False, batch_first=True)` | `MultiheadAttention<CPU, float>(embedDim, numHeads)` | `tl.MultiheadAttention(embed_dim, num_heads)` |
+| `layer.load_state_dict(weights)` | `layer.loadStateDict(weights)` | `layer.load_state_dict(weights)` |
+| `torch.manual_seed(42)` | `manualSeed(42)` | `tl.manual_seed(42)` |
+
+The main differences:
+
+- Call `layer.forward(x)`; `layer(x)` isn't supported.
+- `MultiheadAttention` is always causal, applies rotary position embeddings (RoPE), and takes a `KVCache` and a position. Its weights are named `wq`, `wk`, `wv` and `wo`.
+- `TransformerBlock` is a Llama-style decoder block: RMSNorm, attention, RMSNorm, then a SwiGLU `FeedForward`, each half with a residual connection. There is no encoder or cross-attention.
+- There are no gradients, bias, dropout or attention masks.
 
 ### Views
 
@@ -199,6 +234,19 @@ model.forward(TensorView<int>(prompts.data(), Shape(2, 3)), 0, batchCache); // (
 ```
 
 Sequences in a batch advance together, so their prompts must have the same length. Feed positions in order from 0. The returned logits are overwritten by the next `forward` call, and a model must not be used from several threads at once. `MultiheadAttention` and `TransformerBlock` always take a `KVCache` argument.
+
+To call a layer that uses attention yourself, create the cache with its sizes:
+
+```cpp
+MultiheadAttention<CPU, float> attention(16, 4);
+KVCache<CPU, float> cache(/*seqLen=*/32, attention.kvDim());
+Tensor<CPU, float> x = normalTensor<CPU, float>(Shape(5, 16)); // (seq, embed_dim)
+attention.forward(x, x, x, cache, 0);                         // (5, 16), positions 0 to 4
+```
+
+### AVX-512
+
+Build with `-DENABLE_AVX512=ON`, or compile your own project with `-mavx512f`. It applies to `float` tensors and covers every op except `rope`, which runs as plain C++. Results can differ from the plain kernels in the last digits. Compile with optimizations (`-O3`, or `-DCMAKE_BUILD_TYPE=Release`) and OpenMP (`-fopenmp`) for the best speed.
 
 ## Adding your own op and layer
 
@@ -322,5 +370,5 @@ Tensor<CPU, float> &output = adapter.forward(input);                  // (2, 5, 
 If the compiler's own optimization of `evalInto` isn't fast enough, add a kernel to the library, as the built-in ops do:
 
 1. Add the method to `Ops<CPU, T>` in `include/transformers-lite/core/ops/cpu_ops.hpp`.
-2. Add an AVX-512 implementation in `include/transformers-lite/core/ops/avx512_ops.hpp` under `#ifdef __AVX512F__`, then dispatch with `if constexpr` inside the `Ops<CPU, T>` method.
+2. Add an AVX-512 implementation in `include/transformers-lite/core/ops/avx512_ops.hpp` under `#ifdef __AVX512F__`, then dispatch with `if constexpr` inside the `Ops<CPU, T>` method. `expAVX512` there computes `exp` for 16 floats at once.
 3. Give your struct a `Device` template parameter as well, and call `Ops<Device, T>::yourMethod(...)` from `evalInto`.
