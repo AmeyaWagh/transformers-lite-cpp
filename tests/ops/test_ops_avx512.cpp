@@ -157,6 +157,25 @@ TEST(ArithmeticAVX512, MatchesScalarReference) {
     }
 }
 
+// ── matrix products ───────────────────────────────────────────────────────────
+
+TEST(MatmulByColumnAVX512, IsIdenticalToSingleDotProducts) {
+    // Row and column counts around the block size of 6 by 4
+    for (const size_t inner : {1, 15, 16, 17, 48, 50}) {
+        for (size_t rows = 1; rows <= 18; ++rows) {
+            for (size_t cols = 1; cols <= 9; ++cols) {
+                const auto input = wave(rows * inner, 0.7f), other = wave(cols * inner, 1.3f);
+                std::vector<float> out(rows * cols);
+                Ops<CPU, float>::matmulByColumn(out.data(), input.data(), other.data(), inner, cols, rows);
+                for (size_t r = 0; r < rows; ++r)
+                    for (size_t c = 0; c < cols; ++c)
+                        ASSERT_EQ(out[(r * cols) + c], dotAVX512(other.data() + (c * inner), input.data() + (r * inner), inner))
+                            << "inner " << inner << ", " << rows << " x " << cols << ", at " << r << " " << c;
+            }
+        }
+    }
+}
+
 // ── attention ─────────────────────────────────────────────────────────────────────
 
 TEST(ScaledDotProductAttentionAVX512, ZeroQKGivesUniformAttentionOverV) {

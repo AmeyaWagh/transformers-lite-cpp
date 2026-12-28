@@ -2,6 +2,12 @@
 
 The version number is set in `CMakeLists.txt`, and the Python package uses the same one. Until 1.0.0, a new minor version (0.x.0) can contain breaking changes.
 
+## Unreleased
+
+### Changed
+
+- With AVX-512, `linear` on 6 or more rows is up to 2.7x faster, which makes a 128-token prompt about twice as fast. Results are identical.
+
 ## 0.2.0 (unreleased)
 
 Refactors the layers to look and behave more like PyTorch's ([#5](https://github.com/AmeyaWagh/transformers-lite-cpp/pull/5)).
