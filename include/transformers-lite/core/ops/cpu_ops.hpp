@@ -69,9 +69,22 @@ struct Ops<CPU, T> {
         if constexpr (kCPUAccelerator == CPUAccelerator::AVX512 && std::is_same_v<T, float>) {
             return static_cast<T>(dotAVX512(lhs, rhs, len));
         } else {
+            // The compiler may not reorder floating-point additions, so with a single sum it can't use SIMD. With several, it
+            // can add to all of them at once. The order is the same in every build, whichever SIMD instructions it has.
+            constexpr size_t num_sums = 16;
+            T sums[num_sums] = {};
+            size_t i = 0;
+            for (; i + num_sums <= len; i += num_sums) {
+                for (size_t s = 0; s < num_sums; ++s) {
+                    sums[s] += lhs[i + s] * rhs[i + s];
+                }
+            }
             T val = T(0);
-            for (size_t i = 0; i < len; ++i) {
+            for (; i < len; ++i) {
                 val += lhs[i] * rhs[i];
+            }
+            for (const T sum : sums) {
+                val += sum;
             }
             return val;
         }

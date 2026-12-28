@@ -68,6 +68,21 @@ TEST(LinearCPU, ZeroVector) {
     EXPECT_FLOAT_EQ(out(1), 0.f);
 }
 
+TEST(DotCPU, IsCorrectForEveryLength) {
+    for (size_t len = 0; len <= 70; ++len) {
+        std::vector<float> a(len), b(len);
+        float expected = 0.f;
+        for (size_t i = 0; i < len; ++i) {
+            a[i] = static_cast<float>(i % 7) - 3.f; // small integers, so the result is exact in any order
+            b[i] = static_cast<float>(i % 5) + 1.f;
+            expected += a[i] * b[i];
+        }
+        EXPECT_EQ((Ops<CPU, float>::dot(a.data(), b.data(), len)), expected) << len;
+        const std::vector<double> c(a.begin(), a.end()), d(b.begin(), b.end());
+        EXPECT_EQ((Ops<CPU, double>::dot(c.data(), d.data(), len)), expected) << len;
+    }
+}
+
 // ── matmul ───────────────────────────────────────────────────────────────────
 
 TEST(MatmulCPU, MultipliesByColumnsOfOther) {
