@@ -257,5 +257,115 @@ inline void addScaledAVX512(float *out, const float *src, float scalar, size_t l
     }
 }
 
+/** @brief The sums of the 16 floats of each of four vectors. */
+inline __m128 sumEachAVX512(__m512 a, __m512 b, __m512 c, __m512 d) {
+    // Interleave a with c and b with d, then both results, so that each step adds up vectors that hold sums of all four.
+    const __m512 ac = _mm512_add_ps(_mm512_unpacklo_ps(a, c), _mm512_unpackhi_ps(a, c));
+    const __m512 bd = _mm512_add_ps(_mm512_unpacklo_ps(b, d), _mm512_unpackhi_ps(b, d));
+    const __m512 abcd = _mm512_add_ps(_mm512_unpacklo_ps(ac, bd), _mm512_unpackhi_ps(ac, bd));
+    const __m256 half = _mm256_add_ps(_mm512_castps512_ps256(abcd), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(abcd), 1)));
+    return _mm_add_ps(_mm256_castps256_ps128(half), _mm256_extractf128_ps(half, 1));
+}
+
+/**
+ * @brief Dot products of one vector with each of count rows, which are stride apart: out[r] = dot(rows + r * stride, vec).
+ *
+ * Takes 4 rows at a time. That is faster mostly because the sums of short rows, such as the keys of one attention head, are
+ * added up together at the end. The results can differ from dotAVX512 in the last digits.
+ */
+inline void dotEachAVX512(float *out, const float *vec, const float *rows, size_t stride, size_t len, size_t count) {
+    size_t r = 0;
+    for (; r + 4 <= count; r += 4) {
+        const float *row = rows + (r * stride);
+        __m512 sums[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
+        size_t i = 0;
+        for (; i + 16 <= len; i += 16) {
+            const __m512 x = _mm512_loadu_ps(vec + i);
+#pragma GCC unroll 4
+            for (size_t k = 0; k < 4; ++k) {
+                sums[k] = _mm512_fmadd_ps(x, _mm512_loadu_ps(row + (k * stride) + i), sums[k]);
+            }
+        }
+        if (i < len) {
+            const __mmask16 mask = firstAVX512(len - i);
+            const __m512 x = _mm512_maskz_loadu_ps(mask, vec + i);
+#pragma GCC unroll 4
+            for (size_t k = 0; k < 4; ++k) {
+                sums[k] = _mm512_fmadd_ps(x, _mm512_maskz_loadu_ps(mask, row + (k * stride) + i), sums[k]);
+            }
+        }
+        _mm_storeu_ps(out + r, sumEachAVX512(sums[0], sums[1], sums[2], sums[3]));
+    }
+    for (; r < count; ++r) {
+        out[r] = dotAVX512(rows + (r * stride), vec, len);
+    }
+}
+
+/** @brief weightedSumAVX512 for Vectors vectors of the output. mask selects the elements of the last one. */
+template <size_t Vectors>
+inline void weightedSumBlockAVX512(float *out, const float *weights, const float *rows, size_t stride, size_t count, __mmask16 mask) {
+    // Each output has 4 sums, for rows 0, 4, 8, ..., rows 1, 5, 9, ... and so on, so that the CPU doesn't have to wait for one sum.
+    __m512 sums[4][Vectors];
+#pragma GCC unroll 4
+    for (size_t k = 0; k < 4; ++k) {
+#pragma GCC unroll 4
+        for (size_t v = 0; v < Vectors; ++v) {
+            sums[k][v] = _mm512_setzero_ps();
+        }
+    }
+    const auto addRow = [&](size_t r, size_t k) {
+        const __m512 weight = _mm512_set1_ps(weights[r]);
+        const float *row = rows + (r * stride);
+#pragma GCC unroll 4
+        for (size_t v = 0; v + 1 < Vectors; ++v) {
+            sums[k][v] = _mm512_fmadd_ps(weight, _mm512_loadu_ps(row + (v * 16)), sums[k][v]);
+        }
+        constexpr size_t last = Vectors - 1;
+        sums[k][last] = _mm512_fmadd_ps(weight, _mm512_maskz_loadu_ps(mask, row + (last * 16)), sums[k][last]);
+    };
+    size_t r = 0;
+    for (; r + 4 <= count; r += 4) {
+        addRow(r, 0);
+        addRow(r + 1, 1);
+        addRow(r + 2, 2);
+        addRow(r + 3, 3);
+    }
+    for (size_t k = 0; r < count; ++r, ++k) {
+        addRow(r, k);
+    }
+#pragma GCC unroll 4
+    for (size_t v = 0; v < Vectors; ++v) {
+        const __m512 total = _mm512_add_ps(_mm512_add_ps(sums[0][v], sums[1][v]), _mm512_add_ps(sums[2][v], sums[3][v]));
+        if (v + 1 < Vectors) {
+            _mm512_storeu_ps(out + (v * 16), total);
+        } else {
+            _mm512_mask_storeu_ps(out + (v * 16), mask, total);
+        }
+    }
+}
+
+/** @brief Sum of count rows, which are stride apart, each multiplied by its weight. Keeps the output in registers until the end. */
+inline void weightedSumAVX512(float *out, const float *weights, const float *rows, size_t stride, size_t len, size_t count) {
+    constexpr size_t block_len = 4 * 16; // with 4 sums per output, this fits in the registers
+    for (size_t i = 0; i < len; i += block_len) {
+        const size_t num_vectors = (std::min(len - i, block_len) + 15) / 16;
+        const __mmask16 mask = firstAVX512(len - i - ((num_vectors - 1) * 16));
+        switch (num_vectors) {
+        case 1:
+            weightedSumBlockAVX512<1>(out + i, weights, rows + i, stride, count, mask);
+            break;
+        case 2:
+            weightedSumBlockAVX512<2>(out + i, weights, rows + i, stride, count, mask);
+            break;
+        case 3:
+            weightedSumBlockAVX512<3>(out + i, weights, rows + i, stride, count, mask);
+            break;
+        default:
+            weightedSumBlockAVX512<4>(out + i, weights, rows + i, stride, count, mask);
+            break;
+        }
+    }
+}
+
 } // namespace transformers_lite
 #endif // __AVX512F__
