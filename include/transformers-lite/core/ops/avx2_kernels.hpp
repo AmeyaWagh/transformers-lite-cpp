@@ -9,6 +9,9 @@
 
 namespace transformers_lite {
 
+// Intrinsics take pointers to vector types, and GCC warns about std::array<__m256, N>.
+// NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast, cppcoreguidelines-avoid-c-arrays, modernize-avoid-c-arrays)
+
 // Only the kernels that a compiler doesn't already generate well from a plain loop. As in avx512_kernels.hpp, those that
 // multiply and add handle the end of an array with a mask, so that every element is computed in the same way.
 
@@ -202,9 +205,8 @@ struct AVX2Kernels : PlainKernels<float> {
         constexpr size_t block_cols = 3;
         constexpr size_t min_rows = 8;
         const size_t num_blocks = (cols + block_cols - 1) / block_cols;
-        size_t b;
-#pragma omp parallel for private(b)
-        for (b = 0; b < num_blocks; b++) {
+#pragma omp parallel for
+        for (size_t b = 0; b < num_blocks; b++) {
             const size_t begin = b * block_cols;
             const size_t end = std::min(begin + block_cols, cols);
             if (numRows >= min_rows && end - begin == block_cols) {
@@ -225,8 +227,8 @@ struct AVX2Kernels : PlainKernels<float> {
         x = _mm256_min_ps(_mm256_set1_ps(89.0F), _mm256_max_ps(_mm256_set1_ps(-104.0F), x));
 
         const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504F)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        // ln(2) is subtracted in two parts, to keep the digits that a single float would lose.
-        __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375F), x);
+        // ln(2) is subtracted in two parts, to keep the digits that a single float would lose. The first part is rounded on purpose.
+        __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375F), x); // NOLINT(modernize-use-std-numbers)
         r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4F), r);
 
         __m256 poly = _mm256_set1_ps(1.9875691500e-4F);
@@ -333,10 +335,10 @@ struct AVX2Kernels : PlainKernels<float> {
         // Each output has 4 sums, for rows 0, 4, 8, ..., rows 1, 5, 9, ... and so on, so that the CPU doesn't have to wait for one sum.
         __m256 sums[4][Vectors];
 #pragma GCC unroll 4
-        for (size_t k = 0; k < 4; ++k) {
+        for (auto &row_sums : sums) {
 #pragma GCC unroll 4
-            for (size_t v = 0; v < Vectors; ++v) {
-                sums[k][v] = _mm256_setzero_ps();
+            for (auto &sum : row_sums) {
+                sum = _mm256_setzero_ps();
             }
         }
         const auto addRow = [&](size_t r, size_t k) {
@@ -390,6 +392,8 @@ struct AVX2Kernels : PlainKernels<float> {
         }
     }
 };
+
+// NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast, cppcoreguidelines-avoid-c-arrays, modernize-avoid-c-arrays)
 
 } // namespace transformers_lite
 #endif // __AVX2__ && __FMA__

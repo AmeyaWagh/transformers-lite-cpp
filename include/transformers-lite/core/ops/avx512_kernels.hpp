@@ -9,6 +9,9 @@
 
 namespace transformers_lite {
 
+// Intrinsics take pointers to vector types, and GCC warns about std::array<__m512, N>.
+// NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast, cppcoreguidelines-avoid-c-arrays, modernize-avoid-c-arrays)
+
 // Kernels that multiply and add handle the end of an array with a mask instead of a plain loop. A compiler may or may not
 // fuse a * b + c in a plain loop, depending on where it is inlined, and then the last digit of a result would differ
 // between, for example, one token and a batch.
@@ -224,9 +227,8 @@ struct AVX512Kernels : PlainKernels<float> {
         constexpr size_t block_rows = 6;
         constexpr size_t block_cols = 4;
         const size_t num_blocks = (cols + block_cols - 1) / block_cols;
-        size_t b;
-#pragma omp parallel for private(b)
-        for (b = 0; b < num_blocks; b++) {
+#pragma omp parallel for
+        for (size_t b = 0; b < num_blocks; b++) {
             const size_t begin = b * block_cols;
             const size_t end = std::min(begin + block_cols, cols);
             if (numRows >= block_rows && end - begin == block_cols) {
@@ -254,8 +256,8 @@ struct AVX512Kernels : PlainKernels<float> {
         x = _mm512_min_ps(_mm512_set1_ps(89.0F), _mm512_max_ps(_mm512_set1_ps(-104.0F), x));
 
         const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504F)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        // ln(2) is subtracted in two parts, to keep the digits that a single float would lose.
-        __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693359375F), x);
+        // ln(2) is subtracted in two parts, to keep the digits that a single float would lose. The first part is rounded on purpose.
+        __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693359375F), x); // NOLINT(modernize-use-std-numbers)
         r = _mm512_fnmadd_ps(n, _mm512_set1_ps(-2.12194440e-4F), r);
 
         __m512 poly = _mm512_set1_ps(1.9875691500e-4F);
@@ -358,10 +360,10 @@ struct AVX512Kernels : PlainKernels<float> {
         // Each output has 4 sums, for rows 0, 4, 8, ..., rows 1, 5, 9, ... and so on, so that the CPU doesn't have to wait for one sum.
         __m512 sums[4][Vectors];
 #pragma GCC unroll 4
-        for (size_t k = 0; k < 4; ++k) {
+        for (auto &row_sums : sums) {
 #pragma GCC unroll 4
-            for (size_t v = 0; v < Vectors; ++v) {
-                sums[k][v] = _mm512_setzero_ps();
+            for (auto &sum : row_sums) {
+                sum = _mm512_setzero_ps();
             }
         }
         const auto addRow = [&](size_t r, size_t k) {
@@ -418,6 +420,8 @@ struct AVX512Kernels : PlainKernels<float> {
         }
     }
 };
+
+// NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast, cppcoreguidelines-avoid-c-arrays, modernize-avoid-c-arrays)
 
 } // namespace transformers_lite
 #endif // __AVX512F__

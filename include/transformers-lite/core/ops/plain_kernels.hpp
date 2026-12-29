@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <type_traits>
@@ -66,7 +67,7 @@ struct PlainKernels {
         // The compiler may not reorder floating-point additions, so with a single sum it can't use SIMD. With several, it
         // can add to all of them at once. The order is the same in every build, whichever SIMD instructions it has.
         constexpr size_t num_sums = 16;
-        T sums[num_sums] = {};
+        std::array<T, num_sums> sums{};
         size_t i = 0;
         for (; i + num_sums <= len; i += num_sums) {
             for (size_t s = 0; s < num_sums; ++s) {
@@ -101,9 +102,8 @@ struct PlainKernels {
     /** @brief out (numRows, cols) = input (numRows, inner) @ other (inner, cols), for other stored column by column: each output is one dot product. */
     template <ConvertsTo<T> W>
     static void matmulByColumn(T *out, const T *input, const W *other, size_t inner, size_t cols, size_t numRows) {
-        size_t c;
-#pragma omp parallel for private(c)
-        for (c = 0; c < cols; c++) {
+#pragma omp parallel for
+        for (size_t c = 0; c < cols; c++) {
             if constexpr (!std::is_same_v<W, T>) {
                 if (numRows > 1) { // convert the column only once
                     const std::vector<T> column(other + (c * inner), other + ((c + 1) * inner));

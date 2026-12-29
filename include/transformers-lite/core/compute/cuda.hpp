@@ -1,7 +1,9 @@
 #pragma once
+
+#ifdef TRANSFORMERS_CUDA_ENABLED
 #include <cuda_runtime.h>
 
-#include "xpu.hpp"
+#include "xpu.hpp" // IWYU pragma: export
 
 namespace transformers_lite {
 
@@ -11,3 +13,4 @@ struct CUDA {
 };
 
 } // namespace transformers_lite
+#endif // TRANSFORMERS_CUDA_ENABLED

@@ -35,7 +35,8 @@ template <class Device, typename T>
     }
     if (config.scaling) {
         const RopeScaling &s = *config.scaling;
-        if (!(s.factor > 0 && s.original_seq_len > 0 && s.low_freq_factor > 0 && s.low_freq_factor < s.high_freq_factor)) {
+        const bool is_valid = s.factor > 0 && s.original_seq_len > 0 && s.low_freq_factor > 0 && s.low_freq_factor < s.high_freq_factor;
+        if (!is_valid) { // also for NaN
             throw std::invalid_argument("RopeScaling: all values must be positive, and low_freq_factor less than high_freq_factor");
         }
     }

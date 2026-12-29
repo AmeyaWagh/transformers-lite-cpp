@@ -1,16 +1,17 @@
 #pragma once
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <new>
 #include <type_traits>
 
 #include "../types.hpp"
-#include "xpu.hpp"
+#include "xpu.hpp" // IWYU pragma: export
 
 namespace transformers_lite {
 
 /** @brief CPU SIMD accelerators, auto-detected at compile time. */
-enum class CPUAccelerator { NONE, AVX2, AVX512 };
+enum class CPUAccelerator : uint8_t { NONE, AVX2, AVX512 };
 
 #if defined(__AVX512F__)
 inline constexpr CPUAccelerator kCPUAccelerator = CPUAccelerator::AVX512;

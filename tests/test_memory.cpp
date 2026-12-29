@@ -1,5 +1,9 @@
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <gtest/gtest.h>
+#include <memory>
+#include <new>
 
 #include <transformers-lite/core/tensor.hpp>
 
@@ -51,14 +55,30 @@ TEST(MemoryLifecycle, CopyConstructFromEmpty) {
     // a null pointer.
     Tensor<CPU, float> a;
     Tensor<CPU, float> b(a);
-    (void)b;
+    b.reShape(Shape(1));
+    EXPECT_EQ(a.data(), nullptr);
 }
 
 TEST(MemoryLifecycle, StartsAtACacheLine) {
+    const auto offset = [](const auto *data) { return reinterpret_cast<std::uintptr_t>(data) % 64; }; // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
     for (const size_t size : {1, 3, 100, 5000}) {
         const Memory<CPU, float> floats(size);
         const Memory<CPU, double> doubles(size);
-        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(floats.data()) % 64, 0U) << size;
-        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(doubles.data()) % 64, 0U) << size;
+        EXPECT_EQ(offset(floats.data()), 0U) << size;
+        EXPECT_EQ(offset(doubles.data()), 0U) << size;
     }
+}
+
+TEST(MemoryLifecycle, FillConstructor) {
+    // Placed on memory that isn't zero, so that a member left uninitialized is noticed.
+    using FloatMemory = Memory<CPU, float>;
+    alignas(FloatMemory) std::array<std::byte, sizeof(FloatMemory)> storage{};
+    storage.fill(std::byte{0xFF});
+    auto *memory = new (storage.data()) FloatMemory(2.5f, 3);
+    ASSERT_EQ(memory->size(), 3U);
+    ASSERT_NE(memory->data(), nullptr);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ((*memory)[i], 2.5f);
+    }
+    std::destroy_at(memory);
 }

@@ -131,9 +131,8 @@ struct RopeExpr {
             Ops<Device, T>::rope(out.data(), k.data(), pos, frequencies.data(), head_dim, embed_dim, kv_dim);
             return;
         }
-        size_t row;
-#pragma omp parallel for private(row)
-        for (row = 0; row < num_rows; ++row) {
+#pragma omp parallel for
+        for (size_t row = 0; row < num_rows; ++row) {
             Ops<Device, T>::rope(out.data() + (row * embed_dim), k.data() + (row * kv_dim), pos + static_cast<int>(row % seq), frequencies.data(), head_dim,
                                  embed_dim, kv_dim);
         }

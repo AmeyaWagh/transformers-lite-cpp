@@ -5,8 +5,8 @@
 
 #include "../compute/cpu.hpp"
 #include "../tensor.hpp"
-#include "avx2_kernels.hpp"
-#include "avx512_kernels.hpp"
+#include "avx2_kernels.hpp"   // IWYU pragma: keep
+#include "avx512_kernels.hpp" // IWYU pragma: keep
 #include "plain_kernels.hpp"
 
 namespace transformers_lite {
@@ -31,9 +31,8 @@ struct Ops<CPU, T> : CPUKernels<T> {
 
     /** @brief The same as matmulByColumn, but for other stored row by row: each output row is a weighted sum of the rows of other. */
     static void matmulByRow(T *out, const T *input, const T *other, size_t inner, size_t cols, size_t numRows) {
-        size_t r;
-#pragma omp parallel for private(r) if (numRows > 1)
-        for (r = 0; r < numRows; r++) {
+#pragma omp parallel for if (numRows > 1)
+        for (size_t r = 0; r < numRows; r++) {
             T *out_row = out + (r * cols);
             std::fill_n(out_row, cols, T(0));
             for (size_t i = 0; i < inner; i++) {
@@ -54,9 +53,8 @@ struct Ops<CPU, T> : CPUKernels<T> {
         // Starting threads takes a microsecond or two. One thread computes about 8 chunks in that time with AVX2 or AVX-512.
         constexpr size_t chunk_len = 1024;
         const size_t num_chunks = (len + chunk_len - 1) / chunk_len;
-        size_t i;
-#pragma omp parallel for private(i) if (num_chunks > 8)
-        for (i = 0; i < num_chunks; i++) {
+#pragma omp parallel for if (num_chunks > 8)
+        for (size_t i = 0; i < num_chunks; i++) {
             const size_t begin = i * chunk_len;
             Kernels::silu(out + begin, src + begin, std::min(chunk_len, len - begin));
         }
@@ -119,9 +117,8 @@ struct Ops<CPU, T> : CPUKernels<T> {
         const size_t value_stride = value.shape().stride(rank - 2);
         const size_t out_stride = out.shape().stride(rank - 2);
 
-        size_t i;
-#pragma omp parallel for private(i)
-        for (i = 0; i < batch_size * num_heads; i++) {
+#pragma omp parallel for
+        for (size_t i = 0; i < batch_size * num_heads; i++) {
             const size_t batch = i / num_heads;
             const size_t head = i % num_heads;
             const T *query_h = query.data() + headOffset(query.shape(), batch, head);

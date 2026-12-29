@@ -1,6 +1,5 @@
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -38,12 +37,12 @@ FloatTensor tensorFromArray(const py::array &array) {
         throw py::error_already_set();
     }
     FloatTensor tensor(Shape(std::vector<size_t>(array.shape(), array.shape() + array.ndim())));
-    tensor.copyFrom(const_cast<float *>(contiguous.data()), tensor.size());
+    tensor.copyFrom(contiguous.data(), tensor.size());
     return tensor;
 }
 
 py::tuple shapeTuple(const FloatTensor &tensor) {
-    return py::tuple(py::cast(tensor.shape().shapeVec()));
+    return {py::cast(tensor.shape().shapeVec())};
 }
 
 /** @brief Wrap the tensor's memory in an array; `owner` keeps the tensor alive as long as the array. */
@@ -53,7 +52,7 @@ py::array_t<float> arrayView(const py::object &owner) {
     for (const size_t stride : tensor.shape().strideVec()) {
         strides.push_back(static_cast<py::ssize_t>(stride * sizeof(float)));
     }
-    return py::array_t<float>(tensor.shape().shapeVec(), std::move(strides), tensor.data(), owner);
+    return {tensor.shape().shapeVec(), std::move(strides), tensor.data(), owner};
 }
 
 // ── Validation ────────────────────────────────────────────────────────────────
@@ -110,14 +109,14 @@ size_t checkedDim(const FloatTensor &tensor, int dim) {
 }
 
 FloatTensor pyTranspose(const FloatTensor &self, int dim0, int dim1) {
-    return FloatTensor(self.transpose(checkedDim(self, dim0), checkedDim(self, dim1)));
+    return {self.transpose(checkedDim(self, dim0), checkedDim(self, dim1))};
 }
 
 FloatTensor pyNarrow(const FloatTensor &self, int dim, int start, int length) {
     const size_t axis = checkedDim(self, dim);
     require(start >= 0, "start must not be negative");
     require(length > 0, "length must be positive: empty tensors are not supported");
-    return FloatTensor(self.narrow(axis, static_cast<size_t>(start), static_cast<size_t>(length)));
+    return {self.narrow(axis, static_cast<size_t>(start), static_cast<size_t>(length))};
 }
 
 FloatTensor pyView(const FloatTensor &self, const py::args &dims) {
@@ -127,7 +126,7 @@ FloatTensor pyView(const FloatTensor &self, const py::args &dims) {
         require(size > 0, "view dimensions must be positive");
         shape.push_back(static_cast<size_t>(size));
     }
-    return FloatTensor(self.view(Shape(shape)));
+    return {self.view(Shape(shape))};
 }
 
 // ── Ops ───────────────────────────────────────────────────────────────────────
@@ -219,7 +218,8 @@ void bindModule(Class &cls) {
                 }
                 // Weights saved as float16 become float32 without loss.
                 const bool is_half = array.dtype().kind() == 'f' && array.itemsize() == 2;
-                views[name] = tensors.emplace(name, tensorFromArray(is_half ? py::array(array.attr("astype")("float32")) : array)).first->second;
+                const FloatTensor &tensor = tensors.emplace(name, tensorFromArray(is_half ? py::array(array.attr("astype")("float32")) : array)).first->second;
+                views[name] = tensor.view(tensor.shape());
             }
             return self.m_layer.loadStateDict(views, mapping.value_or(WeightMapping()), strict);
         },
@@ -420,7 +420,7 @@ class PyTransformer {
 
     [[nodiscard]] TransformerConfig config() const { return m_config; }
 
-    Transformer<CPU, DType> m_layer;
+    Transformer<CPU, DType> m_layer; // NOLINT(cppcoreguidelines-non-private-member-variables-in-classes): used by bindModule
 
  private:
     TransformerConfig m_config;
@@ -435,7 +435,15 @@ TransformerConfig makeConfig(int embedDim, int hiddenDim, int numLayers, int num
     requireHeads(embedDim, numHeads, numKvHeads);
     require(normEps >= 0, "norm_eps must not be negative");
     (void)ropeFrequencies<CPU, float>(2, rope); // checks the settings
-    return {embedDim, hiddenDim, numLayers, numHeads, numKvHeads, vocabSize, seqLen, rope, normEps};
+    return {.embed_dim = embedDim,
+            .hidden_dim = hiddenDim,
+            .num_layers = numLayers,
+            .num_heads = numHeads,
+            .num_kv_heads = numKvHeads,
+            .vocab_size = vocabSize,
+            .seq_len = seqLen,
+            .rope = rope,
+            .norm_eps = normEps};
 }
 
 /** @brief Add the classes for all layers with weights of one type to a module. */
@@ -526,9 +534,9 @@ PYBIND11_MODULE(transformers_lite, m) {
     m.def("silu", [](const FloatTensor &input) { return evaluate(silu(input)); }, py::arg("input"));
     m.def("softmax", &pySoftmax, py::arg("input"));
     // before the functions and layers that have a RopeConfig as default argument
-    py::class_<RopeScaling>(m, "RopeScaling", "Llama 3.1's change to the RoPE frequencies, \"rope_type\": \"llama3\" in Hugging Face configs.")
+    py::class_<RopeScaling>(m, "RopeScaling", R"(Llama 3.1's change to the RoPE frequencies, "rope_type": "llama3" in Hugging Face configs.)")
         .def(py::init([](float factor, float lowFreqFactor, float highFreqFactor, float originalSeqLen) {
-                 return RopeScaling{factor, lowFreqFactor, highFreqFactor, originalSeqLen};
+                 return RopeScaling{.factor = factor, .low_freq_factor = lowFreqFactor, .high_freq_factor = highFreqFactor, .original_seq_len = originalSeqLen};
              }),
              py::kw_only(), py::arg("factor"), py::arg("low_freq_factor"), py::arg("high_freq_factor"), py::arg("original_seq_len"))
         .def_readonly("factor", &RopeScaling::factor)
@@ -536,7 +544,7 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def_readonly("high_freq_factor", &RopeScaling::high_freq_factor)
         .def_readonly("original_seq_len", &RopeScaling::original_seq_len);
     py::class_<RopeConfig>(m, "RopeConfig", "Settings of the rotary position embedding. The defaults are those of Llama 2.")
-        .def(py::init([](float theta, const std::optional<RopeScaling> &scaling) { return RopeConfig{theta, scaling}; }), py::kw_only(),
+        .def(py::init([](float theta, const std::optional<RopeScaling> &scaling) { return RopeConfig{.theta = theta, .scaling = scaling}; }), py::kw_only(),
              py::arg("theta") = 10000.0F, py::arg("scaling") = py::none())
         .def_readonly("theta", &RopeConfig::theta)
         .def_readonly("scaling", &RopeConfig::scaling)

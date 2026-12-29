@@ -2,7 +2,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <string>
+#include <stdexcept>
+#include <vector>
 
 #include "compute.hpp"
 
@@ -51,7 +52,7 @@ class Memory {
      * @param scalar initialize memory with scalar value
      * @param numElements number of elements in the memory
      */
-    Memory(const T scalar, const size_t numElements) : m_alloc() {
+    Memory(const T scalar, const size_t numElements) : m_alloc(), m_data(nullptr), m_size(0), m_allocated_size(0) {
         // resize(numElements);
         reserve(numElements);
         Device::fill(m_data, m_size, scalar);
@@ -65,8 +66,6 @@ class Memory {
     Memory(const std::vector<value_type> &values) : m_alloc(), m_data(nullptr), m_size(0), m_allocated_size(0) {
         reserve(values.size());
         Device::copy(values.data(), m_data, values.size());
-        m_size = values.size();
-        m_allocated_size = values.size();
     }
 
     /**
@@ -100,10 +99,15 @@ class Memory {
         other.m_allocated_size = 0;
     }
 
+    // Not needed so far: a Tensor is assigned views and expressions, not other tensors.
+    Memory &operator=(const Memory &) = delete;
+    Memory &operator=(Memory &&) = delete;
+
     /** @brief Destroy the Memory object and deallocate the buffer. */
     virtual ~Memory() {
-        if (m_data != nullptr)
+        if (m_data != nullptr) {
             m_alloc.deallocate(m_data, m_allocated_size);
+        }
     }
 
     /**
@@ -178,7 +182,7 @@ class Memory {
      *
      * @return size_t
      */
-    auto size() const -> size_type { return m_size; }
+    [[nodiscard]] auto size() const -> size_type { return m_size; }
 
     /**
      * @brief raw pointer to the memory data
