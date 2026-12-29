@@ -12,6 +12,8 @@
 
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 using namespace transformers_lite;
@@ -86,13 +88,35 @@ static void printTime(const char *name, double seconds, const std::function<void
     }
     return static_cast<double>(iterations) * 12 * 8 * 2;
 }
+#elif defined(__aarch64__)
+// The same with NEON. 24 independent ones, because Arm cores have up to 4 units for them, each with a result after 4 cycles.
+static double multiplyAddNEON(size_t iterations, volatile float *sink) {
+    float32x4_t x[24]; // NOLINT(cppcoreguidelines-avoid-c-arrays, modernize-avoid-c-arrays)
+    std::ranges::fill(x, vdupq_n_f32(1.0F));
+    const float32x4_t scale = vdupq_n_f32(0.999F);
+    const float32x4_t offset = vdupq_n_f32(0.001F);
+    for (size_t i = 0; i < iterations; ++i) {
+#pragma GCC unroll 24
+        for (auto &value : x) {
+            // value += scale * offset, which one instruction computes in place. The other order, as for x86, needs a copy each time.
+            value = vfmaq_f32(value, scale, offset);
+            asm volatile("" : "+w"(value)); // Clang otherwise computes all iterations at compile time
+        }
+    }
+    for (const auto &value : x) {
+        *sink = *sink + vgetq_lane_f32(value, 0);
+    }
+    return static_cast<double>(iterations) * 24 * 4 * 2;
+}
 #endif
 
 /** @brief Most FLOP/s that the threads reach together, or 0 if unknown. The best of several runs, since it is a limit. */
 static double peakFlops() {
     double best = 0;
-#ifdef __x86_64__
-#ifdef __AVX512F__
+#if defined(__x86_64__) || defined(__aarch64__)
+#ifdef __aarch64__
+    const auto kernel = multiplyAddNEON;
+#elif defined(__AVX512F__)
     const auto kernel = multiplyAddAVX512;
 #else
     const auto kernel = multiplyAddAVX2;

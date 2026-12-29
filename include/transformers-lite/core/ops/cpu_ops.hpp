@@ -7,6 +7,7 @@
 #include "../tensor.hpp"
 #include "avx2_kernels.hpp"   // IWYU pragma: keep
 #include "avx512_kernels.hpp" // IWYU pragma: keep
+#include "neon_kernels.hpp"   // IWYU pragma: keep
 #include "plain_kernels.hpp"
 
 namespace transformers_lite {
@@ -16,6 +17,8 @@ namespace transformers_lite {
 using FloatKernels = AVX512Kernels;
 #elif defined(__AVX2__) && defined(__FMA__)
 using FloatKernels = AVX2Kernels;
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+using FloatKernels = NEONKernels;
 #else
 using FloatKernels = PlainKernels<float>;
 #endif
@@ -61,7 +64,7 @@ struct Ops<CPU, T> : CPUKernels<T> {
     }
 
     /**
-     * @brief a * b + c. Always fused in builds with AVX2 or AVX-512, so that the result doesn't depend on what the compiler
+     * @brief a * b + c. Always fused in builds with SIMD kernels (AVX2, AVX-512 or NEON), so that the result doesn't depend on what the compiler
      * chooses, see avx512_kernels.hpp.
      */
     [[nodiscard]] static T mulAdd(T a, T b, T c) {

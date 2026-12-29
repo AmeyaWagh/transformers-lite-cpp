@@ -502,6 +502,7 @@ PYBIND11_MODULE(transformers_lite, m) {
     m.doc() = "Python bindings for transformers-lite, intended for testing against NumPy and PyTorch.";
     m.attr("has_avx2") = kCPUAccelerator == CPUAccelerator::AVX2;
     m.attr("has_avx512") = kCPUAccelerator == CPUAccelerator::AVX512;
+    m.attr("has_neon") = kCPUAccelerator == CPUAccelerator::NEON;
 
     py::class_<FloatTensor>(m, "Tensor", "A float32 CPU tensor. transpose, narrow and view return tensors that share memory.")
         .def(py::init(&tensorFromArray), py::arg("array"), "Copy a float32 NumPy array.")
