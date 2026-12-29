@@ -1,3 +1,4 @@
+# pro-bounds-constant-array-index would forbid x[i] in a loop, and owning-memory needs the GSL library.
 Checks: >
   clang-diagnostic-*,
   clang-analyzer-*,
@@ -11,7 +12,9 @@ Checks: >
   -cppcoreguidelines-pro-bounds-pointer-arithmetic,
   -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
   -readability-uppercase-literal-suffix,
-  -readability-function-cognitive-complexity
+  -readability-function-cognitive-complexity,
+  -cppcoreguidelines-pro-bounds-constant-array-index,
+  -cppcoreguidelines-owning-memory
 
 WarningsAsErrors: ""
 
@@ -22,15 +25,18 @@ CheckOptions:
     value: CamelCase
   - key: readability-identifier-naming.StructCase
     value: CamelCase
+  - key: readability-identifier-naming.StructIgnoredRegexp
+    value: "^b?float16$"
   - key: readability-identifier-naming.FunctionCase
     value: camelBack
   - key: readability-identifier-naming.PrivateMemberPrefix
     value: m_
   - key: readability-identifier-naming.ParameterCase
     value: camelBack
+  # Short names from the formulas, such as q, k and v in attention.
   - key: readability-identifier-length.IgnoredLoopCounterNames
-    value: "^[ijklhrt]$"
+    value: "^[a-z]$"
   - key: readability-identifier-length.IgnoredVariableNames
-    value: "^[ix]$"
+    value: "^([a-z][0-9]?|ab|ac|bd|cd|kv|w[kqvo])$"
   - key: readability-identifier-length.IgnoredParameterNames
-    value: "^[x]$"
+    value: "^([a-z][0-9]?|os|to)$"

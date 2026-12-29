@@ -1,8 +1,6 @@
 #include <cmath>
 #include <functional>
 #include <gtest/gtest.h>
-#include <map>
-#include <memory>
 #include <string>
 
 #include <transformers-lite/core/state_dict.hpp>
@@ -20,30 +18,32 @@ static constexpr size_t SEQ_LEN = 8;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-static void fill_raw(Tensor<CPU, float> &t, float val) {
-    for (size_t i = 0; i < t.size(); ++i)
+static void fillRaw(Tensor<CPU, float> &t, float val) {
+    for (size_t i = 0; i < t.size(); ++i) {
         t.data()[i] = val;
+    }
 }
 
 static Tensor<CPU, float> zeros(Shape s) {
     Tensor<CPU, float> t(s);
-    fill_raw(t, 0.f);
+    fillRaw(t, 0.f);
     return t;
 }
 
 static Tensor<CPU, float> filled(Shape s, float val) {
     Tensor<CPU, float> t(s);
-    fill_raw(t, val);
+    fillRaw(t, val);
     return t;
 }
 
 // rows×cols matrix with 1s on the leading diagonal, 0s elsewhere
 static Tensor<CPU, float> eye(size_t rows, size_t cols) {
     Tensor<CPU, float> t(Shape(rows, cols));
-    fill_raw(t, 0.f);
+    fillRaw(t, 0.f);
     size_t diag = std::min(rows, cols);
-    for (size_t i = 0; i < diag; ++i)
-        t.data()[i * cols + i] = 1.f;
+    for (size_t i = 0; i < diag; ++i) {
+        t.data()[(i * cols) + i] = 1.f;
+    }
     return t;
 }
 
@@ -57,8 +57,9 @@ TEST(LinearTest, ZeroWeightsGivesZeroOutput) {
     auto x = filled(Shape(DIM), 2.f);
     auto &out = layer.forward(x);
 
-    for (size_t i = 0; i < 3; ++i)
+    for (size_t i = 0; i < 3; ++i) {
         EXPECT_FLOAT_EQ(out.data()[i], 0.f);
+    }
 }
 
 TEST(LinearTest, IdentityWeightsPassthrough) {
@@ -81,8 +82,9 @@ TEST(LinearTest, IdentityWeightsPassthrough) {
 
 TEST(LinearTest, ScaledIdentityDoublesOutput) {
     auto w = eye(DIM, DIM);
-    for (size_t i = 0; i < DIM; ++i)
-        w.data()[i * DIM + i] = 2.f;
+    for (size_t i = 0; i < DIM; ++i) {
+        w.data()[(i * DIM) + i] = 2.f;
+    }
     Linear<CPU, float> layer(w.shape()[1], w.shape()[0]);
     layer.loadStateDict({{"weight", w}});
 
@@ -108,14 +110,15 @@ TEST(FeedForwardTest, ZeroInputGivesZeroOutput) {
     auto w1 = zeros(Shape(HIDDEN_DIM, DIM));
     auto w2 = zeros(Shape(DIM, HIDDEN_DIM));
     auto w3 = zeros(Shape(HIDDEN_DIM, DIM));
-    FeedForward<CPU, float> ff(w1.shape()[1], w1.shape()[0]);
-    ff.loadStateDict({{"w1.weight", w1}, {"w2.weight", w2}, {"w3.weight", w3}});
+    FeedForward<CPU, float> feedforward(w1.shape()[1], w1.shape()[0]);
+    feedforward.loadStateDict({{"w1.weight", w1}, {"w2.weight", w2}, {"w3.weight", w3}});
 
-    auto in = zeros(Shape(DIM));
-    auto &out = ff.forward(in);
+    auto input = zeros(Shape(DIM));
+    auto &out = feedforward.forward(input);
 
-    for (size_t i = 0; i < DIM; ++i)
+    for (size_t i = 0; i < DIM; ++i) {
         EXPECT_FLOAT_EQ(out.data()[i], 0.f);
+    }
 }
 
 TEST(FeedForwardTest, ZeroGateWeightsGivesZeroOutput) {
@@ -123,14 +126,15 @@ TEST(FeedForwardTest, ZeroGateWeightsGivesZeroOutput) {
     auto w1 = eye(HIDDEN_DIM, DIM);
     auto w2 = eye(DIM, HIDDEN_DIM);
     auto w3 = zeros(Shape(HIDDEN_DIM, DIM));
-    FeedForward<CPU, float> ff(w1.shape()[1], w1.shape()[0]);
-    ff.loadStateDict({{"w1.weight", w1}, {"w2.weight", w2}, {"w3.weight", w3}});
+    FeedForward<CPU, float> feedforward(w1.shape()[1], w1.shape()[0]);
+    feedforward.loadStateDict({{"w1.weight", w1}, {"w2.weight", w2}, {"w3.weight", w3}});
 
-    auto in = filled(Shape(DIM), 1.f);
-    auto &out = ff.forward(in);
+    auto input = filled(Shape(DIM), 1.f);
+    auto &out = feedforward.forward(input);
 
-    for (size_t i = 0; i < DIM; ++i)
+    for (size_t i = 0; i < DIM; ++i) {
         EXPECT_FLOAT_EQ(out.data()[i], 0.f);
+    }
 }
 
 TEST(FeedForwardTest, ZeroW1GivesZeroOutput) {
@@ -138,14 +142,15 @@ TEST(FeedForwardTest, ZeroW1GivesZeroOutput) {
     auto w1 = zeros(Shape(HIDDEN_DIM, DIM));
     auto w2 = eye(DIM, HIDDEN_DIM);
     auto w3 = filled(Shape(HIDDEN_DIM, DIM), 1.f);
-    FeedForward<CPU, float> ff(w1.shape()[1], w1.shape()[0]);
-    ff.loadStateDict({{"w1.weight", w1}, {"w2.weight", w2}, {"w3.weight", w3}});
+    FeedForward<CPU, float> feedforward(w1.shape()[1], w1.shape()[0]);
+    feedforward.loadStateDict({{"w1.weight", w1}, {"w2.weight", w2}, {"w3.weight", w3}});
 
-    auto in = filled(Shape(DIM), 2.f);
-    auto &out = ff.forward(in);
+    auto input = filled(Shape(DIM), 2.f);
+    auto &out = feedforward.forward(input);
 
-    for (size_t i = 0; i < DIM; ++i)
+    for (size_t i = 0; i < DIM; ++i) {
         EXPECT_FLOAT_EQ(out.data()[i], 0.f);
+    }
 }
 
 TEST(FeedForwardTest, KnownArithmetic) {
@@ -155,15 +160,16 @@ TEST(FeedForwardTest, KnownArithmetic) {
     // silu(hb) = [silu(1), silu(1)]
     // hb = silu(hb) * hb2 = [silu(1), silu(1)]
     // out = I @ hb → [silu(1), silu(1)]
-    constexpr size_t D = 2, H = 2;
-    auto w1 = eye(H, D);
-    auto w2 = eye(D, H);
-    auto w3 = eye(H, D);
-    FeedForward<CPU, float> ff(w1.shape()[1], w1.shape()[0]);
-    ff.loadStateDict({{"w1.weight", w1}, {"w2.weight", w2}, {"w3.weight", w3}});
+    constexpr size_t embed_dim = 2;
+    constexpr size_t hidden_dim = 2;
+    auto w1 = eye(hidden_dim, embed_dim);
+    auto w2 = eye(embed_dim, hidden_dim);
+    auto w3 = eye(hidden_dim, embed_dim);
+    FeedForward<CPU, float> feedforward(w1.shape()[1], w1.shape()[0]);
+    feedforward.loadStateDict({{"w1.weight", w1}, {"w2.weight", w2}, {"w3.weight", w3}});
 
-    auto in = filled(Shape(D), 1.f);
-    auto &out = ff.forward(in);
+    auto input = filled(Shape(embed_dim), 1.f);
+    auto &out = feedforward.forward(input);
 
     float expected = 1.f / (1.f + std::exp(-1.f)); // silu(1) = 1 * sigmoid(1)
     EXPECT_NEAR(out.data()[0], expected, 1e-5f);
@@ -181,11 +187,12 @@ TEST(AttentionTest, ZeroWeightsGivesZeroOutput) {
     MultiheadAttention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
     attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}, {"wo.weight", wo}});
 
-    auto in = filled(Shape(DIM), 2.f);
-    auto &xb = attn.forward(in, in, in, cache, 0);
+    auto input = filled(Shape(DIM), 2.f);
+    auto &out = attn.forward(input, input, input, cache, 0);
 
-    for (size_t i = 0; i < DIM; ++i)
-        EXPECT_FLOAT_EQ(xb.data()[i], 0.f);
+    for (size_t i = 0; i < DIM; ++i) {
+        EXPECT_FLOAT_EQ(out.data()[i], 0.f);
+    }
 }
 
 TEST(AttentionTest, OutputShapePreserved) {
@@ -197,10 +204,10 @@ TEST(AttentionTest, OutputShapePreserved) {
     MultiheadAttention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
     attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}, {"wo.weight", wo}});
 
-    auto in = filled(Shape(DIM), 1.f);
-    auto &xb = attn.forward(in, in, in, cache, 0);
+    auto input = filled(Shape(DIM), 1.f);
+    auto &out = attn.forward(input, input, input, cache, 0);
 
-    EXPECT_EQ(xb.size(), DIM);
+    EXPECT_EQ(out.size(), DIM);
 }
 
 TEST(AttentionTest, IdentityValueWeightPassthroughAtPos0) {
@@ -214,17 +221,17 @@ TEST(AttentionTest, IdentityValueWeightPassthroughAtPos0) {
     MultiheadAttention<CPU, float> attn(DIM, N_HEADS, N_KV_HEADS);
     attn.loadStateDict({{"wq.weight", wq}, {"wk.weight", wk}, {"wv.weight", wv}, {"wo.weight", wo}});
 
-    auto in = zeros(Shape(DIM));
-    in.data()[0] = 1.f;
-    in.data()[1] = 2.f;
-    in.data()[2] = 3.f;
-    in.data()[3] = 4.f;
-    auto &xb = attn.forward(in, in, in, cache, 0);
+    auto input = zeros(Shape(DIM));
+    input.data()[0] = 1.f;
+    input.data()[1] = 2.f;
+    input.data()[2] = 3.f;
+    input.data()[3] = 4.f;
+    auto &out = attn.forward(input, input, input, cache, 0);
 
-    EXPECT_NEAR(xb.data()[0], 1.f, 1e-5f);
-    EXPECT_NEAR(xb.data()[1], 2.f, 1e-5f);
-    EXPECT_NEAR(xb.data()[2], 3.f, 1e-5f);
-    EXPECT_NEAR(xb.data()[3], 4.f, 1e-5f);
+    EXPECT_NEAR(out.data()[0], 1.f, 1e-5f);
+    EXPECT_NEAR(out.data()[1], 2.f, 1e-5f);
+    EXPECT_NEAR(out.data()[2], 3.f, 1e-5f);
+    EXPECT_NEAR(out.data()[3], 4.f, 1e-5f);
 }
 
 TEST(AttentionTest, KVCacheAccumulation) {
@@ -243,10 +250,11 @@ TEST(AttentionTest, KVCacheAccumulation) {
     auto in1 = filled(Shape(DIM), 4.f);
 
     attn.forward(in0, in0, in0, cache, 0);
-    auto &xb = attn.forward(in1, in1, in1, cache, 1);
+    auto &out = attn.forward(in1, in1, in1, cache, 1);
 
-    for (size_t i = 0; i < DIM; ++i)
-        EXPECT_NEAR(xb.data()[i], 3.f, 1e-5f);
+    for (size_t i = 0; i < DIM; ++i) {
+        EXPECT_NEAR(out.data()[i], 3.f, 1e-5f);
+    }
 }
 
 TEST(AttentionTest, SequencesWithSeparateCachesDoNotInterfere) {
@@ -318,8 +326,9 @@ TEST(TransformerBlockTest, MultiStepForwardDoesNotCrash) {
     auto block = makeZeroBlock();
     KVCache<CPU, float> cache(SEQ_LEN, KV_DIM);
     auto x = filled(Shape(DIM), 1.f);
-    for (int pos = 0; pos < static_cast<int>(SEQ_LEN) - 1; ++pos)
+    for (int pos = 0; pos < static_cast<int>(SEQ_LEN) - 1; ++pos) {
         block.forward(x, cache, pos);
+    }
     SUCCEED();
 }
 
@@ -336,7 +345,8 @@ static std::string errorOf(const std::function<void()> &call) {
 
 TEST(RandomInitTest, LinearOwnsBoundedWeightsAndIsReproducible) {
     manualSeed(7);
-    const Linear<CPU, float> a(16, 5), b(16, 5);
+    const Linear<CPU, float> a(16, 5);
+    const Linear<CPU, float> b(16, 5);
     manualSeed(7);
     const Linear<CPU, float> again(16, 5);
     EXPECT_EQ(a.weight().shape(), Shape(5, 16));
@@ -370,8 +380,9 @@ static void expectSameLogits(Transformer<CPU, float> &actual, Transformer<CPU, f
     for (int pos = 0; pos < 3; ++pos) {
         const auto &a = actual.forward(pos + 1, pos);
         const auto &e = expected.forward(pos + 1, pos);
-        for (size_t i = 0; i < e.size(); ++i)
+        for (size_t i = 0; i < e.size(); ++i) {
             ASSERT_EQ(a[i], e[i]);
+        }
     }
 }
 
@@ -392,15 +403,17 @@ TEST(RandomInitTest, SkipRandomInitDrawsNothingAndEndsWithItsScope) {
 
         const RMSNorm<CPU, float> norm(3);
         const auto weight = norm.stateDict().at("weight");
-        for (size_t i = 0; i < weight.size(); ++i)
+        for (size_t i = 0; i < weight.size(); ++i) {
             EXPECT_EQ(weight[i], 1.F);
+        }
     }
     EXPECT_FALSE(SkipRandomInit::isActive());
 
     // The generator is where it was, and random initialization works again.
     const auto actual = normalTensor<CPU, float>(Shape(8));
-    for (size_t i = 0; i < expected.size(); ++i)
+    for (size_t i = 0; i < expected.size(); ++i) {
         EXPECT_EQ(actual[i], expected[i]);
+    }
 }
 
 TEST(LoadStateDictTest, FillsAModelCreatedWithSkipRandomInit) {
@@ -417,8 +430,9 @@ TEST(LoadStateDictTest, CopiesStridedAndPackedWeights) {
     Linear<CPU, float> layer(2, 3);
     {
         Tensor<CPU, float> w(Shape(2, 3));
-        for (size_t i = 0; i < 6; ++i)
+        for (size_t i = 0; i < 6; ++i) {
             w[i] = static_cast<float>(i);
+        }
         const auto result = layer.loadStateDict({{"weight", w.transpose(0, 1)}});
         EXPECT_TRUE(result.missing_keys.empty() && result.unexpected_keys.empty());
     } // the source is gone
@@ -427,14 +441,17 @@ TEST(LoadStateDictTest, CopiesStridedAndPackedWeights) {
 }
 
 TEST(LoadStateDictTest, RoundTripsAWholeModel) {
-    Transformer<CPU, float> source(kConfig), target(kConfig);
+    Transformer<CPU, float> source(kConfig);
+    Transformer<CPU, float> target(kConfig);
     EXPECT_EQ(source.stateDict().at("layers.1.attention.wk.weight").shape(), Shape(4, 8));
     target.loadStateDict(source.stateDict());
     expectSameLogits(target, source);
 }
 
 TEST(LoadStateDictTest, MappingRenamesSwapsAndSharesNestedWeights) {
-    Transformer<CPU, float> source(kConfig), expected(kConfig), actual(kConfig);
+    Transformer<CPU, float> source(kConfig);
+    Transformer<CPU, float> expected(kConfig);
+    Transformer<CPU, float> actual(kConfig);
     auto weights = source.stateDict();
     weights["output.weight"] = weights.at("token_embedding_table.weight");
     std::swap(weights["layers.0.feedforward.w1.weight"], weights["layers.0.feedforward.w3.weight"]);
@@ -445,15 +462,19 @@ TEST(LoadStateDictTest, MappingRenamesSwapsAndSharesNestedWeights) {
                           {"layers.0.feedforward.w1.weight", "layers.0.feedforward.w3.weight"},
                           {"layers.0.feedforward.w3.weight", "layers.0.feedforward.w1.weight"},
                           {"layers.1.attention.wq.weight", "model.q"}};
-    for (const auto &[name, weight] : source.stateDict())
-        if (name != "output.weight")
+    for (const auto &[name, weight] : source.stateDict()) {
+        if (name != "output.weight") {
             renamed[name == "layers.1.attention.wq.weight" ? "model.q" : name] = weight;
+        }
+    }
     actual.loadStateDict(renamed, mapping);
     expectSameLogits(actual, expected);
 }
 
 TEST(LoadStateDictTest, ErrorsNameTheWeightAndChangeNothing) {
-    Transformer<CPU, float> source(kConfig), model(kConfig), untouched(kConfig);
+    Transformer<CPU, float> source(kConfig);
+    Transformer<CPU, float> model(kConfig);
+    Transformer<CPU, float> untouched(kConfig);
     untouched.loadStateDict(model.stateDict());
     auto weights = source.stateDict();
     weights["extra"] = weights.at("rms_final.weight");
@@ -473,7 +494,8 @@ TYPED_TEST_SUITE(WeightTypeTest, HalfWeights);
 
 // The logits must be exactly those of a float model with the same rounded weights, because only loading the weights differs.
 TYPED_TEST(WeightTypeTest, MatchesFloatModelWithTheSameWeights) {
-    Transformer<CPU, float> source(kConfig), rounded(kConfig);
+    Transformer<CPU, float> source(kConfig);
+    Transformer<CPU, float> rounded(kConfig);
     Transformer<CPU, TypeParam> model(kConfig, source.stateDict()); // rounds
     rounded.loadStateDict(model.stateDict());                       // exact
 
@@ -484,34 +506,46 @@ TYPED_TEST(WeightTypeTest, MatchesFloatModelWithTheSameWeights) {
             const float original = weights.at(name)[i];
             ASSERT_EQ(weight[i].bits, WeightType<TypeParam>(original).bits) << name;
             ASSERT_EQ(rounded.stateDict().at(name)[i], static_cast<float>(weight[i])) << name;
-            changed += static_cast<float>(weight[i]) != original;
+            changed += static_cast<float>(weight[i]) != original ? 1 : 0;
         }
     }
     EXPECT_GT(changed, 0);
 
     std::vector<int> ids{1, 5, 0, 10, 3, 3, 7, 2, 9, 4, 8, 6};
     const TensorView<int> tokens(ids.data(), Shape(2, 6));
-    const auto &actual = model(tokens, 0), &expected = rounded(tokens, 0);
+    const auto &actual = model(tokens, 0);
+    const auto &expected = rounded(tokens, 0);
     ASSERT_EQ(actual.shape(), expected.shape());
-    for (size_t i = 0; i < expected.size(); ++i)
+    for (size_t i = 0; i < expected.size(); ++i) {
         ASSERT_EQ(actual[i], expected[i]);
+    }
 }
 
 TYPED_TEST(WeightTypeTest, PromptAndBatchMatchOneTokenAtATime) {
     // Sizes that are not multiples of the SIMD width, and enough rows for the kernels that work on blocks of rows
-    const size_t batch = 2, seq = 9, vocab = 37;
-    Transformer<CPU, TypeParam> model(TransformerConfig{36, 50, 2, 2, 1, static_cast<int>(vocab), static_cast<int>(seq)});
+    const size_t batch = 2;
+    const size_t seq = 9;
+    const size_t vocab = 37;
+    Transformer<CPU, TypeParam> model(TransformerConfig{.embed_dim = 36,
+                                                        .hidden_dim = 50,
+                                                        .num_layers = 2,
+                                                        .num_heads = 2,
+                                                        .num_kv_heads = 1,
+                                                        .vocab_size = static_cast<int>(vocab),
+                                                        .seq_len = static_cast<int>(seq)});
     std::vector<int> ids(batch * seq);
-    for (size_t i = 0; i < ids.size(); ++i)
+    for (size_t i = 0; i < ids.size(); ++i) {
         ids[i] = static_cast<int>((i * 7) % vocab);
+    }
 
     const Tensor<CPU, float> together(model(TensorView<int>(ids.data(), Shape(batch, seq)), 0));
     for (size_t b = 0; b < batch; ++b) {
         auto cache = model.makeCache();
         for (size_t pos = 0; pos < seq; ++pos) {
             const auto &logits = model(ids[(b * seq) + pos], static_cast<int>(pos), cache);
-            for (size_t i = 0; i < vocab; ++i)
+            for (size_t i = 0; i < vocab; ++i) {
                 ASSERT_EQ(together(b, pos, i), logits[i]);
+            }
         }
     }
 }
@@ -536,7 +570,9 @@ TYPED_TEST(WeightTypeTest, LoadsStridedWeightsOfAnyType) {
 
 TEST(SequenceTest, PromptAndBatchMatchOneTokenAtATime) {
     Transformer<CPU, float> model(kConfig);
-    const size_t vocab = 11, batch = 2, seq = 6;
+    const size_t vocab = 11;
+    const size_t batch = 2;
+    const size_t seq = 6;
     std::vector<int> ids{1, 5, 0, 10, 3, 3, 7, 2, 9, 4, 8, 6};
 
     std::vector<float> expected;
@@ -551,26 +587,31 @@ TEST(SequenceTest, PromptAndBatchMatchOneTokenAtATime) {
     const TensorView<int> tokens(ids.data(), Shape(batch, seq));
     const auto &all = model.forward(tokens, 0);
     ASSERT_EQ(all.shape(), Shape(batch, seq, vocab));
-    for (size_t i = 0; i < all.size(); ++i)
+    for (size_t i = 0; i < all.size(); ++i) {
         EXPECT_EQ(all[i], expected[i]);
+    }
 
     // The first sequence in two uneven parts
     auto cache = model.makeCache();
     model.forward(tokens.slice(0).narrow(0, 0, 4), 0, cache);
     const auto &rest = model.forward(tokens.slice(0).narrow(0, 4, 2), 4, cache);
     ASSERT_EQ(rest.shape(), Shape(2, vocab));
-    for (size_t i = 0; i < rest.size(); ++i)
+    for (size_t i = 0; i < rest.size(); ++i) {
         EXPECT_EQ(rest[i], expected[(4 * vocab) + i]);
+    }
 }
 
 TEST(SequenceTest, PromptAndBatchMatchForManySizes) {
-    const size_t batch = 2, seq = 12;
+    const size_t batch = 2;
+    const size_t seq = 12;
     for (const int head_dim : {2, 4, 6, 16, 18, 34}) {
         for (int repeat = 0; repeat < 5; ++repeat) { // other random weights each time
-            Transformer<CPU, float> model(TransformerConfig{2 * head_dim, 21, 2, 2, 1, 11, seq});
+            Transformer<CPU, float> model(TransformerConfig{
+                .embed_dim = 2 * head_dim, .hidden_dim = 21, .num_layers = 2, .num_heads = 2, .num_kv_heads = 1, .vocab_size = 11, .seq_len = seq});
             std::vector<int> ids(batch * seq);
-            for (size_t i = 0; i < ids.size(); ++i)
-                ids[i] = static_cast<int>((i * 7 + repeat) % 11);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                ids[i] = static_cast<int>(((i * 7) + repeat) % 11);
+            }
             const TensorView<int> tokens(ids.data(), Shape(batch, seq));
             const Tensor<CPU, float> all(model.forward(tokens, 0));
             for (size_t b = 0; b < batch; ++b) {
@@ -609,8 +650,9 @@ TEST(RMSNormTest, StartsWithOnesAndNormalizesEachRow) {
     const Tensor<CPU, float> x(Shape(2, 2), values);
     const auto &out = norm.forward(x);
     ASSERT_EQ(out.shape(), Shape(2, 2));
-    for (size_t i = 0; i < 4; ++i)
+    for (size_t i = 0; i < 4; ++i) {
         EXPECT_NEAR(out[i], x[i] > 0 ? 1.f : -1.f, 1e-5f);
+    }
 }
 
 TEST(EmbeddingTest, LooksUpTokensOfAnyShape) {
@@ -620,21 +662,24 @@ TEST(EmbeddingTest, LooksUpTokensOfAnyShape) {
     for (const Shape &shape : {Shape(6), Shape(2, 3), Shape(1, 2, 3)}) {
         const auto &out = embedding.forward(TensorView<int>(ids.data(), shape));
         ASSERT_EQ(out.shape(), shape.withExtraDim(4));
-        for (size_t i = 0; i < out.size(); ++i)
+        for (size_t i = 0; i < out.size(); ++i) {
             ASSERT_EQ(out[i], weight(ids[i / 4], i % 4));
+        }
     }
     EXPECT_EQ(embedding.forward(TensorView<int>(ids.data(), Shape())).shape(), Shape(4));
 
-    for (int bad : {-1, 10})
+    for (int bad : {-1, 10}) {
         EXPECT_THROW(embedding.forward(TensorView<int>(&bad, Shape())), std::out_of_range);
+    }
 }
 
 TEST(CallOperatorTest, IsForward) {
     const auto x = normalTensor<CPU, float>(Shape(8));
     const auto expectSame = [](const Tensor<CPU, float> &expected, const Tensor<CPU, float> &actual) {
         ASSERT_EQ(expected.shape(), actual.shape());
-        for (size_t i = 0; i < expected.size(); ++i)
+        for (size_t i = 0; i < expected.size(); ++i) {
             ASSERT_EQ(expected[i], actual[i]);
+        }
     };
     // The copies are needed because both calls return the same buffer.
     Linear<CPU, float> linear(8, 4);
@@ -650,7 +695,8 @@ TEST(CallOperatorTest, IsForward) {
     TransformerBlock<CPU, float> block(8, 2, 2, 12);
     expectSame(Tensor<CPU, float>(block.forward(x, cache, 0)), block(x, cache, 0));
 
-    Transformer<CPU, float> model(TransformerConfig{8, 12, 1, 2, 2, 10, 4});
+    Transformer<CPU, float> model(
+        TransformerConfig{.embed_dim = 8, .hidden_dim = 12, .num_layers = 1, .num_heads = 2, .num_kv_heads = 2, .vocab_size = 10, .seq_len = 4});
     auto caches = model.makeCache();
     expectSame(Tensor<CPU, float>(model.forward(3, 0)), model(3, 0));
     expectSame(Tensor<CPU, float>(model.forward(3, 0, caches)), model(3, 0, caches));

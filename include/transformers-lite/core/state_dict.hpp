@@ -48,8 +48,9 @@ class StateDict {
         const std::string prefix_dot = prefix + ".";
         map_type result;
         for (const auto &[key, val] : m_map) {
-            if (key.starts_with(prefix_dot))
+            if (key.starts_with(prefix_dot)) {
                 result.emplace(key.substr(prefix_dot.size()), val);
+            }
         }
         return StateDict<T>(std::move(result));
     }

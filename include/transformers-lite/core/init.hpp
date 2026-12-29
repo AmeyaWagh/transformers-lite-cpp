@@ -41,6 +41,8 @@ class SkipRandomInit {
     ~SkipRandomInit() { flag() = m_previous; }
     SkipRandomInit(const SkipRandomInit &) = delete;
     SkipRandomInit &operator=(const SkipRandomInit &) = delete;
+    SkipRandomInit(SkipRandomInit &&) = delete;
+    SkipRandomInit &operator=(SkipRandomInit &&) = delete;
 
     /** @brief Whether such an object exists in this thread. */
     [[nodiscard]] static auto isActive() -> bool { return flag(); }

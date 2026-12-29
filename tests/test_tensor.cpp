@@ -54,7 +54,7 @@ TEST(TensorTest, TwoDimensionalAccess) {
     // Fill with row-major values
     for (size_t i = 0; i < 2; ++i) {
         for (size_t j = 0; j < 3; ++j) {
-            t(i, j) = static_cast<float>(i * 3 + j);
+            t(i, j) = static_cast<float>((i * 3) + j);
         }
     }
 
@@ -309,7 +309,9 @@ TEST(StridedViewTest, CopiesArePacked) {
 
 TEST(StridedViewTest, ViewsForAttentionNeedNoCopy) {
     // A (seq_len, kv_dim) cache seen as (heads, pos + 1, head_dim)
-    constexpr size_t seqLen = 5, heads = 2, headDim = 3;
+    constexpr size_t seqLen = 5;
+    constexpr size_t heads = 2;
+    constexpr size_t headDim = 3;
     Tensor<CPU, float> cache(Shape(seqLen, heads * headDim));
     auto v = cache.view(Shape(seqLen, heads, headDim)).transpose(0, 1).narrow(1, 0, 4);
     EXPECT_EQ(v.shape(), Shape(heads, 4, headDim));

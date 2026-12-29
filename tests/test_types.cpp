@@ -31,7 +31,7 @@ static constexpr float kInf = std::numeric_limits<float>::infinity();
 template <class Half>
 static void expectEveryValueRoundTrips() {
     for (uint32_t bits = 0; bits <= 0xFFFF; ++bits) {
-        Half half;
+        Half half{};
         half.bits = static_cast<uint16_t>(bits);
         const float value = half;
         if (std::isnan(value)) {

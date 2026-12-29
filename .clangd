@@ -1,2 +1,9 @@
 CompileFlags:
   CompilationDatabase: build
+  Remove: [-mmove-max=*, -mstore-max=*] # GCC flags that clangd doesn't know
+---
+# The bindings need the include paths of pybind11 and Python, see "Python bindings" in README.md for how to create this build.
+If:
+  PathMatch: python/.*
+CompileFlags:
+  CompilationDatabase: build-python

@@ -1,6 +1,6 @@
 #pragma once
 #include "../core/dtype.hpp"
-#include "../core/ops.hpp"
+#include "../core/ops.hpp" // IWYU pragma: keep (operator+)
 #include "../core/rope.hpp"
 #include "../core/state_dict.hpp"
 #include "../core/tensor.hpp"

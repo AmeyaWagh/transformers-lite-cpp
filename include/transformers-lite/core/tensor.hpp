@@ -347,8 +347,9 @@ inline std::ostream &operator<<(std::ostream &os, const Shape &shape) {
         os << "scalar";
     } else {
         for (size_t i = 0; i < shape.numDims(); ++i) {
-            if (i)
+            if (i > 0) {
                 os << ", ";
+            }
             os << shape[i];
         }
     }
@@ -385,26 +386,6 @@ class TensorView {
      * @param shape shape describing the tensor dimensions
      */
     TensorView(pointer data, const Shape &shape) : m_data(data), m_shape(shape) {}
-
-    /**
-     * @brief Copy construct a TensorView (const overload).
-     *
-     * @param view tensor view to copy from
-     */
-    TensorView(const TensorView &view) : m_data(view.m_data), m_shape(view.shape()) {}
-
-    /**
-     * @brief Copy construct a TensorView (non-const overload).
-     *
-     * @param view tensor view to copy from
-     */
-    TensorView(TensorView &view) : m_data(view.m_data), m_shape(view.shape()) {}
-
-    TensorView &operator=(const TensorView &other) {
-        m_data = other.m_data;
-        m_shape = other.m_shape;
-        return *this;
-    }
 
     /**
      * @brief Access an element using multi-dimensional indices.
@@ -524,7 +505,7 @@ class TensorView {
     [[nodiscard]] auto shape() const -> const Shape & { return m_shape; }
 
     /** @brief Get the total number of elements. */
-    [[nodiscard]] auto size() const -> const size_t { return m_shape.size(); }
+    [[nodiscard]] auto size() const -> size_t { return m_shape.size(); }
 
     /**
      * @brief Set a new shape for this view.
@@ -547,10 +528,10 @@ class TensorView {
     auto setData(pointer p) { m_data = p; }
 
     /** @brief Get the total number of elements. */
-    [[nodiscard]] auto numElements() const -> const size_t { return m_shape.numElements(); }
+    [[nodiscard]] auto numElements() const -> size_t { return m_shape.numElements(); }
 
     /** @brief Get the total size in bytes. */
-    [[nodiscard]] auto numBytes() const -> const size_t { return numElements() * sizeof(value_type); }
+    [[nodiscard]] auto numBytes() const -> size_t { return numElements() * sizeof(value_type); }
 
     /** @brief Check if the tensor memory layout is contiguous. */
     [[nodiscard]] auto isContiguous() const -> bool { return m_shape.isContiguous(); }
@@ -566,26 +547,30 @@ class TensorView {
     }
 
     TensorView &operator+=(value_type val) {
-        for (size_t i = 0; i < size(); ++i)
+        for (size_t i = 0; i < size(); ++i) {
             (*this)[i] += val;
+        }
         return *this;
     }
 
     TensorView &operator-=(value_type val) {
-        for (size_t i = 0; i < size(); ++i)
+        for (size_t i = 0; i < size(); ++i) {
             (*this)[i] -= val;
+        }
         return *this;
     }
 
     TensorView &operator*=(value_type val) {
-        for (size_t i = 0; i < size(); ++i)
+        for (size_t i = 0; i < size(); ++i) {
             (*this)[i] *= val;
+        }
         return *this;
     }
 
     TensorView &operator/=(value_type val) {
-        for (size_t i = 0; i < size(); ++i)
+        for (size_t i = 0; i < size(); ++i) {
             (*this)[i] /= val;
+        }
         return *this;
     }
 
@@ -723,6 +708,12 @@ class Tensor : public TensorView<T> {
      * @param other tensor to move from
      */
     Tensor(Tensor &&other) noexcept : TensorView<T>(other.data(), other.shape()), m_memory(std::move(other.m_memory)) { other.setData(nullptr); }
+
+    // Not supported: use copyFrom() to copy another tensor, or assign a TensorView to borrow from it.
+    Tensor &operator=(const Tensor &other) = delete;
+    Tensor &operator=(Tensor &&other) = delete;
+
+    ~Tensor() = default;
 
     /**
      * @brief Construct a Tensor by copying data from a raw pointer.
