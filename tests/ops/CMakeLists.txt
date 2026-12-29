@@ -19,3 +19,10 @@ if(ENABLE_AVX512)
     target_link_libraries(test_ops_avx512 PRIVATE transformers_lite GTest::gtest_main)
     add_test(NAME test_ops_avx512 COMMAND test_ops_avx512)
 endif()
+
+# Every 64-bit Arm CPU has NEON, so these kernels are used without any option.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
+    add_executable(test_ops_neon test_ops_neon.cpp)
+    target_link_libraries(test_ops_neon PRIVATE transformers_lite GTest::gtest_main)
+    add_test(NAME test_ops_neon COMMAND test_ops_neon)
+endif()

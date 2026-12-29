@@ -39,8 +39,8 @@ cd build && ctest --output-on-failure
 | `BUILD_TESTS` | `OFF` | Build the C++ tests (fetches GoogleTest) |
 | `BUILD_PYTHON` | `OFF` | Build the Python bindings (fetches pybind11); requires `ENABLE_ASAN=OFF` |
 | `ENABLE_ASAN` | `ON` | Build this project's targets with AddressSanitizer |
-| `ENABLE_AVX2` | `OFF` | Use the [AVX2 kernels](#avx2-and-avx-512); the CPU must support AVX2 and FMA |
-| `ENABLE_AVX512` | `OFF` | Use the [AVX-512 kernels](#avx2-and-avx-512) instead; the CPU must support AVX-512F |
+| `ENABLE_AVX2` | `OFF` | Use the [AVX2 kernels](#avx2-avx-512-and-neon); the CPU must support AVX2 and FMA |
+| `ENABLE_AVX512` | `OFF` | Use the [AVX-512 kernels](#avx2-avx-512-and-neon) instead; the CPU must support AVX-512F |
 | `ENABLE_CUDA` | `OFF` | CUDA backend, not implemented yet |
 
 ## Python bindings (optional)
@@ -285,11 +285,13 @@ Tensor<CPU, float> x = normalTensor<CPU, float>(Shape(5, 16)); // (seq, embed_di
 attention.forward(x, x, x, cache, 0);                         // (5, 16), positions 0 to 4
 ```
 
-### AVX2 and AVX-512
+### AVX2, AVX-512 and NEON
 
 The default build runs on any CPU, but is several times slower on prompts. Most x86 CPUs since about 2013 have AVX2: build with `-DENABLE_AVX2=ON`, or compile your own project with `-mavx2 -mfma -mf16c`. If the CPU has AVX-512, use `-DENABLE_AVX512=ON` or `-mavx512f` instead. A program built this way crashes on CPUs without these instructions.
 
 The kernels apply to `float` tensors, and `linear` also has them for `bfloat16` and `float16` weights. `-mf16c` is only needed for `float16`, which is much slower without it. `rope` always runs as plain C++, and simple ops such as `add` have no AVX2 kernel, because the compiler generates good code for them. Results can differ between the builds in the last digits. Compile with optimizations (`-O3`, or `-DCMAKE_BUILD_TYPE=Release`) and OpenMP (`-fopenmp`) for the best speed.
+
+On 64-bit Arm, such as Apple Silicon and AWS Graviton, the NEON kernels are always used: every such CPU has NEON, so no option or flag is needed. They cover the same ops, including `bfloat16` and `float16` weights. On an Apple M4, prompts ran about twice as fast as with the plain loops, and single tokens with `float16` weights about five times. Single tokens with `float32` or `bfloat16` weights barely change, because reading the weights from memory limits them. Apple's Clang has no OpenMP of its own: install it with `brew install libomp` and configure with `-DOpenMP_ROOT=$(brew --prefix libomp)`, or the ops run on one thread.
 
 ## Benchmark against PyTorch
 
@@ -427,7 +429,7 @@ If your layer has a weight of its own, store it as a `Tensor` member and add it 
 If the compiler's own optimization of `evalInto` isn't fast enough, add a kernel to the library, as the built-in ops do:
 
 1. Add a plain loop to `PlainKernels<T>` in `include/transformers-lite/core/ops/plain_kernels.hpp`. `Ops<CPU, T>` inherits it.
-2. Add a function with the same name and arguments to `AVX512Kernels` in `avx512_kernels.hpp`, `AVX2Kernels` in `avx2_kernels.hpp`, or both. It replaces the plain loop in those builds. `AVX512Kernels::exp` computes `exp` for 16 floats at once, and `AVX2Kernels::exp` for 8.
+2. Add a function with the same name and arguments to `AVX512Kernels` in `avx512_kernels.hpp`, `AVX2Kernels` in `avx2_kernels.hpp`, `NEONKernels` in `neon_kernels.hpp`, or any of them. It replaces the plain loop in those builds. `AVX512Kernels::exp` computes `exp` for 16 floats at once, `AVX2Kernels::exp` for 8 and `NEONKernels::exp` for 4.
 3. Give your struct a `Device` template parameter as well, and call `Ops<Device, T>::yourMethod(...)` from `evalInto`.
 
 To support another instruction set, write a struct like `AVX2Kernels` with the kernels it can speed up, and select it at the top of `cpu_ops.hpp`.

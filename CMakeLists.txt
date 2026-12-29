@@ -36,6 +36,11 @@ target_include_directories(transformers_lite
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
+# Also links the OpenMP library. The compiler flag alone is enough for GCC, but not for Apple's Clang with Homebrew's libomp
+# (-DOpenMP_ROOT=$(brew --prefix libomp)).
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(transformers_lite INTERFACE OpenMP::OpenMP_CXX)
+endif()
 
 if(ENABLE_CUDA)
     find_package(CUDAToolkit REQUIRED)

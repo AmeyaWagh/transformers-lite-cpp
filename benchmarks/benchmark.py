@@ -150,10 +150,21 @@ def simd_flags(no_avx512):
     return ["-mavx2", "-mfma", "-mf16c"] if {"avx2", "fma", "f16c"} <= set(features) else []
 
 
+def openmp_flags():
+    """Return the flags for OpenMP. Apple's Clang, which is also g++ on macOS, has none of its own: use Homebrew's libomp."""
+    if sys.platform != "darwin":
+        return ["-fopenmp"]
+    try:
+        prefix = subprocess.run(["brew", "--prefix", "libomp"], check=True, capture_output=True, text=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        raise SystemExit("OpenMP is needed: brew install libomp") from None
+    return ["-Xpreprocessor", "-fopenmp", f"-I{prefix}/include", f"-L{prefix}/lib", "-lomp"]
+
+
 def compile_cpp(folder, flags, weights):
     if weights != "float32":
         flags = [*flags, "-DBENCHMARK_DTYPE=" + {"bfloat16": "BFloat16Weights", "float16": "Float16Weights"}[weights]]
-    command = [os.environ.get("CXX", "g++"), "-std=c++20", "-O3", "-DNDEBUG", "-fopenmp", *flags]
+    command = [os.environ.get("CXX", "g++"), "-std=c++20", "-O3", "-DNDEBUG", *openmp_flags(), *flags]
     binary = Path(folder) / "benchmark"
     subprocess.run([*command, f"-I{ROOT / 'include'}", ROOT / "benchmarks/benchmark.cpp", "-o", binary], check=True)
     return binary, " ".join(command)
@@ -270,7 +281,9 @@ def main():
     parser.add_argument("--seconds", type=float, default=0.4, help="time to spend on each benchmark (default: 0.4)")
     parser.add_argument("--weights", choices=["float32", "bfloat16", "float16"], default="float32", help="type of the weights (default: float32)")
     parser.add_argument("--no-avx512", action="store_true", help="use at most AVX2 on both sides")
-    parser.add_argument("--no-simd-flags", action="store_true", help="compile the C++ code without AVX2 or AVX-512 flags, as CMake does by default")
+    parser.add_argument(
+        "--no-simd-flags", action="store_true", help="compile the C++ code without AVX2 or AVX-512 flags, as CMake does by default (64-bit Arm always uses NEON)"
+    )
     c = parser.parse_args()
     if not 1 < c.prompt < c.seq_len:
         parser.error("--prompt must be between 2 and --seq-len - 1")
