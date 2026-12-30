@@ -7,17 +7,6 @@
 
 using namespace transformers_lite;
 
-TEST(BytePairMerges, EarlierMergesComeFirst) {
-    const BytePairMerges merges({
-        .tokens = {{"a", 0}, {"b", 1}, {"c", 2}, {"bc", 3}, {"ab", 4}, {"abc", 5}},
-        .merges = {{"b", "c"}, {"a", "b"}, {"a", "bc"}},
-        .special_tokens = {},
-    });
-    std::vector<int> tokens{0, 1, 2, 0, 1}; // a b c a b → a bc a b → a bc ab → abc ab
-    merges.apply(tokens);
-    EXPECT_EQ(tokens, (std::vector<int>{5, 4}));
-}
-
 TEST(Llama2Tokenizer, EncodesAndDecodes) {
     Vocabulary vocabulary;
     vocabulary.special_tokens = {{"<s>", 1}, {"</s>", 2}};
@@ -35,11 +24,28 @@ TEST(Llama2Tokenizer, EncodesAndDecodes) {
     EXPECT_EQ(tokenizer.encodeChatTurn("hi", "", true), tokenizer.encode("[INST] hi [/INST]"));
 }
 
-TEST(Llama3Tokenizer, EncodesAndDecodes) {
+namespace {
+/** Just the 256 bytes, each with its own value as id. */
+auto llama3Vocabulary() -> Vocabulary {
     Vocabulary vocabulary;
     for (int byte = 0; byte < 256; ++byte) {
         vocabulary.tokens.emplace(std::string(1, static_cast<char>(byte)), byte);
     }
+    vocabulary.special_tokens = {{"<|begin_of_text|>", 1000}};
+    return vocabulary;
+}
+} // namespace
+
+TEST(Llama3Tokenizer, EarlierMergesComeFirst) {
+    Vocabulary vocabulary = llama3Vocabulary();
+    vocabulary.tokens.insert({{"bc", 256}, {"ab", 257}, {"abc", 258}});
+    vocabulary.merges = {{"b", "c"}, {"a", "b"}, {"a", "bc"}};
+    const Llama3Tokenizer tokenizer(vocabulary);
+    EXPECT_EQ(tokenizer.encode("abcab", false), (std::vector<int>{258, 257})); // a b c a b → a bc a b → a bc ab → abc ab
+}
+
+TEST(Llama3Tokenizer, EncodesAndDecodes) {
+    Vocabulary vocabulary = llama3Vocabulary();
     vocabulary.tokens.insert({{"hi", 256}, {" hi", 257}});
     vocabulary.merges = {{"h", "i"}, {" ", "hi"}};
     vocabulary.special_tokens = {{"<|begin_of_text|>", 258}, {"<|start_header_id|>", 259}, {"<|end_header_id|>", 260}, {"<|eot_id|>", 261}};
@@ -52,6 +58,6 @@ TEST(Llama3Tokenizer, EncodesAndDecodes) {
 }
 
 TEST(Llama3Tokenizer, SplitsTextIntoWords) {
-    const std::vector<std::string_view> expected{"I", "'m", " here", ",", " in", " ", "202", "4", "!\n", " ", " ok"};
-    EXPECT_EQ(detail::Llama3WordSplitter("I'm here, in 2024!\n  ok").split(), expected);
+    const std::vector<std::string> expected{"I", "'m", " here", ",", " in", " ", "202", "4", "!\n", " ", " ok"};
+    EXPECT_EQ(Llama3Tokenizer::splitWords("I'm here, in 2024!\n  ok"), expected);
 }

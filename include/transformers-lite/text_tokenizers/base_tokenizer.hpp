@@ -1,7 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstddef>
-#include <limits>
+#include <cstdint>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -14,18 +14,9 @@ namespace transformers_lite {
 
 /** @brief What a tokenizer learned from its training texts. AutoTokenizer reads it from a file. */
 struct Vocabulary {
-    std::unordered_map<std::string, int> tokens;             // the number of each token
-    std::vector<std::pair<std::string, std::string>> merges; // tokens to join, see BytePairMerges
+    std::unordered_map<std::string, int> tokens;             // the number (id) of each token
+    std::vector<std::pair<std::string, std::string>> merges; // pairs of tokens to join, the most important ones first
     std::unordered_map<std::string, int> special_tokens;     // such as "<s>", which never stand for text
-
-    /** @brief The number of a token. Throws std::runtime_error if there is no such token. */
-    [[nodiscard]] auto id(const std::string &token) const -> int {
-        const auto found = tokens.find(token);
-        if (found == tokens.end()) {
-            throw std::runtime_error("the vocabulary has no token '" + token + "'");
-        }
-        return found->second;
-    }
 };
 
 /**
@@ -35,11 +26,13 @@ struct Vocabulary {
  *     std::vector<int> tokens = tokenizer->encode("Hello world");
  *     std::string text = tokenizer->decode(tokens);
  *
- * To add another kind, derive from it and implement encodeText(), decodeToken() and, for chat models, encodeChatTurn().
+ * This class has what all tokenizers share: looking up tokens, and joining them with mergePairs(). How a model prepares
+ * its text is in the derived classes. Llama2Tokenizer is a good one to read first.
+ *
+ * To add another kind, derive from it and implement encodeText(), decodeToken() and encodeChat().
  */
 class BaseTokenizer {
  public:
-    BaseTokenizer() = default;
     virtual ~BaseTokenizer() = default;
     BaseTokenizer(const BaseTokenizer &) = delete;
     BaseTokenizer &operator=(const BaseTokenizer &) = delete;
@@ -57,9 +50,9 @@ class BaseTokenizer {
     [[nodiscard]] auto encode(std::string_view text, bool addBos = true) const -> std::vector<int> {
         std::vector<int> tokens;
         if (addBos) {
-            tokens.push_back(bosToken());
+            tokens.push_back(m_bos);
         }
-        encodeText(text, tokens);
+        append(tokens, encodeText(text));
         return tokens;
     }
 
@@ -82,15 +75,20 @@ class BaseTokenizer {
     /**
      * @brief Turn a user's message into tokens in the model's chat format, up to where its reply starts.
      *
-     * @param user   what the user wrote
-     * @param system instructions for the whole conversation, may be empty; only used in the first turn
+     * @param user    what the user wrote
+     * @param system  instructions for the whole conversation, may be empty; only used in the first turn
      * @param isFirst whether this message starts a conversation
      * @throws std::runtime_error if the model has no chat format, or one we don't know
      */
-    [[nodiscard]] virtual auto encodeChatTurn(std::string_view user, std::string_view system, bool isFirst) const -> std::vector<int> = 0;
+    [[nodiscard]] auto encodeChatTurn(std::string_view user, std::string_view system, bool isFirst) const -> std::vector<int> {
+        if (!m_is_chat_model) {
+            throw std::runtime_error("this is not a chat model, or it uses a chat format that we don't know");
+        }
+        return encodeChat(user, system, isFirst);
+    }
 
     /** @brief The token that marks the beginning of a text. */
-    [[nodiscard]] virtual auto bosToken() const -> int = 0;
+    [[nodiscard]] auto bosToken() const -> int { return m_bos; }
 
     /** @brief Tokens with which a model ends its text or its reply. The last one ends a reply in a chat. */
     [[nodiscard]] auto stopTokens() const -> const std::vector<int> & { return m_stop_tokens; }
@@ -98,68 +96,122 @@ class BaseTokenizer {
     [[nodiscard]] auto isStopToken(int token) const -> bool { return std::ranges::find(m_stop_tokens, token) != m_stop_tokens.end(); }
 
  protected:
-    /** @brief Add the tokens of text to tokens. */
-    virtual void encodeText(std::string_view text, std::vector<int> &tokens) const = 0;
-
-    void setStopTokens(std::vector<int> tokens) { m_stop_tokens = std::move(tokens); }
-
- private:
-    std::vector<int> m_stop_tokens;
-};
-
-/**
- * @brief Byte pair encoding: joins neighboring tokens into longer ones, by a fixed list of merges.
- *
- * The list is learned when the tokenizer is trained. Merges that come first in it are done first:
- *
- *     h e l l o   →   he l l o   →   he ll o   →   hello
- */
-class BytePairMerges {
- public:
-    explicit BytePairMerges(const Vocabulary &vocabulary) {
+    /**
+     * @param bos         name of the special token that marks the beginning of a text
+     * @param stopTokens  names of the special tokens that end a text; those that the model doesn't have are left out
+     * @param isChatModel whether the model knows the format of encodeChat()
+     */
+    BaseTokenizer(const Vocabulary &vocabulary, const std::string &bos, const std::vector<std::string> &stopTokens, bool isChatModel)
+        : m_ids(vocabulary.tokens), m_special_tokens(vocabulary.special_tokens), m_bos(specialToken(bos)), m_is_chat_model(isChatModel) {
+        for (const auto &[name, id] : vocabulary.tokens) {
+            m_names.resize(std::max(m_names.size(), static_cast<size_t>(id) + 1));
+            m_names[static_cast<size_t>(id)] = m_special_tokens.contains(name) ? "" : name;
+        }
         for (const auto &[left, right] : vocabulary.merges) {
-            m_merges.emplace(Pair{vocabulary.id(left), vocabulary.id(right)}, Merge{m_merges.size(), vocabulary.id(left + right)});
+            const int left_id = tokenId(left);
+            const int right_id = tokenId(right);
+            m_merges.emplace(pairKey(left_id, right_id), Merge{m_merges.size(), left_id, right_id, tokenId(left + right)});
+        }
+        for (const std::string &name : stopTokens) {
+            if (m_special_tokens.contains(name)) {
+                m_stop_tokens.push_back(specialToken(name));
+            }
         }
     }
 
-    /** @brief Join tokens until no merge applies. */
-    void apply(std::vector<int> &tokens) const {
-        while (true) {
-            // Find the pair whose merge comes first in the list.
-            Pair best;
-            Merge merge{.rank = std::numeric_limits<size_t>::max(), .token = 0};
-            for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-                const Pair pair{tokens[i], tokens[i + 1]};
-                if (const auto found = m_merges.find(pair); found != m_merges.end() && found->second.rank < merge.rank) {
-                    best = pair;
-                    merge = found->second;
-                }
-            }
-            if (merge.rank == std::numeric_limits<size_t>::max()) {
-                return;
-            }
-            // Join it everywhere, from left to right.
-            size_t count = 0;
+    /** @brief Turn text into tokens, without any special tokens. */
+    [[nodiscard]] virtual auto encodeText(std::string_view text) const -> std::vector<int> = 0;
+
+    /** @brief See encodeChatTurn(). */
+    [[nodiscard]] virtual auto encodeChat(std::string_view user, std::string_view system, bool isFirst) const -> std::vector<int> = 0;
+
+    /**
+     * @brief Byte pair encoding (BPE): join neighboring tokens into longer ones, until no pair can be joined.
+     *
+     * When a tokenizer is trained, it starts from single characters and again and again joins the pair that is most
+     * frequent in its training texts. The list of these pairs is Vocabulary::merges. To encode a text, we repeat this:
+     *
+     *  1. Of all neighboring tokens, find the pair that comes first in the list.
+     *  2. Join it everywhere in the text.
+     *
+     * For example, with Llama 2 (the numbers are positions in its list):
+     *
+     *     ▁  h  e  l  l  o
+     *     ▁  h  el  l  o       e + l        39
+     *     ▁h  el  l  o         ▁ + h        44
+     *     ▁h  el  lo           l + o       209
+     *     ▁hel  lo             ▁h + el    1541
+     *     ▁hello               ▁hel + lo 46599
+     */
+    [[nodiscard]] auto mergePairs(std::vector<int> tokens) const -> std::vector<int> {
+        while (const Merge *merge = findFirstMerge(tokens)) {
+            size_t count = 0; // tokens after joining, which are written over the old ones
             for (size_t i = 0; i < tokens.size(); ++i) {
-                const bool is_best = i + 1 < tokens.size() && Pair{tokens[i], tokens[i + 1]} == best;
-                tokens[count++] = is_best ? merge.token : tokens[i];
-                i += is_best ? 1 : 0;
+                if (i + 1 < tokens.size() && tokens[i] == merge->left && tokens[i + 1] == merge->right) {
+                    tokens[count++] = merge->joined;
+                    ++i; // skip the right one
+                } else {
+                    tokens[count++] = tokens[i];
+                }
             }
             tokens.resize(count);
         }
+        return tokens;
     }
 
+    [[nodiscard]] auto hasToken(const std::string &name) const -> bool { return m_ids.contains(name); }
+
+    /** @brief The id of a token. Throws std::runtime_error if there is no such token. */
+    [[nodiscard]] auto tokenId(const std::string &name) const -> int { return find(m_ids, name); }
+
+    /** @brief The id of a special token. Throws std::runtime_error if there is no such token. */
+    [[nodiscard]] auto specialToken(const std::string &name) const -> int { return find(m_special_tokens, name); }
+
+    /** @brief The name of a token in the vocabulary, or "" for special tokens. */
+    [[nodiscard]] auto tokenName(int token) const -> std::string {
+        const auto index = static_cast<size_t>(token);
+        return index < m_names.size() ? m_names[index] : "";
+    }
+
+    static void append(std::vector<int> &tokens, const std::vector<int> &more) { tokens.insert(tokens.end(), more.begin(), more.end()); }
+
  private:
-    using Pair = std::pair<int, int>;
     struct Merge {
-        size_t rank; // position in the list
-        int token;   // the joined token
-    };
-    struct PairHash {
-        auto operator()(const Pair &pair) const -> size_t { return (static_cast<size_t>(pair.first) << 32) ^ static_cast<size_t>(pair.second); }
+        size_t position; // in the list of merges
+        int left;
+        int right;
+        int joined;
     };
 
-    std::unordered_map<Pair, Merge, PairHash> m_merges;
+    /** The merge that comes first in the list, of those that apply to any neighboring tokens. Null if there is none. */
+    [[nodiscard]] auto findFirstMerge(const std::vector<int> &tokens) const -> const Merge * {
+        const Merge *first = nullptr;
+        for (size_t i = 0; i + 1 < tokens.size(); ++i) {
+            const auto found = m_merges.find(pairKey(tokens[i], tokens[i + 1]));
+            if (found != m_merges.end() && (first == nullptr || found->second.position < first->position)) {
+                first = &found->second;
+            }
+        }
+        return first;
+    }
+
+    static auto pairKey(int left, int right) -> uint64_t { return (static_cast<uint64_t>(left) << 32) | static_cast<uint64_t>(right); }
+
+    static auto find(const std::unordered_map<std::string, int> &ids, const std::string &name) -> int {
+        const auto found = ids.find(name);
+        if (found == ids.end()) {
+            throw std::runtime_error("the vocabulary has no token '" + name + "'");
+        }
+        return found->second;
+    }
+
+    std::unordered_map<std::string, int> m_ids;            // by name
+    std::unordered_map<std::string, int> m_special_tokens; // by name
+    std::vector<std::string> m_names;                      // by id
+    std::unordered_map<uint64_t, Merge> m_merges;          // by pairKey()
+    int m_bos;
+    std::vector<int> m_stop_tokens;
+    bool m_is_chat_model;
 };
 
 } // namespace transformers_lite

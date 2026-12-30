@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -380,10 +381,24 @@ template <class Device, class DType>
            !vocab.find("</s>").isNull() && (addsSpaceInNormalizer(root) || addsSpaceInPreTokenizer(root));
 }
 
+/** @brief The regular expression by which Llama 3 splits text into words. Llama3Tokenizer::splitWords() does the same. */
+inline constexpr std::string_view kLlama3SplitPattern =
+    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
 [[nodiscard]] inline auto isLlama3Tokenizer(const Json &root) -> bool {
     const Json &steps = root.find("pre_tokenizer").find("pretokenizers");
     return root.find("model").find("type").is("BPE") && root.find("normalizer").isNull() && steps.isArray() && steps.asArray().size() == 2 &&
            steps.asArray()[0].find("pattern").find("Regex").is(kLlama3SplitPattern) && steps.asArray()[1].find("type").is("ByteLevel");
+}
+
+/** @brief For example "29 Dec 2026". */
+[[nodiscard]] inline auto today() -> std::string {
+    constexpr std::string_view kMonths = "JanFebMarAprMayJunJulAugSepOctNovDec"; // strftime would use the user's language
+    const std::time_t now = std::time(nullptr);
+    const std::tm date = *std::localtime(&now); // NOLINT(concurrency-mt-unsafe)
+    const std::string day = std::to_string(date.tm_mday);
+    return (day.size() < 2 ? "0" : "") + day + " " + std::string(kMonths.substr(static_cast<size_t>(date.tm_mon) * 3, 3)) + " " +
+           std::to_string(date.tm_year + 1900);
 }
 
 // Chat templates are small programs. We don't run them, but look for text that shows which chat format they write.
@@ -406,9 +421,12 @@ template <class Device, class DType>
         left = byteLevelToBytes(left);
         right = byteLevelToBytes(right);
     }
-    const Llama3TokenizerOptions options{.look_up_words = root["model"].find("ignore_merges").isTrue(),
-                                         .is_chat_model = (chatTemplate.find("<|start_header_id|>") != std::string::npos),
-                                         .add_dates = (chatTemplate.find(Llama3Tokenizer::kKnowledgeDate) != std::string::npos)};
+    Llama3TokenizerOptions options;
+    options.is_chat_model = chatTemplate.find("<|start_header_id|>") != std::string::npos;
+    const std::string knowledge_date = "Cutting Knowledge Date: December 2023"; // from Llama 3.1 on
+    if (chatTemplate.find(knowledge_date) != std::string::npos) {
+        options.system_prefix = knowledge_date + "\nToday Date: " + today() + "\n\n";
+    }
     return std::make_unique<Llama3Tokenizer>(vocabulary, options);
 }
 

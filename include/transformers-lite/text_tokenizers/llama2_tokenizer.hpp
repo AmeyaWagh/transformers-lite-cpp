@@ -1,12 +1,7 @@
 #pragma once
-#include <array>
-#include <charconv>
-#include <cstddef>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "base_tokenizer.hpp"
@@ -16,44 +11,86 @@ namespace transformers_lite {
 
 struct Llama2TokenizerOptions {
     bool always_add_space = true; // put a space in front of the text even if it already starts with one
-    bool is_chat_model = false;   // whether the model knows the format of encodeChatTurn()
+    bool is_chat_model = false;   // whether the model knows the format of encodeChat()
 };
 
 /**
  * @brief The tokenizer of Llama 2.
  *
- * It starts from the characters of the whole text, with "▁" for each space and one more in front, and joins them by
- * byte pair encoding. A character that is not in the vocabulary becomes one token per byte.
+ * Text to tokens, for example "hello 🦙":
+ *
+ *  1. Put a space in front, and write each space as "▁", so that it can be seen:
+ *
+ *         ▁hello▁🦙
+ *
+ *  2. Split the text into characters, and look up each one in the vocabulary. A character that is not in it, like
+ *     this 🦙, becomes one token for each of its bytes. So any text can be encoded:
+ *
+ *         ▁  h  e  l  l  o  ▁  <0xF0>  <0x9F>  <0xA6>  <0x99>
+ *
+ *  3. Join neighboring tokens, see mergePairs(). As "▁" marks where a word starts, words don't have to be split first:
+ *
+ *         ▁hello  ▁  <0xF0>  <0x9F>  <0xA6>  <0x99>
+ *         22172   29871  243  162    169     156
+ *
+ * Tokens to text is the reverse: put the names of the tokens together, with a space for each "▁" and the byte itself
+ * for names like <0xF0>. Then remove the space that step 1 put in front.
  */
 class Llama2Tokenizer : public BaseTokenizer {
  public:
-    inline static const std::string kSpace = "\xE2\x96\x81"; // "▁", which stands for a space
+    inline static const std::string kSpace = "▁"; // this is not an underscore, but the character U+2581
 
     explicit Llama2Tokenizer(const Vocabulary &vocabulary, const Llama2TokenizerOptions &options = {})
-        : m_merges(vocabulary), m_pieces(vocabulary.tokens.size()), m_ids(vocabulary.tokens), m_bos(vocabulary.id("<s>")), m_options(options) {
-        for (const auto &[token, id] : vocabulary.tokens) {
-            const bool is_special = vocabulary.special_tokens.contains(token);
-            m_pieces.at(static_cast<size_t>(id)) = is_special ? "" : toText(token);
-        }
-        for (size_t byte = 0; byte < m_byte_tokens.size(); ++byte) {
-            m_byte_tokens[byte] = vocabulary.id(byteName(byte));
-        }
-        setStopTokens({vocabulary.id("</s>")});
-    }
-
-    [[nodiscard]] auto bosToken() const -> int override { return m_bos; }
+        : BaseTokenizer(vocabulary, "<s>", {"</s>"}, options.is_chat_model), m_always_add_space(options.always_add_space) {}
 
     [[nodiscard]] auto decode(std::span<const int> tokens) const -> std::string override {
-        std::string text = BaseTokenizer::decode(tokens);
-        return text.starts_with(' ') ? text.substr(1) : text; // the one that encodeText() adds
+        const std::string text = BaseTokenizer::decode(tokens);
+        return text.starts_with(' ') ? text.substr(1) : text;
     }
 
-    [[nodiscard]] auto decodeToken(int token) const -> std::string override { return m_pieces.at(static_cast<size_t>(token)); }
+    [[nodiscard]] auto decodeToken(int token) const -> std::string override {
+        const std::string name = tokenName(token);
+        return isByteName(name) ? std::string(1, toByte(name)) : replaceAll(name, kSpace, " ");
+    }
 
-    [[nodiscard]] auto encodeChatTurn(std::string_view user, std::string_view system, bool isFirst) const -> std::vector<int> override {
-        if (!m_options.is_chat_model) {
-            throw std::runtime_error("this model does not use the chat format of Llama 2, or is not a chat model");
+ protected:
+    [[nodiscard]] auto encodeText(std::string_view text) const -> std::vector<int> override {
+        if (text.empty()) {
+            return {};
         }
+        // 1. Mark the spaces
+        std::string marked = replaceAll(text, " ", kSpace);
+        if (m_always_add_space || !marked.starts_with(kSpace)) {
+            marked = kSpace + marked;
+        }
+
+        // 2. Look up each character
+        std::vector<int> tokens;
+        for (const Utf8Char &character : decodeUtf8(marked)) {
+            const std::string name(character.bytes);
+            if (hasToken(name)) {
+                tokens.push_back(tokenId(name));
+            } else {
+                for (const char byte : character.bytes) {
+                    tokens.push_back(tokenId(byteName(byte)));
+                }
+            }
+        }
+
+        // 3. Join them
+        return mergePairs(tokens);
+    }
+
+    /**
+     * Each turn is a text of its own, with the instructions inside the first message:
+     *
+     *     <s>[INST] <<SYS>>
+     *     Be brief.
+     *     <</SYS>>
+     *
+     *     What is a tensor? [/INST]
+     */
+    [[nodiscard]] auto encodeChat(std::string_view user, std::string_view system, bool isFirst) const -> std::vector<int> override {
         std::string message(user);
         if (isFirst && !system.empty()) {
             message = "<<SYS>>\n" + std::string(system) + "\n<</SYS>>\n\n" + message;
@@ -61,56 +98,19 @@ class Llama2Tokenizer : public BaseTokenizer {
         return encode("[INST] " + strip(message) + " [/INST]");
     }
 
- protected:
-    void encodeText(std::string_view text, std::vector<int> &tokens) const override {
-        if (text.empty()) {
-            return;
-        }
-        std::vector<int> parts;
-        parts.reserve(text.size() + 1);
-        if (m_options.always_add_space || !(text.starts_with(' ') || text.starts_with(kSpace))) {
-            parts.push_back(m_ids.at(kSpace));
-        }
-        for (const Utf8Char &c : decodeUtf8(text)) {
-            const std::string_view bytes = text.substr(c.begin, c.length);
-            if (const auto found = m_ids.find(bytes == " " ? kSpace : std::string(bytes)); found != m_ids.end()) {
-                parts.push_back(found->second);
-            } else {
-                for (const char byte : bytes) {
-                    parts.push_back(m_byte_tokens.at(static_cast<unsigned char>(byte)));
-                }
-            }
-        }
-        m_merges.apply(parts);
-        tokens.insert(tokens.end(), parts.begin(), parts.end());
-    }
-
  private:
-    static auto byteName(size_t byte) -> std::string {
+    /** The name of the token for a byte, for example "<0x0A>" for a newline. */
+    static auto byteName(char byte) -> std::string {
         constexpr std::string_view kDigits = "0123456789ABCDEF";
-        return std::string("<0x") + kDigits[byte / 16] + kDigits[byte % 16] + ">";
+        const auto value = static_cast<unsigned char>(byte);
+        return std::string("<0x") + kDigits[value / 16] + kDigits[value % 16] + ">";
     }
 
-    /** The text of a token of the vocabulary: spaces for "▁", and a single byte for names like "<0x0A>". */
-    static auto toText(const std::string &token) -> std::string {
-        if (token.size() == 6 && token.starts_with("<0x") && token.ends_with('>')) {
-            unsigned int byte = 0;
-            std::from_chars(token.data() + 3, token.data() + 5, byte, 16);
-            return {static_cast<char>(byte)};
-        }
-        std::string text = token;
-        for (size_t at = text.find(kSpace); at != std::string::npos; at = text.find(kSpace, at)) {
-            text.replace(at, kSpace.size(), " ");
-        }
-        return text;
-    }
+    static auto isByteName(const std::string &name) -> bool { return name.size() == 6 && name.starts_with("<0x") && name.ends_with('>'); }
 
-    BytePairMerges m_merges;
-    std::vector<std::string> m_pieces;          // text of each token
-    std::unordered_map<std::string, int> m_ids; // by the name in the vocabulary
-    std::array<int, 256> m_byte_tokens{};       // for characters that are not in the vocabulary
-    int m_bos;
-    Llama2TokenizerOptions m_options;
+    static auto toByte(const std::string &byteName) -> char { return static_cast<char>(std::stoi(byteName.substr(3, 2), nullptr, 16)); }
+
+    bool m_always_add_space;
 };
 
 } // namespace transformers_lite

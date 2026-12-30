@@ -11,9 +11,8 @@ namespace transformers_lite {
 
 /** @brief One character of a UTF-8 text. */
 struct Utf8Char {
-    uint32_t code; // code point; kInvalidUtf8 for a byte that is not part of valid UTF-8
-    size_t begin;  // where it starts in the text, in bytes
-    size_t length; // in bytes
+    uint32_t code;          // its number in Unicode; kInvalidUtf8 for a byte that is not part of valid UTF-8
+    std::string_view bytes; // the part of the text where it stands
 };
 
 inline constexpr uint32_t kInvalidUtf8 = 0xFFFFFFFF;
@@ -31,15 +30,15 @@ namespace detail {
 }
 } // namespace detail
 
-/** @brief Split UTF-8 text into characters. Each byte that is not valid UTF-8 becomes a character of its own. */
+/** @brief Split UTF-8 text into characters, which refer to it. Each byte that is not valid UTF-8 becomes a character of its own. */
 [[nodiscard]] inline auto decodeUtf8(std::string_view text) -> std::vector<Utf8Char> {
     const auto byteAt = [&](size_t i) -> uint32_t { return static_cast<unsigned char>(text[i]); };
     std::vector<Utf8Char> chars;
     chars.reserve(text.size());
-    for (size_t i = 0; i < text.size(); i += chars.back().length) {
+    for (size_t i = 0; i < text.size(); i += chars.back().bytes.size()) {
         const uint32_t lead = byteAt(i);
         if (lead < 0x80) {
-            chars.push_back({lead, i, 1});
+            chars.push_back({lead, text.substr(i, 1)});
             continue;
         }
         const size_t length = detail::utf8Length(lead);
@@ -49,7 +48,7 @@ namespace detail {
             is_valid = (byteAt(i + k) & 0xC0) == 0x80;
             code = (code << 6) | (byteAt(i + k) & 0x3F);
         }
-        chars.push_back(is_valid ? Utf8Char{code, i, length} : Utf8Char{kInvalidUtf8, i, 1});
+        chars.push_back(is_valid ? Utf8Char{code, text.substr(i, length)} : Utf8Char{kInvalidUtf8, text.substr(i, 1)});
     }
     return chars;
 }
@@ -241,14 +240,31 @@ template <size_t N>
 
 /** @brief Remove whitespace at the start and end, like str.strip() in Python. */
 [[nodiscard]] inline auto strip(std::string_view text) -> std::string {
-    const auto chars = decodeUtf8(text);
-    const auto isText = [](const Utf8Char &c) { return !isSpace(c.code); };
-    const auto first = std::ranges::find_if(chars, isText);
-    if (first == chars.end()) {
-        return "";
+    std::string stripped;
+    std::string spaces; // since the last other character
+    for (const Utf8Char &character : decodeUtf8(text)) {
+        spaces += character.bytes;
+        if (!isSpace(character.code)) {
+            stripped += spaces;
+            spaces.clear();
+        } else if (stripped.empty()) {
+            spaces.clear();
+        }
     }
-    const auto last = std::find_if(chars.rbegin(), chars.rend(), isText);
-    return std::string(text.substr(first->begin, last->begin + last->length - first->begin));
+    return stripped;
+}
+
+/** @brief Replace each occurrence of from, like str.replace() in Python. */
+[[nodiscard]] inline auto replaceAll(std::string_view text, std::string_view from, std::string_view to) -> std::string {
+    std::string result;
+    size_t start = 0;
+    for (size_t found = text.find(from); found != std::string_view::npos; found = text.find(from, start)) {
+        result += text.substr(start, found - start);
+        result += to;
+        start = found + from.size();
+    }
+    result += text.substr(start);
+    return result;
 }
 
 } // namespace transformers_lite
