@@ -20,6 +20,14 @@ cmake -S . -B build
 cmake --build build
 ```
 
+CMake checks what your computer supports and picks the fastest kernels and settings, and prints them:
+
+```
+-- transformers-lite: kernels: AVX-512; threads: OpenMP; build type: Release
+```
+
+See [AVX2, AVX-512 and NEON](#avx2-avx-512-and-neon) for how to build a program that also runs on other computers.
+
 ## Build with tests
 
 Tests use [GoogleTest](https://github.com/google/googletest) and are fetched automatically via CMake's `FetchContent` — no manual install needed.
@@ -39,9 +47,11 @@ cd build && ctest --output-on-failure
 | `BUILD_TESTS` | `OFF` | Build the C++ tests (fetches GoogleTest) |
 | `BUILD_PYTHON` | `OFF` | Build the Python bindings (fetches pybind11); requires `ENABLE_ASAN=OFF` |
 | `ENABLE_ASAN` | `ON` | Build this project's targets with AddressSanitizer |
-| `ENABLE_AVX2` | `OFF` | Use the [AVX2 kernels](#avx2-avx-512-and-neon); the CPU must support AVX2 and FMA |
-| `ENABLE_AVX512` | `OFF` | Use the [AVX-512 kernels](#avx2-avx-512-and-neon) instead; the CPU must support AVX-512F |
+| `ENABLE_AVX2` | detected | Use the [AVX2 kernels](#avx2-avx-512-and-neon); the CPU must support AVX2 and FMA |
+| `ENABLE_AVX512` | detected | Use the [AVX-512 kernels](#avx2-avx-512-and-neon) instead; the CPU must support AVX-512F |
 | `ENABLE_CUDA` | `OFF` | CUDA backend, not implemented yet |
+
+If you set `ENABLE_AVX2` or `ENABLE_AVX512`, to `ON` or `OFF`, CMake detects neither. The build type is `Release` unless you set `CMAKE_BUILD_TYPE`. CMake remembers options per build folder, so delete a build folder made by an older version, or configure it with `cmake --fresh` (CMake 3.24+), to use the detection.
 
 ## Python bindings (optional)
 
@@ -55,12 +65,13 @@ uv run pytest     # rebuild if needed, then run the tests
 uv build          # write a wheel and source archive to dist/
 ```
 
-The wheel only works with the Python version and platform it was built on, and links against the system's OpenMP runtime, so it isn't suitable for PyPI as is.
+The wheel only works with the Python version and platform it was built on, and on CPUs that support the same kernels, and links against the system's OpenMP runtime, so it isn't suitable for PyPI as is.
 
-To test the AVX-512 (or AVX2) kernels, pass the option to `uv run` itself, since a plain `uv run` rebuilds without it:
+This uses the best kernels for your computer. To test others, pass the option to `uv run` itself:
 
 ```bash
-uv run -C cmake.define.ENABLE_AVX512=ON pytest
+uv run -C cmake.define.ENABLE_AVX2=ON pytest    # the AVX2 kernels
+uv run -C cmake.define.ENABLE_AVX2=OFF pytest   # the plain loops
 ```
 
 Or use CMake directly, with a Python that has the test dependencies installed:
@@ -287,11 +298,19 @@ attention.forward(x, x, x, cache, 0);                         // (5, 16), positi
 
 ### AVX2, AVX-512 and NEON
 
-The default build runs on any CPU, but is several times slower on prompts. Most x86 CPUs since about 2013 have AVX2: build with `-DENABLE_AVX2=ON`, or compile your own project with `-mavx2 -mfma -mf16c`. If the CPU has AVX-512, use `-DENABLE_AVX512=ON` or `-mavx512f` instead. A program built this way crashes on CPUs without these instructions.
+On x86, CMake tests whether your computer can run the AVX-512 or AVX2 kernels, and compiles everything that links to `transformers_lite` for the best ones. **Such a program crashes on CPUs without these instructions.** If it has to run on other computers too, choose the kernels yourself:
 
-The kernels apply to `float` tensors, and `linear` also has them for `bfloat16` and `float16` weights. `-mf16c` is only needed for `float16`, which is much slower without it. `rope` always runs as plain C++, and simple ops such as `add` have no AVX2 kernel, because the compiler generates good code for them. Results can differ between the builds in the last digits. Compile with optimizations (`-O3`, or `-DCMAKE_BUILD_TYPE=Release`) and OpenMP (`-fopenmp`) for the best speed.
+| CPUs it has to run on | CMake option | Flags, if you don't use CMake |
+|---|---|---|
+| With AVX-512 | `-DENABLE_AVX512=ON` | `-mavx512f` |
+| Most x86 CPUs since about 2013 | `-DENABLE_AVX2=ON` | `-mavx2 -mfma -mf16c` |
+| Any | `-DENABLE_AVX2=OFF` | none; several times slower on prompts |
 
-On 64-bit Arm, such as Apple Silicon and AWS Graviton, the NEON kernels are always used: every such CPU has NEON, so no option or flag is needed. They cover the same ops, including `bfloat16` and `float16` weights. On an Apple M4, prompts ran about twice as fast as with the plain loops, and single tokens with `float16` weights about five times. Single tokens with `float32` or `bfloat16` weights barely change, because reading the weights from memory limits them. Apple's Clang has no OpenMP of its own: install it with `brew install libomp` and configure with `-DOpenMP_ROOT=$(brew --prefix libomp)`, or the ops run on one thread.
+Without CMake, nothing is detected, so set the flags yourself. When cross-compiling, CMake can't test the CPU either and uses the plain loops unless you set an option.
+
+The kernels apply to `float` tensors, and `linear` also has them for `bfloat16` and `float16` weights. `-mf16c` is only needed for `float16`, which is much slower without it. `rope` always runs as plain C++, and simple ops such as `add` have no AVX2 kernel, because the compiler generates good code for them. Results can differ between the builds in the last digits. For the best speed, compile with optimizations (`-O3`, or `-DCMAKE_BUILD_TYPE=Release` in a project that includes this one) and OpenMP (`-fopenmp`). `-march=native` was no faster than these flags.
+
+On 64-bit Arm, such as Apple Silicon and AWS Graviton, the NEON kernels are always used: every such CPU has NEON, so no option or flag is needed. They cover the same ops, including `bfloat16` and `float16` weights. On an Apple M4, prompts ran about twice as fast as with the plain loops, and single tokens with `float16` weights about five times. Single tokens with `float32` or `bfloat16` weights barely change, because reading the weights from memory limits them. Apple's Clang has no OpenMP of its own: install it with `brew install libomp`, which CMake then finds, or the ops run on one thread.
 
 ## Benchmark against PyTorch
 
@@ -300,7 +319,7 @@ uv run python benchmarks/benchmark.py
 uv run python benchmarks/benchmark.py --help   # model size, prompt length, threads, ...
 ```
 
-This compares the latency of the C++ ops, `FeedForward` and a whole `Transformer` with PyTorch in eager mode. The C++ code is compiled and timed as a separate program, so the Python bindings aren't involved. It uses `g++` (set `CXX` for another compiler, which needs OpenMP), and AVX-512 or AVX2 if the CPU has it. Both models get the same weights and number of threads, and the script stops if their logits differ. `--no-avx512` limits both sides to AVX2, and `--no-simd-flags` compiles the C++ code like the default build. `--weights bfloat16` or `--weights float16` stores the C++ weights in that type; the whole PyTorch model is then converted to it, because PyTorch can't store only the weights that way.
+This compares the latency of the C++ ops, `FeedForward` and a whole `Transformer` with PyTorch in eager mode. The C++ code is compiled and timed as a separate program, so the Python bindings aren't involved. It uses `g++` (set `CXX` for another compiler, which needs OpenMP), and AVX-512 or AVX2 if the CPU has it. Both models get the same weights and number of threads, and the script stops if their logits differ. `--no-avx512` limits both sides to AVX2, and `--no-simd-flags` compiles the C++ code without AVX2 or AVX-512. `--weights bfloat16` or `--weights float16` stores the C++ weights in that type; the whole PyTorch model is then converted to it, because PyTorch can't store only the weights that way.
 
 The MFU columns (model FLOPs utilization) show the share of the CPU's peak FLOP/s, measured on the same threads, that goes into the matrix products the model needs. They are the same FLOP counts and peak for both libraries. A single token has a low MFU even with fast code if the weights don't fit in the cache, because the cores wait for memory.
 

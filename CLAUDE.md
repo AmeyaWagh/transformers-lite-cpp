@@ -30,7 +30,7 @@ When a change adds an op or changes an existing one, including its kernels, run 
 ```bash
 .venv/bin/python benchmarks/benchmark.py                    # best kernels for this CPU
 .venv/bin/python benchmarks/benchmark.py --no-avx512        # at most AVX2
-.venv/bin/python benchmarks/benchmark.py --no-simd-flags    # the default build
+.venv/bin/python benchmarks/benchmark.py --no-simd-flags    # the plain loops, -DENABLE_AVX2=OFF
 ```
 
 - Add a new op to `benchmarks/benchmark.cpp` and `benchmarks/benchmark.py` first, next to its PyTorch equivalent.
@@ -46,7 +46,7 @@ Consequences of this constraint:
 - Do not introduce `.cpp` source files for library code.
 - Do not split declarations into `.hpp` and definitions into `.cpp` (or `.ipp` without a good reason).
 - Optional backends (CUDA, AVX2, AVX-512, NEON) are gated with `#ifdef` so a CPU-only user never pulls in backend-specific headers.
-- Choose kernels at compile time only, from the compiler's flags (see `CPUKernels<T>`). Do not add run-time dispatch, such as CPU detection, function pointers or virtual calls to select a kernel. Users compile the library for their own CPU, so switching at run time would only add binary size, compile time and compiler-specific code.
+- Choose kernels at compile time only, from the compiler's flags (see `CPUKernels<T>`). `cmake/DetectHardware.cmake` picks these flags when CMake configures the build. Do not add run-time dispatch, such as CPU detection in the library, function pointers or virtual calls to select a kernel. Users compile the library for their own CPU, so switching at run time would only add binary size, compile time and compiler-specific code.
 
 ## Architecture
 
