@@ -26,8 +26,6 @@ sdist.exclude = [".github", ".githooks", "docs"]
 [tool.scikit-build.cmake.define]
 BUILD_PYTHON = "ON"
 ENABLE_ASAN = "OFF"
-ENABLE_AVX2 = "OFF"
-ENABLE_AVX512 = "OFF"
 
 # CMakeLists.txt is the single source of the version number.
 [tool.scikit-build.metadata.version]
@@ -40,6 +38,7 @@ regex = 'project\(transformers-lite\s+VERSION\s+(?P<value>[0-9.]+)'
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "CMakeLists.txt" },
+    { file = "cmake/*.cmake" },
     { file = "python/CMakeLists.txt" },
     { file = "python/**/*.cpp" },
     { file = "include/**/*.hpp" },

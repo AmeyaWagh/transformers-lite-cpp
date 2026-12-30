@@ -98,7 +98,11 @@ jobs:
         run: brew install libomp
 
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DENABLE_ASAN=ON -DOpenMP_ROOT="$(brew --prefix libomp)"
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DENABLE_ASAN=ON
+
+      # Without OpenMP, everything would still pass, but on one thread.
+      - name: Check that CMake found Homebrew's OpenMP
+        run: grep 'OpenMP_CXX_FLAGS:STRING=.*-fopenmp' build/CMakeCache.txt
 
       - name: Build
         run: cmake --build build --parallel 3

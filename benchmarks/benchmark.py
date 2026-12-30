@@ -282,7 +282,7 @@ def main():
     parser.add_argument("--weights", choices=["float32", "bfloat16", "float16"], default="float32", help="type of the weights (default: float32)")
     parser.add_argument("--no-avx512", action="store_true", help="use at most AVX2 on both sides")
     parser.add_argument(
-        "--no-simd-flags", action="store_true", help="compile the C++ code without AVX2 or AVX-512 flags, as CMake does by default (64-bit Arm always uses NEON)"
+        "--no-simd-flags", action="store_true", help="compile the C++ code without AVX2 or AVX-512 flags, as CMake does with -DENABLE_AVX2=OFF (64-bit Arm always uses NEON)"
     )
     c = parser.parse_args()
     if not 1 < c.prompt < c.seq_len:

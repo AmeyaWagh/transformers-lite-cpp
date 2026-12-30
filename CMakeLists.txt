@@ -10,6 +10,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE INTERNAL "")
 
+# Without a build type, CMake compiles without optimizations. Leave the choice to the project that includes this one, if any.
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Debug, Release, RelWithDebInfo or MinSizeRel" FORCE)
+endif()
+
+set(TRANSFORMERS_LITE_AVX2_FLAGS "-mavx2 -mfma -mf16c")
+set(TRANSFORMERS_LITE_AVX512_FLAGS "-mavx512f")
+include(cmake/DetectHardware.cmake)
+
+# Use the best kernels for this computer, unless the user chose with either option.
+if(NOT DEFINED ENABLE_AVX2 AND NOT DEFINED ENABLE_AVX512)
+    transformers_lite_detect_simd()
+endif()
+
 option(BUILD_TESTS "Build unit tests" OFF)
 option(BUILD_PYTHON "Build Python bindings (fetches pybind11)" OFF)
 option(ENABLE_ASAN "Enable AddressSanitizer" ON)
@@ -17,6 +31,7 @@ option(ENABLE_CUDA "Enable CUDA compute backend" OFF)
 option(ENABLE_AVX2 "Enable AVX2 compute backend" OFF)
 option(ENABLE_AVX512 "Enable AVX-512 compute backend" OFF)
 
+transformers_lite_find_homebrew_openmp()
 find_package(OpenMP)
 if(OPENMP_FOUND)
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
@@ -31,13 +46,13 @@ file(GLOB_RECURSE HDR_FILES ${PROJECT_SOURCE_DIR}/include/transformers-lite/*.hp
 
 add_library(transformers_lite INTERFACE)
 target_sources(transformers_lite INTERFACE ${HDR_FILES})
+target_compile_features(transformers_lite INTERFACE cxx_std_20) # also for projects that link to it
 target_include_directories(transformers_lite
     INTERFACE
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-# Also links the OpenMP library. The compiler flag alone is enough for GCC, but not for Apple's Clang with Homebrew's libomp
-# (-DOpenMP_ROOT=$(brew --prefix libomp)).
+# Also links the OpenMP library. The compiler flag alone is enough for GCC, but not for Apple's Clang with Homebrew's libomp.
 if(OpenMP_CXX_FOUND)
     target_link_libraries(transformers_lite INTERFACE OpenMP::OpenMP_CXX)
 endif()
@@ -49,11 +64,12 @@ if(ENABLE_CUDA)
 endif()
 
 if(ENABLE_AVX2)
-    target_compile_options(transformers_lite INTERFACE -mavx2 -mfma -mf16c)
+    separate_arguments(flags UNIX_COMMAND "${TRANSFORMERS_LITE_AVX2_FLAGS}")
+    target_compile_options(transformers_lite INTERFACE ${flags})
 endif()
 
 if(ENABLE_AVX512)
-    target_compile_options(transformers_lite INTERFACE -mavx512f)
+    target_compile_options(transformers_lite INTERFACE ${TRANSFORMERS_LITE_AVX512_FLAGS})
 endif()
 
 if(ENABLE_ASAN)
@@ -69,6 +85,8 @@ if(ENABLE_ASAN)
         endif()
     endif()
 endif()
+
+transformers_lite_print_configuration()
 
 if(BUILD_TESTS)
     enable_testing()

@@ -9,12 +9,14 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 - RoPE settings, for Llama 3 models: `RopeConfig` with the base `theta` and Llama 3.1's frequency scaling, `RopeScaling`. Set them in `TransformerConfig::rope`, or pass them to `MultiheadAttention`, `TransformerBlock` or `ropeFrequencies()`. The defaults are Llama 2's, as before.
 - The epsilon of `RMSNorm` and `rmsNorm`, and `TransformerConfig::norm_eps`. The default is 1e-5, as before.
 - `SkipRandomInit`, to create a model without drawing random weights that are overwritten right after. This saves 10 to 25 seconds for a model with 7 billion weights.
-- AVX2 kernels for `linear`, attention, `silu` and `softmax`. Turn them on with `-DENABLE_AVX2=ON`, or `-mavx2 -mfma -mf16c` in your own project.
+- AVX2 kernels for `linear`, attention, `silu` and `softmax`. Without CMake, turn them on with `-mavx2 -mfma -mf16c`.
 - Weights can be stored as `bfloat16` or `float16`, which takes half the memory: `Transformer<CPU, BFloat16Weights>` or `Transformer<CPU, Float16Weights>`. Calculations stay in `float`, with AVX2 and AVX-512 kernels for both types. `loadStateDict` converts weights of other types. In Python, use the layers in `bfloat16_weights` and `float16_weights`.
 - `benchmark.py --weights bfloat16` and `--weights float16`.
 
 ### Changed
 
+- CMake detects whether your computer supports AVX-512 or AVX2 and uses the best kernels, unless you set `ENABLE_AVX2` or `ENABLE_AVX512`. Programs built this way may not run on older CPUs: use `-DENABLE_AVX2=OFF` for one that runs on any.
+- The build type is `Release` if you don't set one, and CMake finds Homebrew's OpenMP on macOS.
 - `Ops<CPU, T>::rope` takes the frequencies, and `Ops<CPU, T>::rmsNorm` the epsilon. The `rope()` and `rmsNorm()` functions accept the same calls as before.
 - With AVX-512, `linear` on 6 or more rows is up to 2.7x faster, which makes a 128-token prompt about twice as fast. Results are identical.
 - Without AVX-512, `linear` is about 6x faster with GCC, because the compiler can now use SIMD in dot products. Results change in the last digits.
@@ -22,6 +24,10 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 - `CPU` tensors are aligned to 64 bytes, and the AVX2 and AVX-512 `linear` kernels are faster. With AVX-512, a 128-token prompt with 1 thread takes about 20% less time.
 - `silu` uses several threads for more than 8192 elements.
 - The CPU kernels are now structs, `PlainKernels<T>`, `AVX2Kernels` and `AVX512Kernels`, and `Ops<CPU, T>` inherits the best one for the build. Include `core/ops.hpp` as before. The headers inside `core/ops/` were renamed, and `ops_dispatch.hpp` is gone.
+
+### Fixed
+
+- Projects that link to the `transformers_lite` CMake target are compiled as C++20 without setting it themselves.
 
 ## 0.2.0 (unreleased)
 
