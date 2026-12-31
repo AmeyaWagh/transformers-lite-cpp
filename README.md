@@ -1,20 +1,48 @@
 # transformers-lite
 
 [![CI](https://github.com/AmeyaWagh/transformers-lite-cpp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AmeyaWagh/transformers-lite-cpp/actions/workflows/ci.yml?query=branch%3Amain)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![C++20 or newer](https://img.shields.io/badge/C%2B%2B-20%20or%20newer-blue?logo=cplusplus)](#building-and-speed)
 
 **Write a Hugging Face-style model in C++, and load its pre-trained weights.**
 
 transformers-lite is a header-only C++20 library with PyTorch-like layers. It is made for researchers and tinkerers who want to implement a model themselves and learn how it works.
 
-This is not another LLM inference engine. An engine runs models for you; this library helps you write one:
+> **This is not yet another LLM inference engine.** An engine runs models for you, as fast as possible. This library helps you write a model yourself, and understand every step of it. If you just want to chat with a model, [other projects](#something-else-may-suit-you-better) do that better.
+
+With transformers-lite, you:
 
 1. **Write** the model as a class made of layers, much like in PyTorch.
 2. **Load** its pre-trained weights from Hugging Face, by name.
 3. **Check** it against the original, layer by layer.
 
-Everything is ordinary C++ that you can read, change and step through in a debugger. There is nothing to install or link: the library needs only the C++ standard library, so your model fits into any C++ project.
+**Contents:** [Features](#features) · [Write a model](#write-a-model) · [Run Llama and Qwen3](#run-llama-and-qwen3) · [Add it to your project](#add-it-to-your-project) · [Coming from PyTorch](#coming-from-pytorch) · [Tensors](#tensors) · [Layers and models](#layers-and-models) · [Your own ops and layers](#your-own-ops-and-layers) · [Building and speed](#building-and-speed) · [Contributing](#contributing) · [Development](#development)
 
-**Contents:** [Write a model](#write-a-model) · [Run Llama and Qwen3](#run-llama-and-qwen3) · [Add it to your project](#add-it-to-your-project) · [Coming from PyTorch](#coming-from-pytorch) · [Tensors](#tensors) · [Layers and models](#layers-and-models) · [Your own ops and layers](#your-own-ops-and-layers) · [Building and speed](#building-and-speed) · [Development](#development)
+## Features
+
+- **Header-only.** Add the include path and you're done: there is nothing to build, install or link. You can also open any layer or op, change it, and step through it in a debugger.
+- **No dependencies.** It needs only the C++20 standard library, so your model fits into any C++ project. OpenMP is optional, for using several threads.
+- **Reads like PyTorch.** Layers and arguments have PyTorch's names where possible, and the model code shows the PyTorch equivalent above each step. So you can compare it with the original line by line.
+- **Loads Hugging Face models.** `Checkpoint` copies `safetensors` weights into your own layers by name. A missing weight or a wrong shape is an error, because a model with a mistake in it often still runs. [Llama 2, Llama 3 and Qwen3](#run-llama-and-qwen3) are included, with their tokenizers.
+- **No export step.** Train your own model in PyTorch, save its weights, and [load them straight into C++](#5-use-a-model-that-you-trained-yourself). If the results differ, you can compare the two layer by layer, which is hard with an exported graph.
+- **Expressions.** `silu(x)` only describes a calculation. It runs when you assign it, `y = silu(x)`, and writes straight into `y`, without a temporary tensor. That is also why `x = silu(x)` works in place. [Your own ops](#an-op) work in the same way. Write one op per assignment: they can't be nested, as in `y = silu(a + b)`.
+- **Views.** `x[{Slice(), Slice(2, 5)}]`, `transpose`, `unflatten` and others share the tensor's memory instead of copying it. Attention uses this to split its heads and to read the key/value cache.
+- **Reuses memory.** Each layer keeps its output buffer. Once a model has processed its first prompt, generating tokens allocates no memory.
+- **Kernels chosen at compile time.** There are [kernels for AVX2, AVX-512 and NEON](#avx2-avx-512-and-neon), and plain C++ for everything else. CMake picks the best ones for your computer, so nothing has to be decided while the model runs.
+- **Small weights.** Weights can stay in [`bfloat16` or `float16`](#storing-weights-as-bfloat16-or-float16), which takes half the memory of `float`. Calculations still use `float`.
+- **Python bindings.** They are [optional](#python-bindings), and let you compare your layers with PyTorch in a few lines.
+
+**Is a layer or model missing?** [Contribute it](#contributing)!
+
+### Supported hardware
+
+[![x86: AVX2](https://img.shields.io/badge/x86-AVX2-success)](#avx2-avx-512-and-neon)
+[![x86: AVX-512](https://img.shields.io/badge/x86-AVX--512-success)](#avx2-avx-512-and-neon)
+[![Arm64: NEON](https://img.shields.io/badge/Arm64-NEON-success)](#avx2-avx-512-and-neon)
+[![Apple Silicon: NEON](https://img.shields.io/badge/Apple%20Silicon-NEON-success)](#avx2-avx-512-and-neon)
+[![Other CPUs: plain C++](https://img.shields.io/badge/other%20CPUs-plain%20C%2B%2B-lightgrey)](#avx2-avx-512-and-neon)
+
+The green ones have their own fast kernels. Other CPUs use plain C++ loops, which are slower. There is no GPU support yet.
 
 ## Write a model
 
@@ -172,6 +200,88 @@ The library's own [`Transformer`](include/transformers-lite/layers/transformer.h
 
 If you load attention weights from Hugging Face yourself, note that it orders the rows of `q_proj` and `k_proj` differently. `reorderForRope` in [`hf_loader.hpp`](include/transformers-lite/hf/hf_loader.hpp) explains and converts this. `AutoModel`, in the next section, does it for you.
 
+### 5. Use a model that you trained yourself
+
+The same works for your own PyTorch models, without an export step such as ONNX. Train the model in PyTorch and save its weights:
+
+```python
+import torch
+import torch.nn.functional as F
+from safetensors.torch import save_file
+from torch import nn
+
+class Multiply(nn.Module):  # learns to multiply two numbers
+    def __init__(self):
+        super().__init__()
+        self.up = nn.Linear(2, 32)
+        self.down = nn.Linear(32, 1)
+
+    def forward(self, x):
+        hidden = self.up(x)
+        hidden = F.silu(hidden)
+        return self.down(hidden)
+
+torch.manual_seed(0)
+model = Multiply()
+optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+for _ in range(1000):
+    x = 4 * torch.rand(256, 2)
+    loss = F.mse_loss(model(x), x[:, :1] * x[:, 1:])
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+
+save_file(model.state_dict(), "multiply.safetensors")
+print(model(torch.tensor([[2.0, 3.0]])).item())  # 6.045991897583008, close to 6
+```
+
+Then write the same model in C++ and load them:
+
+```cpp
+#include <iostream>
+
+#include <transformers-lite/hf/hf_loader.hpp>
+
+using namespace transformers_lite;
+
+class Multiply : public Module<CPU, float> {
+    using Tensor = transformers_lite::Tensor<CPU, float>;
+
+ public:
+    Tensor &forward(const Tensor &x) {
+        Tensor &hidden = up(x);
+        hidden = silu(hidden);
+        return down(hidden);
+    }
+
+    StateDict<float> stateDict() const override {
+        StateDict<float> weights;
+        weights.addLayerWeights("up", up.stateDict());
+        weights.addLayerWeights("down", down.stateDict());
+        return weights;
+    }
+
+ private:
+    Linear<CPU, float> up{2, 32, /*bias=*/true}; // PyTorch adds a bias by default
+    Linear<CPU, float> down{32, 1, /*bias=*/true};
+};
+
+int main() {
+    Multiply model;
+    const auto unused = Checkpoint("multiply.safetensors").loadInto(model); // the names are the same, so no mapping
+    if (!unused.empty()) {
+        std::cerr << "The model does not use " << *unused.begin() << "\n"; // for example a forgotten bias
+        return 1;
+    }
+
+    std::vector<float> values{2.0f, 3.0f};
+    const Tensor<CPU, float> x(Shape(1, 2), values);
+    std::cout << model.forward(x)[0] << "\n"; // 6.04599
+}
+```
+
+After more training, save the weights again and restart the program. You only need to change the C++ code if the model itself changes. The training stays in PyTorch: this library has no gradients.
+
 ## Run Llama and Qwen3
 
 Llama 2, Llama 3 and Qwen3 are included, as complete examples that you can take apart. Download a model from Hugging Face; this copy of Llama 3.2 1B needs no account (2.5 GB):
@@ -236,7 +346,9 @@ hf download Qwen/Qwen3-0.6B --include "*.json" --include "*.safetensors" --local
 
 In your own code, pass `"./Qwen3-0.6B"` to `AutoModel` and `AutoTokenizer`. The chat format turns off thinking.
 
-**Something else may suit you better:** to just chat with a model, use [Ollama](https://ollama.com). For GPUs, 4-bit weights or large language models, use [llama.cpp](https://github.com/ggml-org/llama.cpp). To run a model in C++ without reading or changing it, export it to [ONNX Runtime](https://onnxruntime.ai).
+### Something else may suit you better
+
+To just chat with a model, use [Ollama](https://ollama.com). For GPUs, 4-bit weights or large language models, use [llama.cpp](https://github.com/ggml-org/llama.cpp). To run a model in C++ without reading or changing it, export it to [ONNX Runtime](https://onnxruntime.ai).
 
 ## Add it to your project
 
@@ -634,6 +746,24 @@ This compares the latency of the C++ ops, `FeedForward` and a whole `Transformer
 The MFU columns (model FLOPs utilization) show the share of the CPU's peak FLOP/s, measured on the same threads, that goes into the matrix products the model needs. They are the same FLOP counts and peak for both libraries. A single token has a low MFU even with fast code if the weights don't fit in the cache, because the cores wait for memory.
 
 The results depend on the CPU. PyTorch multiplies matrices with Intel MKL, which may not use AVX-512 on AMD CPUs even when the C++ code does.
+
+## Contributing
+
+Want more layers and models? Contribute to this library! A layer that you wrote for your own model may be just what someone else needs. Some ideas:
+
+- **Layers and ops:** `LayerNorm`, GELU, attention masks, cross-attention
+- **Models:** Gemma, Mistral, or the mixture-of-experts models of Qwen3
+- **Weights:** `int8`
+- **Examples and explanations:** anything that was hard to understand when you started
+
+How to add one:
+
+1. [Open an issue](https://github.com/AmeyaWagh/transformers-lite-cpp/issues) for larger changes, so that we can agree on the design first. For small ones, go straight to a pull request.
+2. Write the layer or op as in [Your own ops and layers](#your-own-ops-and-layers): one step per line, with the PyTorch equivalent in a comment above it. The library stays header-only and without dependencies.
+3. Add it to the [Python bindings](python/bindings.cpp), and a test that compares it with PyTorch to [`python/tests`](python/tests). For a model, also compare its logits with Hugging Face, and put the result in the pull request.
+4. If you add or change an op, [run the benchmark](#benchmark-against-pytorch) and include the times.
+
+Bug reports and questions are welcome too.
 
 ## Development
 
