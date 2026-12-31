@@ -1,6 +1,8 @@
 # transformers-lite
 
 [![CI](https://github.com/AmeyaWagh/transformers-lite-cpp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AmeyaWagh/transformers-lite-cpp/actions/workflows/ci.yml?query=branch%3Amain)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![C++20 or newer](https://img.shields.io/badge/C%2B%2B-20%20or%20newer-blue?logo=cplusplus)](#building-and-speed)
 
 **Write a Hugging Face-style model in C++, and load its pre-trained weights.**
 
@@ -31,6 +33,16 @@ With transformers-lite, you:
 - **Python bindings.** They are [optional](#python-bindings), and let you compare your layers with PyTorch in a few lines.
 
 **Is a layer or model missing?** [Contribute it](#contributing)!
+
+### Supported hardware
+
+[![x86: AVX2](https://img.shields.io/badge/x86-AVX2-success)](#avx2-avx-512-and-neon)
+[![x86: AVX-512](https://img.shields.io/badge/x86-AVX--512-success)](#avx2-avx-512-and-neon)
+[![Arm64: NEON](https://img.shields.io/badge/Arm64-NEON-success)](#avx2-avx-512-and-neon)
+[![Apple Silicon: NEON](https://img.shields.io/badge/Apple%20Silicon-NEON-success)](#avx2-avx-512-and-neon)
+[![Other CPUs: plain C++](https://img.shields.io/badge/other%20CPUs-plain%20C%2B%2B-lightgrey)](#avx2-avx-512-and-neon)
+
+The green ones have their own fast kernels. Other CPUs use plain C++ loops, which are slower. There is no GPU support yet.
 
 ## Write a model
 
