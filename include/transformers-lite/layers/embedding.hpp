@@ -46,16 +46,19 @@ class Embedding : public Module<Device, DType> {
      * @throws std::out_of_range if an index is negative or too large
      */
     Tensor &forward(const TensorView<int> &input) {
-        const Shape shape = input.shape().withExtraDim(embeddingDim());
+        const size_t embedding_dim = m_weight.shape()[1];
+        const Shape shape = input.shape().withExtraDim(embedding_dim);
         if (m_out.shape() != shape) {
             m_out.reShape(shape);
         }
+
+        // PyTorch: out = F.embedding(input, self.weight)
         for (size_t i = 0; i < input.size(); ++i) {
             const int index = input[i];
             if (index < 0 || static_cast<size_t>(index) >= numEmbeddings()) {
                 throw std::out_of_range("Embedding: index " + std::to_string(index) + " is out of range [0, " + std::to_string(numEmbeddings()) + ")");
             }
-            Device::copy(m_weight.slice(static_cast<size_t>(index)).data(), m_out.data() + (i * embeddingDim()), embeddingDim());
+            Device::copy(m_weight.slice(static_cast<size_t>(index)).data(), m_out.data() + (i * embedding_dim), embedding_dim);
         }
         return m_out;
     }
@@ -63,9 +66,6 @@ class Embedding : public Module<Device, DType> {
 
     /** @brief Number of tokens. */
     [[nodiscard]] auto numEmbeddings() const -> size_t { return m_weight.shape()[0]; }
-
-    /** @brief Size of each vector. */
-    [[nodiscard]] auto embeddingDim() const -> size_t { return m_weight.shape()[1]; }
 
  private:
     Weight m_weight; // (num_embeddings, embedding_dim)

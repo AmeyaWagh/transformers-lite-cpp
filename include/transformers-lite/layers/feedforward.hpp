@@ -50,11 +50,21 @@ class FeedForward : public Module<Device, DType> {
      * @return reference to the layer-owned output buffer (..., embed_dim)
      */
     Tensor &forward(const Tensor &input) {
-        // Works in place in w1's output buffer.
-        Tensor &hidden = m_w1(input);
+        // PyTorch: hidden = self.w1(input)
+        Tensor &hidden = m_w1(input); // the steps below work in place in w1's output buffer
+
+        // PyTorch: hidden = F.silu(hidden)
         hidden = silu(hidden);
-        hidden = hidden * m_w3(input);
-        return m_w2(hidden);
+
+        // PyTorch: gate = self.w3(input)
+        const Tensor &gate = m_w3(input);
+
+        // PyTorch: hidden = hidden * gate
+        hidden = hidden * gate;
+
+        // PyTorch: out = self.w2(hidden)
+        Tensor &out = m_w2(hidden);
+        return out;
     }
     Tensor &operator()(const Tensor &input) { return forward(input); }
 

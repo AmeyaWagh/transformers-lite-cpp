@@ -6,6 +6,8 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 
 ### Added
 
+- `[]` with `Slice`, to read or change part of a tensor: `x[{Slice(), Slice(2, 5)}] = y` is `x[:, 2:5] = y` in Python.
+- `unflatten` and `flatten` for tensors, as in PyTorch, except that they never copy. Also in Python.
 - Qwen3 models: `AutoModel`, and `Qwen3Tokenizer`, which `AutoTokenizer` returns. For other models too, `MultiheadAttention`, `TransformerBlock` and `TransformerConfig` have two new settings: the size of each head (`headDim`, `head_dim`), and an `RMSNorm` for queries and keys (`qkNorm`, `qk_norm`). The defaults are Llama's, as before. Also in Python.
 - Run Llama 2 and Llama 3 models from Hugging Face:
   - `hf/hf_loader.hpp` has `AutoModel::fromPretrained(dir)` and `AutoTokenizer::fromPretrained(dir)`, which load `safetensors` weights and `tokenizer.json`. Weights stored as `bfloat16` or `float16` stay that way.
@@ -30,6 +32,11 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 - `CPU` tensors are aligned to 64 bytes, and the AVX2 and AVX-512 `linear` kernels are faster. With AVX-512, a 128-token prompt with 1 thread takes about 20% less time.
 - `silu` uses several threads for more than 8192 elements.
 - The CPU kernels are now structs, `PlainKernels<T>`, `AVX2Kernels` and `AVX512Kernels`, and `Ops<CPU, T>` inherits the best one for the build. Include `core/ops.hpp` as before. The headers inside `core/ops/` were renamed, and `ops_dispatch.hpp` is gone.
+
+### Removed
+
+- `Linear::outFeatures()` and `Embedding::embeddingDim()`. The weights in `stateDict()` have these sizes in their shape.
+- The `Transformer` constructor that takes a state dict. Call `loadStateDict()` after creating the model, as for every other layer.
 
 ### Fixed
 

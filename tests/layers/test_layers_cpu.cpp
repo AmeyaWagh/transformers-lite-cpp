@@ -101,7 +101,7 @@ TEST(LinearTest, OutDimMatchesWeightRows) {
     auto w = zeros(Shape(5, DIM));
     Linear<CPU, float> layer(w.shape()[1], w.shape()[0]);
     layer.loadStateDict({{"weight", w}});
-    EXPECT_EQ(layer.outFeatures(), 5u);
+    EXPECT_EQ(layer(zeros(Shape(DIM))).shape(), Shape(5));
 }
 
 // ── FeedForward ───────────────────────────────────────────────────────────────
@@ -496,8 +496,9 @@ TYPED_TEST_SUITE(WeightTypeTest, HalfWeights);
 TYPED_TEST(WeightTypeTest, MatchesFloatModelWithTheSameWeights) {
     Transformer<CPU, float> source(kConfig);
     Transformer<CPU, float> rounded(kConfig);
-    Transformer<CPU, TypeParam> model(kConfig, source.stateDict()); // rounds
-    rounded.loadStateDict(model.stateDict());                       // exact
+    Transformer<CPU, TypeParam> model(kConfig);
+    model.loadStateDict(source.stateDict());  // rounds
+    rounded.loadStateDict(model.stateDict()); // exact
 
     const auto weights = source.stateDict();
     size_t changed = 0;

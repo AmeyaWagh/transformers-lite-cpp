@@ -84,6 +84,9 @@ VIEWS = [
     lambda x: x.transpose(0, 1).narrow(1, 0, 1).transpose(1, 2),
     lambda x: x.view(6, 5),
     lambda x: x.view(2, 15).transpose(0, 1),
+    lambda x: x.view(6, 5).transpose(0, 1).unflatten(-1, (2, 3)),
+    lambda x: x.flatten(1),
+    lambda x: x.transpose(0, 1).flatten(-1),
 ]
 
 

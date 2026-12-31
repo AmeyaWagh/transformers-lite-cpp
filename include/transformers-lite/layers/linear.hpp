@@ -50,6 +50,7 @@ class Linear : public Module<Device, DType> {
      * @return reference to the layer-owned output buffer (..., out_features)
      */
     Tensor &forward(const Tensor &input) {
+        // PyTorch: out = F.linear(input, self.weight)
         m_out = linear(input, m_weight);
         return m_out;
     }
@@ -60,9 +61,6 @@ class Linear : public Module<Device, DType> {
 
     /** @brief Input dimension (number of columns in the weight matrix). */
     [[nodiscard]] auto inFeatures() const -> size_t { return m_weight.shape()[1]; }
-
-    /** @brief Output dimension (number of rows in the weight matrix). */
-    [[nodiscard]] auto outFeatures() const -> size_t { return m_weight.shape()[0]; }
 
  private:
     Weight m_weight; // (out_features, in_features)

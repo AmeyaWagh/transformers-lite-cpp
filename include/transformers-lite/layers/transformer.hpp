@@ -53,17 +53,6 @@ class Transformer : public Module<Device, DType> {
         }
     }
 
-    /**
-     * @brief Construct a model and copy its weights from a state dict, see loadStateDict().
-     *
-     * @param config transformer hyperparameters
-     * @param stateDict flat map of weight name → tensor view, of any element type
-     */
-    template <ConvertsTo<WeightType<DType>> From = WeightType<DType>>
-    Transformer(const TransformerConfig &config, const transformers_lite::StateDict<From> &stateDict) : Transformer(config) {
-        this->loadStateDict(stateDict);
-    }
-
     /** @brief Views of all weights by name: "token_embedding_table.weight", "layers.N.*" (see TransformerBlock), "rms_final.weight" and "output.weight". Valid
      * while this layer exists. */
     [[nodiscard]] auto stateDict() const -> StateDict override {
@@ -131,11 +120,21 @@ class Transformer : public Module<Device, DType> {
      */
     Tensor &forward(const TensorView<int> &tokens, int pos, cache_type &caches) {
         checkInputs(tokens, caches);
-        Tensor *x = &m_token_embedding(tokens);
+
+        // PyTorch: x = self.token_embedding_table(tokens)
+        Tensor *x = &m_token_embedding(tokens); // a pointer, because it moves on to the output of each layer
+
+        // PyTorch: for layer, cache in zip(self.layers, caches): x = layer(x, cache, pos)
         for (size_t l = 0; l < m_layers.size(); ++l) {
             x = &m_layers[l](*x, caches[l], pos);
         }
-        return m_output(m_norm(*x));
+
+        // PyTorch: x = self.rms_final(x)
+        x = &m_norm(*x);
+
+        // PyTorch: logits = self.output(x)
+        Tensor &logits = m_output(*x);
+        return logits;
     }
 
     /** @brief Run the model on one token, using a cache owned by this model. Returns logits (vocab_size,). */

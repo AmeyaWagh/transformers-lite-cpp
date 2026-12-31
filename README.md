@@ -31,8 +31,10 @@ class LlamaMLP(nn.Module):
         self.down_proj = nn.Linear(hidden_dim, embed_dim, bias=False)
 
     def forward(self, x):
-        hidden = F.silu(self.gate_proj(x))
-        hidden = hidden * self.up_proj(x)
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        hidden = F.silu(gate)
+        hidden = hidden * up
         return self.down_proj(hidden)
 ```
 
@@ -52,8 +54,10 @@ class LlamaMLP : public Module<CPU, float> {
         : gate_proj(embedDim, hiddenDim), up_proj(embedDim, hiddenDim), down_proj(hiddenDim, embedDim) {}
 
     Tensor &forward(const Tensor &x) {
-        hidden = silu(gate_proj(x));
-        hidden = hidden * up_proj(x);
+        const Tensor &gate = gate_proj(x);
+        const Tensor &up = up_proj(x);
+        hidden = silu(gate);
+        hidden = hidden * up;
         return down_proj(hidden);
     }
     Tensor &operator()(const Tensor &x) { return forward(x); }
@@ -127,11 +131,20 @@ class LanguageModel : public Module<CPU, float> {
 
     // tokens: (seq,), pos: position of the first one. Returns the logits, (seq, vocab_size)
     Tensor &forward(const TensorView<int> &tokens, int pos) {
-        Tensor *x = &embed_tokens(tokens);
+        // PyTorch: x = self.embed_tokens(tokens)
+        Tensor *x = &embed_tokens(tokens); // a pointer, because it moves on to the output of each layer
+
+        // PyTorch: for layer, cache in zip(self.layers, caches): x = layer(x, cache, pos)
         for (size_t i = 0; i < layers.size(); ++i) {
             x = &layers[i](*x, caches[i], pos);
         }
-        return lm_head(norm(*x));
+
+        // PyTorch: x = self.norm(x)
+        x = &norm(*x);
+
+        // PyTorch: logits = self.lm_head(x)
+        Tensor &logits = lm_head(*x);
+        return logits;
     }
     Tensor &operator()(const TensorView<int> &tokens, int pos) { return forward(tokens, pos); }
 
@@ -249,6 +262,8 @@ Arguments have PyTorch's names and order where there is a counterpart: `embed_di
 | `F.rms_norm(input, (n,), weight, eps=1e-5)` | `rmsNorm(input, weight, 1e-5)` | `tl.rms_norm(input, weight, 1e-5)` |
 | `F.scaled_dot_product_attention(q, k, v, is_causal=True)` | `scaledDotProductAttention(q, k, v, scratch, true)` | `tl.scaled_dot_product_attention(q, k, v, is_causal=True)` |
 | `x.transpose(0, 1)`, `x.narrow(1, 0, 2)`, `x.view(2, 3)` | same, but `x.view(Shape(2, 3))` | same |
+| `x[:, 2:5]`, `x[1:]`, `x[:, 2:5] = y` | `x[{Slice(), Slice(2, 5)}]`, `x[{Slice(1)}]`, `x[{Slice(), Slice(2, 5)}] = y` | `x.narrow(1, 2, 3)` |
+| `x.unflatten(-1, (4, 8))`, `x.flatten(1)` | `x.unflatten(-1, {4, 8})`, `x.flatten(1)`, which never copies | same as in PyTorch, never copies |
 | `nn.Linear(in, out, bias=False)` | `Linear<CPU, float>(in, out)` | `tl.Linear(in, out)` |
 | `nn.RMSNorm(n, eps=1e-5)` | `RMSNorm<CPU, float>(n, 1e-5)` | `tl.RMSNorm(n, 1e-5)` |
 | `nn.Embedding(num, dim)` | `Embedding<CPU, float>(num, dim)` | `tl.Embedding(num, dim)` |
@@ -290,16 +305,29 @@ int main() {
 
 ### Views
 
-`slice`, `transpose` and `narrow` return views that share the tensor's memory:
+`slice`, `transpose`, `narrow`, `unflatten` and `flatten` return views that share the tensor's memory:
 
 ```cpp
 std::vector<float> values{1, 2, 3, 4, 5, 6};
 Tensor<CPU, float> m(Shape(2, 3), values);
 
-Tensor<CPU, float> t(m.transpose(0, 1));    // (3, 2), borrows m's memory
-Tensor<CPU, float> c(m.narrow(1, 1, 2));    // columns 1 and 2
+Tensor<CPU, float> t(m.transpose(0, 1));      // (3, 2), borrows m's memory
+Tensor<CPU, float> c(m.narrow(1, 1, 2));      // columns 1 and 2
+Tensor<CPU, float> u(m.unflatten(0, {1, 2})); // (1, 2, 3)
+Tensor<CPU, float> f(m.flatten());            // (6,)
 Tensor<CPU, float> sum;
-sum = c.contiguous() + c.contiguous();      // ops need contiguous tensors
+sum = c.contiguous() + c.contiguous();        // ops need contiguous tensors
+```
+
+`[]` with one `Slice` per dimension also returns a view, and assigning to it copies values into the tensor:
+
+```cpp
+std::vector<float> values{1, 2, 3, 4, 5, 6};
+Tensor<CPU, float> m(Shape(2, 3), values);
+Tensor<CPU, float> ones = fullTensor<CPU, float>(Shape(2, 1), 1.0f);
+
+Tensor<CPU, float> columns(m[{Slice(), Slice(1, 3)}]); // m[:, 1:3] in Python
+m[{Slice(), Slice(0, 1)}] = ones;                      // m[:, 0:1] = ones
 ```
 
 Ops throw `std::invalid_argument` when given a view that isn't contiguous. Tensors have at most 8 dimensions. There are two exceptions.
@@ -313,7 +341,7 @@ constexpr size_t seq = 5, heads = 2, headDim = 4;
 std::vector<float> values(seq * heads * headDim, 1.0f);
 Tensor<CPU, float> data(Shape(seq, heads * headDim), values);
 
-Tensor<CPU, float> x(data.view(Shape(seq, heads, headDim)).transpose(0, 1)); // (heads, seq, headDim)
+Tensor<CPU, float> x(data.unflatten(-1, {heads, headDim}).transpose(0, 1)); // (heads, seq, headDim)
 Tensor<CPU, float> scratch(Shape(heads, seq));
 Tensor<CPU, float> out;
 out = scaledDotProductAttention(x, x, x, scratch, /*isCausal=*/true);
@@ -485,8 +513,11 @@ class Adapter(nn.Module):
         self.up = nn.Linear(hidden_dim, embed_dim, bias=False)
 
     def forward(self, x):
-        hidden = F.leaky_relu(self.down(self.norm(x)), 0.1)
-        return x + self.up(hidden)
+        normed = self.norm(x)
+        hidden = self.down(normed)
+        hidden = F.leaky_relu(hidden, 0.1)
+        out = self.up(hidden)
+        return x + out
 ```
 
 Here, derive from `Module`, list the weights in `stateDict()` and write `forward`:
@@ -512,9 +543,11 @@ class Adapter : public Module<Device, T> {
     }
 
     Tensor &forward(const Tensor &x) {
-        Tensor &hidden = m_down(m_norm(x));
+        const Tensor &normed = m_norm(x);
+        Tensor &hidden = m_down(normed);
         hidden = leakyRelu(hidden, T(0.1));
-        m_out = x + m_up(hidden);
+        const Tensor &out = m_up(hidden);
+        m_out = x + out;
         return m_out;
     }
     Tensor &operator()(const Tensor &x) { return forward(x); } // so that adapter(x) works

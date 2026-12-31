@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -129,6 +130,17 @@ FloatTensor pyView(const FloatTensor &self, const py::args &dims) {
         shape.push_back(static_cast<size_t>(size));
     }
     return {self.view(Shape(shape))};
+}
+
+FloatTensor pyUnflatten(const FloatTensor &self, int dim, const std::vector<int> &sizes) {
+    require(std::ranges::all_of(sizes, [](int size) { return size > 0; }), "sizes must be positive");
+    checkedDim(self, dim);
+    return {self.unflatten(dim, Shape(std::vector<size_t>(sizes.begin(), sizes.end())))};
+}
+
+FloatTensor pyFlatten(const FloatTensor &self, int startDim, int endDim) {
+    require(checkedDim(self, startDim) <= checkedDim(self, endDim), "start_dim must not come after end_dim");
+    return {self.flatten(startDim, endDim)};
 }
 
 // ── Ops ───────────────────────────────────────────────────────────────────────
@@ -513,7 +525,7 @@ PYBIND11_MODULE(transformers_lite, m) {
     m.attr("has_avx512") = kCPUAccelerator == CPUAccelerator::AVX512;
     m.attr("has_neon") = kCPUAccelerator == CPUAccelerator::NEON;
 
-    py::class_<FloatTensor>(m, "Tensor", "A float32 CPU tensor. transpose, narrow and view return tensors that share memory.")
+    py::class_<FloatTensor>(m, "Tensor", "A float32 CPU tensor. transpose, narrow, view, flatten and unflatten return tensors that share memory.")
         .def(py::init(&tensorFromArray), py::arg("array"), "Copy a float32 NumPy array.")
         .def_property_readonly("shape", &shapeTuple)
         .def_property_readonly("ndim", [](const FloatTensor &self) { return self.shape().numDims(); })
@@ -522,6 +534,9 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def("narrow", &pyNarrow, py::arg("dim"), py::arg("start"), py::arg("length"), py::keep_alive<0, 1>(),
              "Return a view of entries start .. start + length - 1 of one dimension.")
         .def("view", &pyView, py::keep_alive<0, 1>(), "Return a view with another shape, e.g. view(2, 3). The tensor must be contiguous.")
+        .def("unflatten", &pyUnflatten, py::arg("dim"), py::arg("sizes"), py::keep_alive<0, 1>(), "Return a view with one dimension split into several.")
+        .def("flatten", &pyFlatten, py::arg("start_dim") = 0, py::arg("end_dim") = -1, py::keep_alive<0, 1>(),
+             "Return a view with several dimensions joined. Unlike PyTorch, never copies: they must be contiguous.")
         .def("is_contiguous", [](const FloatTensor &self) { return self.isContiguous(); })
         .def(
             "contiguous", [](const FloatTensor &self) { return self.contiguous(); }, "Return a packed copy. Unlike PyTorch, always copies.")

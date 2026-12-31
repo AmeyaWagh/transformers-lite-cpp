@@ -90,7 +90,8 @@ TEST_F(TransformerFixture, MatchesPythonReference) {
     std::fread(&n_cases, sizeof(int), 1, f);
     ASSERT_GT(n_cases, 0);
 
-    Transformer<CPU, float> model(config, weights);
+    Transformer<CPU, float> model(config);
+    model.loadStateDict(weights);
 
     for (int c = 0; c < n_cases; ++c) {
         int token = 0;
@@ -119,14 +120,17 @@ TEST_F(TransformerFixture, InterleavedSequencesMatchSeparateRuns) {
     // Expected: each sequence alone in its own model, using the built-in cache.
     std::vector<std::vector<float>> expectedA;
     std::vector<std::vector<float>> expectedB;
-    Transformer<CPU, float> modelA(config, weights);
-    Transformer<CPU, float> modelB(config, weights);
+    Transformer<CPU, float> modelA(config);
+    modelA.loadStateDict(weights);
+    Transformer<CPU, float> modelB(config);
+    modelB.loadStateDict(weights);
     for (int pos = 0; pos < 5; ++pos) {
         expectedA.push_back(toVector(modelA.forward(tokensA[pos], pos)));
         expectedB.push_back(toVector(modelB.forward(tokensB[pos], pos)));
     }
 
-    Transformer<CPU, float> model(config, weights);
+    Transformer<CPU, float> model(config);
+    model.loadStateDict(weights);
     auto cacheA = model.makeCache();
     auto cacheB = model.makeCache();
     for (int pos = 0; pos < 5; ++pos) {

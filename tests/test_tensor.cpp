@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -270,6 +271,76 @@ TEST(StridedViewTest, Narrow) {
     EXPECT_THROW((void)t.narrow(1, 4, 0), std::out_of_range);
     EXPECT_THROW((void)t.narrow(3, 0, 1), std::out_of_range);
     EXPECT_THROW((void)t.narrow(1, 1, SIZE_MAX), std::out_of_range);
+}
+
+TEST(StridedViewTest, Unflatten) {
+    auto t = makeCube(); // (2, 3, 4)
+    const auto v = t.unflatten(-1, {2, 2});
+    EXPECT_EQ(v.shape(), Shape(2, 3, 2, 2));
+    EXPECT_EQ(v(1, 2, 1, 0), t(1, 2, 2));
+    EXPECT_EQ(t.unflatten(0, {2, 1}).shape(), Shape(2, 1, 3, 4));
+
+    const auto strided = t.transpose(0, 2).unflatten(0, {2, 2}); // works without contiguous memory
+    EXPECT_EQ(strided.shape(), Shape(2, 2, 3, 2));
+    EXPECT_EQ(strided(1, 0, 2, 1), t(1, 2, 2));
+
+    EXPECT_THROW((void)t.unflatten(-1, {3, 2}), std::invalid_argument);
+    EXPECT_THROW((void)t.unflatten(3, {2, 2}), std::out_of_range);
+}
+
+TEST(StridedViewTest, Flatten) {
+    auto t = makeCube(); // (2, 3, 4)
+    EXPECT_EQ(t.flatten().shape(), Shape(24));
+    EXPECT_EQ(t.flatten(1).shape(), Shape(2, 12));
+    EXPECT_EQ(t.flatten(0, 1).shape(), Shape(6, 4));
+    EXPECT_EQ(t.flatten(-2)(1, 6), t(1, 1, 2));
+    EXPECT_EQ(t.unflatten(-1, {2, 2}).flatten(-2).shape(), t.shape());
+
+    // Only the joined dimensions need to follow each other in memory.
+    const auto columns = t.narrow(2, 0, 2);
+    EXPECT_EQ(columns.flatten(0, 1).shape(), Shape(6, 2));
+    EXPECT_EQ(columns.flatten(0, 1)(4, 1), t(1, 1, 1));
+    EXPECT_THROW((void)columns.flatten(1), std::invalid_argument);
+    EXPECT_THROW((void)t.transpose(0, 1).flatten(0, 1), std::invalid_argument);
+    EXPECT_THROW((void)t.flatten(2, 1), std::out_of_range);
+}
+
+TEST(StridedViewTest, Slices) {
+    auto t = makeCube();                      // (2, 3, 4)
+    const auto v = t[{Slice(), Slice(1, 3)}]; // t[:, 1:3]
+    EXPECT_EQ(v.shape(), Shape(2, 2, 4));
+    EXPECT_EQ(v(1, 0, 3), t(1, 1, 3));
+    EXPECT_EQ((t[{Slice(1), Slice(), Slice(0, 2)}].shape()), Shape(1, 3, 2)); // t[1:, :, :2]
+
+    EXPECT_THROW((void)(t[{Slice(), Slice(1, 4)}]), std::out_of_range);
+    EXPECT_THROW((void)(t[{Slice(2, 1)}]), std::out_of_range);
+    EXPECT_THROW((void)(t[{Slice(), Slice(), Slice(), Slice()}]), std::out_of_range);
+}
+
+TEST(StridedViewTest, AssigningToASliceCopies) {
+    auto t = makeCube(); // (2, 3, 4)
+    const auto before = t.contiguous();
+    std::vector<float> values(8);
+    std::iota(values.begin(), values.end(), 100.0f);
+    const Tensor<CPU, float> source(Shape(2, 1, 4), values);
+
+    t[{Slice(), Slice(1, 2)}] = source; // t[:, 1:2] = source
+    for (size_t i = 0; i < 2; ++i) {
+        for (size_t k = 0; k < 4; ++k) {
+            EXPECT_EQ(t(i, 1, k), source(i, 0, k));
+            EXPECT_EQ(t(i, 0, k), before(i, 0, k));
+            EXPECT_EQ(t(i, 2, k), before(i, 2, k));
+        }
+    }
+
+    t[{Slice(), Slice(0, 1)}] = t[{Slice(), Slice(1, 2)}]; // from another slice
+    EXPECT_EQ(t(1, 0, 3), source(1, 0, 3));
+
+    Tensor<CPU, float> columns(t.transpose(1, 2)); // (2, 4, 3), rows are not contiguous
+    columns[{Slice(), Slice(), Slice(2, 3)}] = source.transpose(1, 2);
+    EXPECT_EQ(t(1, 2, 3), source(1, 0, 3));
+
+    EXPECT_THROW((t[{Slice(), Slice(0, 2)}] = source), std::invalid_argument);
 }
 
 TEST(StridedViewTest, WritesReachTheOriginal) {

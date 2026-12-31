@@ -38,15 +38,11 @@ class RMSNorm : public Module<Device, DType> {
      * @return reference to the layer-owned output buffer, same shape as input
      */
     Tensor &forward(const Tensor &input) {
+        // PyTorch: out = F.rms_norm(input, self.weight.shape, self.weight, self.eps)
         m_out = rmsNorm(input, m_weight, m_eps);
         return m_out;
     }
     Tensor &operator()(const Tensor &input) { return forward(input); }
-
-    /** @brief The weight (normalized_shape,). */
-    [[nodiscard]] auto weight() const -> const Weight & { return m_weight; }
-
-    [[nodiscard]] auto eps() const -> float { return m_eps; }
 
     /** @brief Size of the last dimension. */
     [[nodiscard]] auto normalizedShape() const -> size_t { return m_weight.size(); }
