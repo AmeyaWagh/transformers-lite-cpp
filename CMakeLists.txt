@@ -25,6 +25,7 @@ if(NOT DEFINED ENABLE_AVX2 AND NOT DEFINED ENABLE_AVX512)
 endif()
 
 option(BUILD_TESTS "Build unit tests" OFF)
+option(BUILD_EXAMPLES "Build the programs in example/" OFF)
 option(BUILD_PYTHON "Build Python bindings (fetches pybind11)" OFF)
 option(ENABLE_ASAN "Enable AddressSanitizer" ON)
 option(ENABLE_CUDA "Enable CUDA compute backend" OFF)
@@ -91,6 +92,13 @@ transformers_lite_print_configuration()
 if(BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(BUILD_EXAMPLES)
+    if(ENABLE_ASAN)
+        message(WARNING "The examples run much slower with AddressSanitizer. Use -DENABLE_ASAN=OFF, unless you are looking for a bug.")
+    endif()
+    add_subdirectory(example)
 endif()
 
 # Optional: the library itself never depends on Python or pybind11.
