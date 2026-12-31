@@ -196,6 +196,7 @@ def run_pytorch(c, names, dump, threads):
     head_dim = c.embed_dim // c.num_heads
     row, rows, hidden = torch.randn(c.embed_dim), torch.randn(c.prompt, c.embed_dim), torch.randn(c.prompt, c.hidden_dim)
     weight, other, norm = torch.randn(c.hidden_dim, c.embed_dim), torch.randn(c.embed_dim, c.hidden_dim), torch.randn(c.embed_dim)
+    bias = torch.randn(c.hidden_dim)
     query = torch.randn(1, c.num_heads, c.prompt, head_dim)
     key, value = torch.randn(2, 1, c.num_kv_heads, c.prompt, head_dim)
     gqa = c.num_heads != c.num_kv_heads
@@ -210,7 +211,8 @@ def run_pytorch(c, names, dump, threads):
         raise SystemExit(f"The C++ and PyTorch models disagree: logits differ by up to {error}")
 
     dtype = getattr(torch, c.weights)
-    row, rows, hidden, weight, other, norm, query, key, value = (x.to(dtype) for x in (row, rows, hidden, weight, other, norm, query, key, value))
+    row, rows, hidden, weight, bias, other, norm = (x.to(dtype) for x in (row, rows, hidden, weight, bias, other, norm))
+    query, key, value = (x.to(dtype) for x in (query, key, value))
     feedforward, model = feedforward.to(dtype), model.to(dtype)
 
     calls = {
@@ -218,6 +220,7 @@ def run_pytorch(c, names, dump, threads):
         "silu": lambda: F.silu(hidden),
         "rms_norm": lambda: F.rms_norm(rows, (c.embed_dim,), norm, 1e-5),
         "linear, 1 row": lambda: F.linear(row, weight),
+        "linear, 1 row, bias": lambda: F.linear(row, weight, bias),
         "linear": lambda: F.linear(rows, weight),
         "matmul": lambda: torch.matmul(rows, other),
         "scaled_dot_product_attention": lambda: F.scaled_dot_product_attention(query, key, value, is_causal=True, enable_gqa=gqa),
@@ -253,6 +256,7 @@ def count_flops(c):
     causal_pairs = c.prompt * (c.prompt + 1) // 2
     return {
         "linear, 1 row": linear(1, c.embed_dim, c.hidden_dim),
+        "linear, 1 row, bias": linear(1, c.embed_dim, c.hidden_dim),
         "linear": linear(c.prompt, c.embed_dim, c.hidden_dim),
         "matmul": linear(c.prompt, c.embed_dim, c.hidden_dim),
         "scaled_dot_product_attention": attention(causal_pairs),

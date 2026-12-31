@@ -257,13 +257,14 @@ Arguments have PyTorch's names and order where there is a counterpart: `embed_di
 |---|---|---|
 | `a + b`, `a - b`, `a * b`, `a / b` | same, for equal shapes (no broadcasting) | same |
 | `torch.matmul(input, other)` | `matmul(input, other)`, `other` must be 2-D | `tl.matmul(input, other)` |
-| `F.linear(input, weight)` | `linear(input, weight)` | `tl.linear(input, weight)` |
+| `F.linear(input, weight, bias)` | `linear(input, weight, bias)`, `bias` is optional | `tl.linear(input, weight, bias)` |
 | `F.silu(input)` | `silu(input)` | `tl.silu(input)` |
 | `F.rms_norm(input, (n,), weight, eps=1e-5)` | `rmsNorm(input, weight, 1e-5)` | `tl.rms_norm(input, weight, 1e-5)` |
 | `F.scaled_dot_product_attention(q, k, v, is_causal=True)` | `scaledDotProductAttention(q, k, v, scratch, true)` | `tl.scaled_dot_product_attention(q, k, v, is_causal=True)` |
 | `x.transpose(0, 1)`, `x.narrow(1, 0, 2)`, `x.view(2, 3)` | same, but `x.view(Shape(2, 3))` | same |
 | `x[:, 2:5]`, `x[1:]`, `x[:, 2:5] = y` | `x[{Slice(), Slice(2, 5)}]`, `x[{Slice(1)}]`, `x[{Slice(), Slice(2, 5)}] = y` | `x.narrow(1, 2, 3)` |
 | `x.unflatten(-1, (4, 8))`, `x.flatten(1)` | `x.unflatten(-1, {4, 8})`, `x.flatten(1)`, which never copies | same as in PyTorch, never copies |
+| `nn.Linear(in, out)` | `Linear<CPU, float>(in, out, true)` | `tl.Linear(in, out, bias=True)` |
 | `nn.Linear(in, out, bias=False)` | `Linear<CPU, float>(in, out)` | `tl.Linear(in, out)` |
 | `nn.RMSNorm(n, eps=1e-5)` | `RMSNorm<CPU, float>(n, 1e-5)` | `tl.RMSNorm(n, 1e-5)` |
 | `nn.Embedding(num, dim)` | `Embedding<CPU, float>(num, dim)` | `tl.Embedding(num, dim)` |
@@ -277,7 +278,8 @@ The main differences:
 - `MultiheadAttention` can also normalize queries and keys (`qkNorm`) and have heads of any even size (`headDim`), as Qwen3 needs.
 - `MultiheadAttention` is always causal, applies rotary position embeddings (RoPE), and takes a `KVCache` and a position. Its weights are named `wq`, `wk`, `wv` and `wo`.
 - `TransformerBlock` is a Llama-style decoder block: RMSNorm, attention, RMSNorm, then a SwiGLU `FeedForward`, each half with a residual connection. There is no encoder or cross-attention.
-- There are no gradients, bias, dropout or attention masks.
+- `Linear` has no bias unless you ask for it, while PyTorch adds one by default. Attention, `FeedForward` and the included models have none.
+- There are no gradients, dropout or attention masks.
 
 ## Tensors
 

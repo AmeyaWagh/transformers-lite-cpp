@@ -104,6 +104,16 @@ TEST(LinearTest, OutDimMatchesWeightRows) {
     EXPECT_EQ(layer(zeros(Shape(DIM))).shape(), Shape(5));
 }
 
+TEST(LinearTest, AddsBiasToEachRow) {
+    std::vector<float> weight{1, 2, 3, 4};
+    std::vector<float> bias{10, 20};
+    std::vector<float> input{1, 0, 0, 1}; // two rows
+    Linear<CPU, float> layer(2, 2, /*bias=*/true);
+    layer.loadStateDict({{"weight", TensorView<float>(weight.data(), Shape(2, 2))}, {"bias", TensorView<float>(bias.data(), Shape(2))}});
+    const auto &out = layer(Tensor<CPU, float>(Shape(2, 2), input));
+    EXPECT_EQ(std::vector<float>(out.data(), out.data() + 4), (std::vector<float>{11, 23, 12, 24}));
+}
+
 // ── FeedForward ───────────────────────────────────────────────────────────────
 
 TEST(FeedForwardTest, ZeroInputGivesZeroOutput) {

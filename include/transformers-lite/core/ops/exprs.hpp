@@ -44,13 +44,18 @@ template <class Device, typename T, typename W>
 struct LinearExpr {
     TensorView<T> input;  // (..., in_features)
     TensorView<W> weight; // (out_features, in_features)
+    TensorView<W> bias;   // (out_features,), or without data if there is none
 
     [[nodiscard]] Shape outputShape() const { return input.shape().withLastDim(weight.shape()[0]); }
 
     void evalInto(TensorView<T> &out) const {
         const size_t out_features = weight.shape()[0];
         const size_t in_features = weight.shape()[1];
-        Ops<Device, T>::matmulByColumn(out.data(), input.data(), weight.data(), in_features, out_features, input.size() / in_features);
+        const size_t num_rows = input.size() / in_features;
+        Ops<Device, T>::matmulByColumn(out.data(), input.data(), weight.data(), in_features, out_features, num_rows);
+        if (bias.data() != nullptr) {
+            Ops<Device, T>::addBias(out.data(), bias.data(), out_features, num_rows);
+        }
     }
 };
 
@@ -179,7 +184,7 @@ template <class Device, typename T>
 }
 
 /**
- * @brief Linear transform, like torch.nn.functional.linear without bias. Same as matmul(input, weight.transpose(0, 1)).
+ * @brief Linear transform, like torch.nn.functional.linear. Same as matmul(input, weight.transpose(0, 1)).
  *
  * @param input (..., in_features), contiguous
  * @param weight (out_features, in_features), contiguous, as in torch.nn.Linear; may be stored in another type, such as bfloat16
@@ -193,7 +198,23 @@ template <class Device, typename T, ConvertsTo<T> W>
     }
     requireContiguous("linear", input);
     requireContiguous("linear", weight);
-    return {TensorView<T>{input}, TensorView<W>{weight}};
+    return {TensorView<T>{input}, TensorView<W>{weight}, TensorView<W>{}};
+}
+
+/**
+ * @brief Same, and adds bias to each row of the result.
+ *
+ * @param bias (out_features,), contiguous, stored in the same type as weight
+ */
+template <class Device, typename T, ConvertsTo<T> W>
+[[nodiscard]] auto linear(const Tensor<Device, T> &input, const Tensor<Device, W> &weight, const Tensor<Device, W> &bias) -> LinearExpr<Device, T, W> {
+    LinearExpr<Device, T, W> result = linear(input, weight);
+    if (bias.shape() != Shape(weight.shape()[0])) {
+        throw std::invalid_argument("linear: bias must be (out_features,)");
+    }
+    requireContiguous("linear", bias);
+    result.bias = TensorView<W>{bias};
+    return result;
 }
 
 /** @brief RMS normalization of each row of input (..., n), scaled by weight (n,). */

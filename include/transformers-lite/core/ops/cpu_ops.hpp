@@ -44,6 +44,17 @@ struct Ops<CPU, T> : CPUKernels<T> {
         }
     }
 
+    /** @brief Add bias (cols,) to each row of out. Its values are converted to T if it is stored in another type, such as bfloat16. */
+    template <ConvertsTo<T> W>
+    static void addBias(T *out, const W *bias, size_t cols, size_t numRows) {
+        for (size_t r = 0; r < numRows; r++) {
+            T *out_row = out + (r * cols);
+            for (size_t i = 0; i < cols; i++) {
+                out_row[i] += static_cast<T>(bias[i]);
+            }
+        }
+    }
+
     /** @brief RMS normalization of one row. */
     static void rmsNorm(T *out, const T *src, const T *weight, size_t len, T eps) {
         const T mean_square = (Kernels::dot(src, src, len) / static_cast<T>(len)) + eps;
