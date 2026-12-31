@@ -1,6 +1,6 @@
 # Examples
 
-## llama_chat
+## llm_chat
 
 Chat with a Llama 2, Llama 3 or Qwen3 model on your own computer.
 
@@ -29,14 +29,14 @@ Chat with a Llama 2, Llama 3 or Qwen3 model on your own computer.
 3. **Chat:**
 
    ```bash
-   ./build-release/example/llama_chat ./Llama-3.2-1B-Instruct
+   ./build-release/example/llm_chat ./Llama-3.2-1B-Instruct
    ```
 
-   Press Ctrl+D to quit. Two other things to try, and `llama_chat` without arguments lists all options:
+   Press Ctrl+D to quit. Two other things to try, and `llm_chat` without arguments lists all options:
 
    ```bash
-   ./build-release/example/llama_chat ./Llama-3.2-1B-Instruct --system "You are a pirate."
-   ./build-release/example/llama_chat ./Llama-3.2-1B-Instruct --prompt "What is a tensor?" --temperature 0
+   ./build-release/example/llm_chat ./Llama-3.2-1B-Instruct --system "You are a pirate."
+   ./build-release/example/llm_chat ./Llama-3.2-1B-Instruct --prompt "What is a tensor?" --temperature 0
    ```
 
 ### What works

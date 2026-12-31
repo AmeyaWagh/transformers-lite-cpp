@@ -193,7 +193,7 @@ Or chat with it, using the program in [`example/`](example/README.md):
 ```bash
 cmake -S . -B build-release -DBUILD_EXAMPLES=ON -DENABLE_ASAN=OFF
 cmake --build build-release
-./build-release/example/llama_chat ./Llama-3.2-1B-Instruct
+./build-release/example/llm_chat ./Llama-3.2-1B-Instruct
 ```
 
 - The weights keep the type they are stored in, `bfloat16`, `float16` or `float`. Other models, and quantized ones, give an error.
@@ -218,7 +218,7 @@ To run it, download the weights of Qwen3 0.6B (1.5 GB, no account needed) and ch
 
 ```bash
 hf download Qwen/Qwen3-0.6B --include "*.json" --include "*.safetensors" --local-dir ./Qwen3-0.6B
-./build-release/example/llama_chat ./Qwen3-0.6B
+./build-release/example/llm_chat ./Qwen3-0.6B
 ```
 
 In your own code, pass `"./Qwen3-0.6B"` to `AutoModel` and `AutoTokenizer`. The chat format turns off thinking.

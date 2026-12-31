@@ -11,7 +11,7 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
   - `hf/hf_loader.hpp` has `AutoModel::fromPretrained(dir)` and `AutoTokenizer::fromPretrained(dir)`, which load `safetensors` weights and `tokenizer.json`. Weights stored as `bfloat16` or `float16` stay that way.
   - `Sampler`, with temperature, top-k, top-p and repetition penalty, and `generate()`.
   - `Checkpoint`, to load `safetensors` files into your own layers.
-- `example/llama_chat.cpp`, a program to chat with these models. Build it with `-DBUILD_EXAMPLES=ON`.
+- `example/llm_chat.cpp`, a program to chat with these models. Build it with `-DBUILD_EXAMPLES=ON`.
 - RoPE settings, for Llama 3 models: `RopeConfig` with the base `theta` and Llama 3.1's frequency scaling, `RopeScaling`. Set them in `TransformerConfig::rope`, or pass them to `MultiheadAttention`, `TransformerBlock` or `ropeFrequencies()`. The defaults are Llama 2's, as before.
 - The epsilon of `RMSNorm` and `rmsNorm`, and `TransformerConfig::norm_eps`. The default is 1e-5, as before.
 - `SkipRandomInit`, to create a model without drawing random weights that are overwritten right after. This saves 10 to 25 seconds for a model with 7 billion weights.
