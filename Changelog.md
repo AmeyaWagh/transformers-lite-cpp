@@ -6,6 +6,7 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 
 ### Added
 
+- `unflatten` and `flatten` for tensors, as in PyTorch, except that they never copy. Also in Python.
 - Qwen3 models: `AutoModel`, and `Qwen3Tokenizer`, which `AutoTokenizer` returns. For other models too, `MultiheadAttention`, `TransformerBlock` and `TransformerConfig` have two new settings: the size of each head (`headDim`, `head_dim`), and an `RMSNorm` for queries and keys (`qkNorm`, `qk_norm`). The defaults are Llama's, as before. Also in Python.
 - Run Llama 2 and Llama 3 models from Hugging Face:
   - `hf/hf_loader.hpp` has `AutoModel::fromPretrained(dir)` and `AutoTokenizer::fromPretrained(dir)`, which load `safetensors` weights and `tokenizer.json`. Weights stored as `bfloat16` or `float16` stay that way.

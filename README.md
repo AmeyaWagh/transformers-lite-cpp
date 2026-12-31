@@ -262,6 +262,7 @@ Arguments have PyTorch's names and order where there is a counterpart: `embed_di
 | `F.rms_norm(input, (n,), weight, eps=1e-5)` | `rmsNorm(input, weight, 1e-5)` | `tl.rms_norm(input, weight, 1e-5)` |
 | `F.scaled_dot_product_attention(q, k, v, is_causal=True)` | `scaledDotProductAttention(q, k, v, scratch, true)` | `tl.scaled_dot_product_attention(q, k, v, is_causal=True)` |
 | `x.transpose(0, 1)`, `x.narrow(1, 0, 2)`, `x.view(2, 3)` | same, but `x.view(Shape(2, 3))` | same |
+| `x.unflatten(-1, (4, 8))`, `x.flatten(1)` | `x.unflatten(-1, {4, 8})`, `x.flatten(1)`, which never copies | same as in PyTorch, never copies |
 | `nn.Linear(in, out, bias=False)` | `Linear<CPU, float>(in, out)` | `tl.Linear(in, out)` |
 | `nn.RMSNorm(n, eps=1e-5)` | `RMSNorm<CPU, float>(n, 1e-5)` | `tl.RMSNorm(n, 1e-5)` |
 | `nn.Embedding(num, dim)` | `Embedding<CPU, float>(num, dim)` | `tl.Embedding(num, dim)` |
@@ -303,16 +304,18 @@ int main() {
 
 ### Views
 
-`slice`, `transpose` and `narrow` return views that share the tensor's memory:
+`slice`, `transpose`, `narrow`, `unflatten` and `flatten` return views that share the tensor's memory:
 
 ```cpp
 std::vector<float> values{1, 2, 3, 4, 5, 6};
 Tensor<CPU, float> m(Shape(2, 3), values);
 
-Tensor<CPU, float> t(m.transpose(0, 1));    // (3, 2), borrows m's memory
-Tensor<CPU, float> c(m.narrow(1, 1, 2));    // columns 1 and 2
+Tensor<CPU, float> t(m.transpose(0, 1));      // (3, 2), borrows m's memory
+Tensor<CPU, float> c(m.narrow(1, 1, 2));      // columns 1 and 2
+Tensor<CPU, float> u(m.unflatten(0, {1, 2})); // (1, 2, 3)
+Tensor<CPU, float> f(m.flatten());            // (6,)
 Tensor<CPU, float> sum;
-sum = c.contiguous() + c.contiguous();      // ops need contiguous tensors
+sum = c.contiguous() + c.contiguous();        // ops need contiguous tensors
 ```
 
 Ops throw `std::invalid_argument` when given a view that isn't contiguous. Tensors have at most 8 dimensions. There are two exceptions.
@@ -326,7 +329,7 @@ constexpr size_t seq = 5, heads = 2, headDim = 4;
 std::vector<float> values(seq * heads * headDim, 1.0f);
 Tensor<CPU, float> data(Shape(seq, heads * headDim), values);
 
-Tensor<CPU, float> x(data.view(Shape(seq, heads, headDim)).transpose(0, 1)); // (heads, seq, headDim)
+Tensor<CPU, float> x(data.unflatten(-1, {heads, headDim}).transpose(0, 1)); // (heads, seq, headDim)
 Tensor<CPU, float> scratch(Shape(heads, seq));
 Tensor<CPU, float> out;
 out = scaledDotProductAttention(x, x, x, scratch, /*isCausal=*/true);

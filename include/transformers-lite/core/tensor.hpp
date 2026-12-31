@@ -208,6 +208,74 @@ class Shape {
     }
 
     /**
+     * @brief Split one dimension into several, e.g. (2, 12) into (2, 3, 4) with unflatten(-1, {3, 4}).
+     *
+     * @param dim dimension to split; negative ones count from the end
+     * @param sizes the new dimensions
+     * @throws std::out_of_range if the dimension does not exist
+     * @throws std::invalid_argument if the product of sizes is not the size of the dimension
+     */
+    [[nodiscard]] auto unflatten(int dim, const Shape &sizes) const -> Shape {
+        const size_t split = resolveDim(dim);
+        if (sizes.isScalar() || sizes.size() != m_shape[split]) {
+            throw std::invalid_argument("unflatten: the new sizes must multiply to " + std::to_string(m_shape[split]));
+        }
+        if (m_num_dims - 1 + sizes.m_num_dims > kMaxDims) {
+            throw std::invalid_argument("Shape: at most " + std::to_string(kMaxDims) + " dimensions are supported");
+        }
+        Shape result;
+        const auto add = [&result](size_t size, size_t stride) {
+            result.m_shape[result.m_num_dims] = size;
+            result.m_stride[result.m_num_dims++] = stride;
+        };
+        for (size_t i = 0; i < m_num_dims; ++i) {
+            if (i != split) {
+                add(m_shape[i], m_stride[i]);
+                continue;
+            }
+            for (size_t j = 0; j < sizes.m_num_dims; ++j) {
+                add(sizes.m_shape[j], sizes.m_stride[j] * m_stride[split]);
+            }
+        }
+        result.updateContiguous();
+        return result;
+    }
+
+    /**
+     * @brief Join the dimensions startDim to endDim, e.g. (2, 3, 4) into (2, 12) with flatten(1).
+     *
+     * @param startDim first dimension to join; negative ones count from the end
+     * @param endDim last dimension to join
+     * @throws std::out_of_range if a dimension does not exist, or startDim comes after endDim
+     * @throws std::invalid_argument if the elements to join do not follow each other in memory, e.g. after transpose()
+     */
+    [[nodiscard]] auto flatten(int startDim = 0, int endDim = -1) const -> Shape {
+        const size_t start = resolveDim(startDim);
+        const size_t end = resolveDim(endDim);
+        if (start > end) {
+            throw std::out_of_range("flatten: startDim must not come after endDim");
+        }
+        size_t joined = m_shape[end];
+        size_t stride = m_stride[end];
+        for (size_t i = end; i-- > start;) {
+            if (joined == 1) {
+                stride = m_stride[i]; // the stride of a dimension of size 1 is never used
+            } else if (m_shape[i] != 1 && m_stride[i] != joined * stride && size() != 0) {
+                throw std::invalid_argument("flatten: these dimensions are not contiguous, make a packed copy with contiguous() first");
+            }
+            joined *= m_shape[i];
+        }
+        Shape result(*this);
+        result.m_shape[start] = joined;
+        result.m_stride[start] = stride;
+        std::copy(m_shape.begin() + end + 1, m_shape.begin() + m_num_dims, result.m_shape.begin() + start + 1);
+        std::copy(m_stride.begin() + end + 1, m_stride.begin() + m_num_dims, result.m_stride.begin() + start + 1);
+        result.m_num_dims = m_num_dims - (end - start);
+        result.updateContiguous();
+        return result;
+    }
+
+    /**
      * @brief The same dimensions except for the last one, with contiguous row-major strides.
      *
      * @throws std::out_of_range for a scalar shape
@@ -320,6 +388,15 @@ class Shape {
         if (expected == 0) {
             m_contiguous = true; // no elements
         }
+    }
+
+    /** @brief Turn a dimension that may be negative, counting from the end, into an index. */
+    [[nodiscard]] auto resolveDim(int dim) const -> size_t {
+        const auto rank = static_cast<int>(m_num_dims);
+        if (dim < -rank || dim >= rank) {
+            throw std::out_of_range("Shape: dimension " + std::to_string(dim) + " is out of range for " + std::to_string(rank) + " dimensions");
+        }
+        return static_cast<size_t>(dim < 0 ? dim + rank : dim);
     }
 
     void requireDim(size_t dim) const {
@@ -499,6 +576,22 @@ class TensorView {
                                     ") does not fit in a dimension of size " + std::to_string(available));
         }
         return {const_cast<pointer>(data()) + (start * m_shape.stride(dim)), m_shape.narrow(dim, length)};
+    }
+
+    /**
+     * @brief Return a view with one dimension split into several, e.g. (seq, 32) as (seq, 4, 8) with unflatten(-1, {4, 8}).
+     *
+     * See Shape::unflatten. Works for any view, also if it is not contiguous.
+     */
+    [[nodiscard]] auto unflatten(int dim, const Shape &sizes) const -> TensorView<T> { return {const_cast<pointer>(data()), m_shape.unflatten(dim, sizes)}; }
+
+    /**
+     * @brief Return a view with the dimensions startDim to endDim joined, e.g. (seq, 4, 8) as (seq, 32) with flatten(1).
+     *
+     * See Shape::flatten. Unlike PyTorch, this never copies, and throws if it would have to.
+     */
+    [[nodiscard]] auto flatten(int startDim = 0, int endDim = -1) const -> TensorView<T> {
+        return {const_cast<pointer>(data()), m_shape.flatten(startDim, endDim)};
     }
 
     /** @brief Get the shape of this tensor view. */

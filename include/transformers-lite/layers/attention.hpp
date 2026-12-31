@@ -53,7 +53,7 @@ class MultiheadAttention : public Module<Device, DType> {
                        float normEps = 1e-5F)
         : m_num_heads(numHeads), m_num_kv_heads(numKvHeads), m_head_dim(checkedHeadDim(embedDim, numHeads, numKvHeads, headDim)),
           m_wq(embedDim, numHeads * m_head_dim), m_wk(embedDim, numKvHeads * m_head_dim), m_wv(embedDim, numKvHeads * m_head_dim),
-          m_wo(numHeads * m_head_dim, embedDim), m_att(Shape(numHeads, 0)), m_out(Shape(numHeads * m_head_dim)),
+          m_wo(numHeads * m_head_dim, embedDim), m_att(Shape(numHeads, 0)), m_out(Shape(1, 1, numHeads, m_head_dim)),
           m_frequencies(ropeFrequencies<Device, ComputeType<DType>>(m_head_dim, rope)) {
         if (qkNorm) {
             m_q_norm.emplace(m_head_dim, normEps);
@@ -96,10 +96,14 @@ class MultiheadAttention : public Module<Device, DType> {
      */
     Tensor &forward(const Tensor &query, const Tensor &key, const Tensor &value, KVCache &cache, int pos) {
         checkInputs(query, key, value, cache, pos);
+        if (query.shape().numDims() != 3) {
+            return forwardAsBatch(query, key, value, cache, pos);
+        }
         resizeBuffers(query.shape(), cache);
 
+        // From here on, query, key and value are (batch, seq, embed_dim).
         const auto past = static_cast<size_t>(pos);
-        const size_t length = past + seqLen(query.shape()); // positions in the cache, including the new ones
+        const size_t length = past + query.shape()[1]; // positions in the cache, including the new ones
 
         // PyTorch: q = self.wq(query)
         Tensor &q = m_wq(query);
@@ -112,10 +116,10 @@ class MultiheadAttention : public Module<Device, DType> {
 
         if (m_q_norm) {
             // PyTorch: q = self.q_norm(q.unflatten(-1, (num_heads, head_dim))).flatten(-2)
-            normalizeHeads(q, *m_q_norm);
+            normalizeHeads(q, m_num_heads, *m_q_norm);
 
             // PyTorch: k = self.k_norm(k.unflatten(-1, (num_kv_heads, head_dim))).flatten(-2)
-            normalizeHeads(k, *m_k_norm);
+            normalizeHeads(k, m_num_kv_heads, *m_k_norm);
         }
 
         // PyTorch has no function for this. In Meta's Llama code: q, k = apply_rotary_emb(q, k, freqs_cis)
@@ -128,25 +132,25 @@ class MultiheadAttention : public Module<Device, DType> {
         copyToCache(v, cache.values, pos);
 
         // PyTorch: queries = q.unflatten(-1, (num_heads, head_dim)).transpose(1, 2)
-        const Tensor queries(splitHeads(q, m_num_heads));
+        const Tensor queries(q.unflatten(-1, {m_num_heads, m_head_dim}).transpose(1, 2));
 
-        // PyTorch: keys = cache.keys.unflatten(-1, (num_kv_heads, head_dim)).transpose(1, 2)[:, :, :length]
-        const View all_keys = splitHeads(cache.keys, m_num_kv_heads);
-        const Tensor keys(all_keys.narrow(2, 0, length));
+        // PyTorch: keys = cache.keys[:, :length].unflatten(-1, (num_kv_heads, head_dim)).transpose(1, 2)
+        const Tensor keys(cache.keys.narrow(1, 0, length).unflatten(-1, {m_num_kv_heads, m_head_dim}).transpose(1, 2));
 
-        // PyTorch: values = cache.values.unflatten(-1, (num_kv_heads, head_dim)).transpose(1, 2)[:, :, :length]
-        const View all_values = splitHeads(cache.values, m_num_kv_heads);
-        const Tensor values(all_values.narrow(2, 0, length));
+        // PyTorch: values = cache.values[:, :length].unflatten(-1, (num_kv_heads, head_dim)).transpose(1, 2)
+        const Tensor values(cache.values.narrow(1, 0, length).unflatten(-1, {m_num_kv_heads, m_head_dim}).transpose(1, 2));
 
         // PyTorch: keys = keys.repeat_interleave(num_heads // num_kv_heads, dim=1), and the same for values
         //          mask = torch.ones(seq, length, dtype=torch.bool).tril(past)
         //          heads = F.scaled_dot_product_attention(queries, keys, values, attn_mask=mask)
-        //          out = heads.transpose(1, 2).flatten(2)
-        View heads = splitHeads(m_out, m_num_heads); // the heads are written through this view, which joins them in m_out
+        View heads = m_out.transpose(1, 2); // the result is written through this view, so m_out is already transposed back
         scaledDotProductAttention(queries, keys, values, m_att, /*isCausal=*/true, past).evalInto(heads);
 
+        // PyTorch: out = heads.transpose(1, 2).flatten(2)
+        const Tensor out(m_out.flatten(2));
+
         // PyTorch: result = self.wo(out)
-        Tensor &result = m_wo(m_out);
+        Tensor &result = m_wo(out);
         return result;
     }
     Tensor &operator()(const Tensor &query, const Tensor &key, const Tensor &value, KVCache &cache, int pos) { return forward(query, key, value, cache, pos); }
@@ -162,34 +166,35 @@ class MultiheadAttention : public Module<Device, DType> {
     static auto batchSize(const Shape &shape) -> size_t { return shape.numDims() == 3 ? shape[0] : 1; }
     static auto seqLen(const Shape &shape) -> size_t { return shape.numDims() == 1 ? 1 : shape[shape.numDims() - 2]; }
 
-    /** @brief See (batch, seq, heads * head_dim) as (batch, heads, seq, head_dim), without copying. */
-    [[nodiscard]] auto splitHeads(const Tensor &x, size_t heads) const -> View {
-        return x.view(Shape(batchSize(x.shape()), seqLen(x.shape()), heads, m_head_dim)).transpose(1, 2);
+    /** @brief Add the missing batch and sequence dimensions, and remove them from the result. */
+    Tensor &forwardAsBatch(const Tensor &query, const Tensor &key, const Tensor &value, KVCache &cache, int pos) {
+        const Shape batch(1, seqLen(query.shape()), embedDim());
+        Tensor &result = forward(query.view(batch), key.view(batch), value.view(batch), cache, pos);
+        result.setShape(query.shape().packed());
+        return result;
     }
 
-    /** @brief Normalize each head of x, in place. */
-    void normalizeHeads(Tensor &x, const RMSNorm &norm) const {
-        Tensor heads(x.view(Shape(x.size() / m_head_dim, m_head_dim))); // the same memory, with one head per row
+    /** @brief Normalize each head of x (batch, seq, numHeads * head_dim), in place. */
+    void normalizeHeads(Tensor &x, size_t numHeads, const RMSNorm &norm) const {
+        Tensor heads(x.unflatten(-1, {numHeads, m_head_dim})); // the same memory as x
         heads = rmsNorm(heads, norm.weight(), norm.eps());
     }
 
-    /** @brief Copy the new keys or values into the cache, from position pos on. */
-    void copyToCache(const Tensor &x, Tensor &cached, int pos) const {
-        const size_t batch_size = batchSize(x.shape());
-        const View sequences = x.view(Shape(batch_size, seqLen(x.shape()), kvDim()));
-        for (size_t b = 0; b < batch_size; ++b) {
-            const View rows = sequences.slice(b);
+    /** @brief Copy the new keys or values (batch, seq, kv_dim) into the cache, from position pos on. */
+    static void copyToCache(const Tensor &x, Tensor &cached, int pos) {
+        for (size_t b = 0; b < x.shape()[0]; ++b) {
+            const View rows = x.slice(b);
             Device::copy(rows.data(), cached.slice(b, pos).data(), rows.size());
         }
     }
 
     /** @brief Make the working buffers fit this call. Only allocates if they grow. */
     void resizeBuffers(const Shape &queryShape, const KVCache &cache) {
-        const size_t heads = batchSize(queryShape) * m_num_heads;
+        const size_t heads = queryShape[0] * m_num_heads;
         if (m_att.shape()[0] < heads || m_att.shape()[1] < cache.seqLen()) {
             m_att.reShape(Shape(std::max(m_att.shape()[0], heads), std::max(m_att.shape()[1], cache.seqLen())));
         }
-        const Shape out_shape = queryShape.withLastDim(m_num_heads * m_head_dim);
+        const Shape out_shape(queryShape[0], queryShape[1], m_num_heads, m_head_dim);
         if (m_out.shape() != out_shape) {
             m_out.reShape(out_shape);
         }
@@ -239,7 +244,7 @@ class MultiheadAttention : public Module<Device, DType> {
     std::optional<RMSNorm> m_q_norm; // (head_dim,), only with qkNorm
     std::optional<RMSNorm> m_k_norm;
     Tensor m_att;         // (batch * num_heads, seq_len) of the largest call so far, scratch
-    Tensor m_out;         // (..., num_heads * head_dim) for the last query, concatenated heads
+    Tensor m_out;         // (batch, seq, num_heads, head_dim) for the last query, the result of each head
     Tensor m_frequencies; // of the position embedding, (head_dim / 2,)
 };
 

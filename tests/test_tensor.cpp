@@ -272,6 +272,38 @@ TEST(StridedViewTest, Narrow) {
     EXPECT_THROW((void)t.narrow(1, 1, SIZE_MAX), std::out_of_range);
 }
 
+TEST(StridedViewTest, Unflatten) {
+    auto t = makeCube(); // (2, 3, 4)
+    const auto v = t.unflatten(-1, {2, 2});
+    EXPECT_EQ(v.shape(), Shape(2, 3, 2, 2));
+    EXPECT_EQ(v(1, 2, 1, 0), t(1, 2, 2));
+    EXPECT_EQ(t.unflatten(0, {2, 1}).shape(), Shape(2, 1, 3, 4));
+
+    const auto strided = t.transpose(0, 2).unflatten(0, {2, 2}); // works without contiguous memory
+    EXPECT_EQ(strided.shape(), Shape(2, 2, 3, 2));
+    EXPECT_EQ(strided(1, 0, 2, 1), t(1, 2, 2));
+
+    EXPECT_THROW((void)t.unflatten(-1, {3, 2}), std::invalid_argument);
+    EXPECT_THROW((void)t.unflatten(3, {2, 2}), std::out_of_range);
+}
+
+TEST(StridedViewTest, Flatten) {
+    auto t = makeCube(); // (2, 3, 4)
+    EXPECT_EQ(t.flatten().shape(), Shape(24));
+    EXPECT_EQ(t.flatten(1).shape(), Shape(2, 12));
+    EXPECT_EQ(t.flatten(0, 1).shape(), Shape(6, 4));
+    EXPECT_EQ(t.flatten(-2)(1, 6), t(1, 1, 2));
+    EXPECT_EQ(t.unflatten(-1, {2, 2}).flatten(-2).shape(), t.shape());
+
+    // Only the joined dimensions need to follow each other in memory.
+    const auto columns = t.narrow(2, 0, 2);
+    EXPECT_EQ(columns.flatten(0, 1).shape(), Shape(6, 2));
+    EXPECT_EQ(columns.flatten(0, 1)(4, 1), t(1, 1, 1));
+    EXPECT_THROW((void)columns.flatten(1), std::invalid_argument);
+    EXPECT_THROW((void)t.transpose(0, 1).flatten(0, 1), std::invalid_argument);
+    EXPECT_THROW((void)t.flatten(2, 1), std::out_of_range);
+}
+
 TEST(StridedViewTest, WritesReachTheOriginal) {
     auto t = makeCube();
     auto v = t.transpose(0, 1).narrow(0, 2, 1);
