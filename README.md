@@ -6,15 +6,31 @@
 
 transformers-lite is a header-only C++20 library with PyTorch-like layers. It is made for researchers and tinkerers who want to implement a model themselves and learn how it works.
 
-This is not another LLM inference engine. An engine runs models for you; this library helps you write one:
+> [!IMPORTANT]
+> **This is not yet another LLM inference engine.** An engine runs models for you, as fast as possible. This library helps you write a model yourself, and understand every step of it. If you just want to chat with a model, [other projects](#something-else-may-suit-you-better) do that better.
+
+With transformers-lite, you:
 
 1. **Write** the model as a class made of layers, much like in PyTorch.
 2. **Load** its pre-trained weights from Hugging Face, by name.
 3. **Check** it against the original, layer by layer.
 
-Everything is ordinary C++ that you can read, change and step through in a debugger. There is nothing to install or link: the library needs only the C++ standard library, so your model fits into any C++ project.
+**Contents:** [Features](#features) · [Write a model](#write-a-model) · [Run Llama and Qwen3](#run-llama-and-qwen3) · [Add it to your project](#add-it-to-your-project) · [Coming from PyTorch](#coming-from-pytorch) · [Tensors](#tensors) · [Layers and models](#layers-and-models) · [Your own ops and layers](#your-own-ops-and-layers) · [Building and speed](#building-and-speed) · [Contributing](#contributing) · [Development](#development)
 
-**Contents:** [Write a model](#write-a-model) · [Run Llama and Qwen3](#run-llama-and-qwen3) · [Add it to your project](#add-it-to-your-project) · [Coming from PyTorch](#coming-from-pytorch) · [Tensors](#tensors) · [Layers and models](#layers-and-models) · [Your own ops and layers](#your-own-ops-and-layers) · [Building and speed](#building-and-speed) · [Development](#development)
+## Features
+
+- **Header-only.** Add the include path and you're done: there is nothing to build, install or link. You can also open any layer or op, change it, and step through it in a debugger.
+- **No dependencies.** It needs only the C++20 standard library, so your model fits into any C++ project. OpenMP is optional, for using several threads.
+- **Reads like PyTorch.** Layers and arguments have PyTorch's names where possible, and the model code shows the PyTorch equivalent above each step. So you can compare it with the original line by line.
+- **Loads Hugging Face models.** `Checkpoint` copies `safetensors` weights into your own layers by name. A missing weight or a wrong shape is an error, because a model with a mistake in it often still runs. [Llama 2, Llama 3 and Qwen3](#run-llama-and-qwen3) are included, with their tokenizers.
+- **Expressions.** `silu(x)` only describes a calculation. It runs when you assign it, `y = silu(x)`, and writes straight into `y`, without a temporary tensor. That is also why `x = silu(x)` works in place. [Your own ops](#an-op) work in the same way. Write one op per assignment: they can't be nested, as in `y = silu(a + b)`.
+- **Views.** `x[{Slice(), Slice(2, 5)}]`, `transpose`, `unflatten` and others share the tensor's memory instead of copying it. Attention uses this to split its heads and to read the key/value cache.
+- **Reuses memory.** Each layer keeps its output buffer. Once a model has processed its first prompt, generating tokens allocates no memory.
+- **Kernels chosen at compile time.** There are [kernels for AVX2, AVX-512 and NEON](#avx2-avx-512-and-neon), and plain C++ for everything else. CMake picks the best ones for your computer, so nothing has to be decided while the model runs.
+- **Small weights.** Weights can stay in [`bfloat16` or `float16`](#storing-weights-as-bfloat16-or-float16), which takes half the memory of `float`. Calculations still use `float`.
+- **Python bindings.** They are [optional](#python-bindings), and let you compare your layers with PyTorch in a few lines.
+
+**Is a layer or model missing?** [Contribute it](#contributing)!
 
 ## Write a model
 
@@ -236,7 +252,9 @@ hf download Qwen/Qwen3-0.6B --include "*.json" --include "*.safetensors" --local
 
 In your own code, pass `"./Qwen3-0.6B"` to `AutoModel` and `AutoTokenizer`. The chat format turns off thinking.
 
-**Something else may suit you better:** to just chat with a model, use [Ollama](https://ollama.com). For GPUs, 4-bit weights or large language models, use [llama.cpp](https://github.com/ggml-org/llama.cpp). To run a model in C++ without reading or changing it, export it to [ONNX Runtime](https://onnxruntime.ai).
+### Something else may suit you better
+
+To just chat with a model, use [Ollama](https://ollama.com). For GPUs, 4-bit weights or large language models, use [llama.cpp](https://github.com/ggml-org/llama.cpp). To run a model in C++ without reading or changing it, export it to [ONNX Runtime](https://onnxruntime.ai).
 
 ## Add it to your project
 
@@ -634,6 +652,24 @@ This compares the latency of the C++ ops, `FeedForward` and a whole `Transformer
 The MFU columns (model FLOPs utilization) show the share of the CPU's peak FLOP/s, measured on the same threads, that goes into the matrix products the model needs. They are the same FLOP counts and peak for both libraries. A single token has a low MFU even with fast code if the weights don't fit in the cache, because the cores wait for memory.
 
 The results depend on the CPU. PyTorch multiplies matrices with Intel MKL, which may not use AVX-512 on AMD CPUs even when the C++ code does.
+
+## Contributing
+
+Want more layers and models? Contribute to this library! A layer that you wrote for your own model may be just what someone else needs. Some ideas:
+
+- **Layers and ops:** `LayerNorm`, GELU, attention masks, cross-attention
+- **Models:** Gemma, Mistral, or the mixture-of-experts models of Qwen3
+- **Weights:** `int8`
+- **Examples and explanations:** anything that was hard to understand when you started
+
+How to add one:
+
+1. [Open an issue](https://github.com/AmeyaWagh/transformers-lite-cpp/issues) for larger changes, so that we can agree on the design first. For small ones, go straight to a pull request.
+2. Write the layer or op as in [Your own ops and layers](#your-own-ops-and-layers): one step per line, with the PyTorch equivalent in a comment above it. The library stays header-only and without dependencies.
+3. Add it to the [Python bindings](python/bindings.cpp), and a test that compares it with PyTorch to [`python/tests`](python/tests). For a model, also compare its logits with Hugging Face, and put the result in the pull request.
+4. If you add or change an op, [run the benchmark](#benchmark-against-pytorch) and include the times.
+
+Bug reports and questions are welcome too.
 
 ## Development
 
