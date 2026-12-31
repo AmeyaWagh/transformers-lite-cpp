@@ -40,7 +40,7 @@ When a change adds an op or changes an existing one, including its kernels, run 
 
 ## Design philosophy
 
-This library is intentionally modelled after **Eigen**: it is **header-only**. There must never be `.cpp` files compiled into a separate object or archive. All implementation — including full function bodies and template instantiations — lives in the `.hpp` files under `include/transformers-lite/core/` and `include/transformers-lite/layers/`. The CMake target is `INTERFACE`-only; users get the library by adding the include path, with no link step against a compiled artifact.
+This library is intentionally modelled after **Eigen**: it is **header-only**. There must never be `.cpp` files compiled into a separate object or archive. All implementation — including full function bodies and template instantiations — lives in the `.hpp` files under `include/transformers-lite/`. The CMake target is `INTERFACE`-only; users get the library by adding the include path, with no link step against a compiled artifact.
 
 Consequences of this constraint:
 - Do not introduce `.cpp` source files for library code.
@@ -50,7 +50,7 @@ Consequences of this constraint:
 
 ## Architecture
 
-This is a **header-only C++20 library** (`namespace transformers_lite`) for transformer inference with zero external dependencies. All code lives in `include/transformers-lite/core/` and `include/transformers-lite/layers/`.
+This is a **header-only C++20 library** (`namespace transformers_lite`) for transformer inference with zero external dependencies. All code lives in `include/transformers-lite/`: tensors and ops in `core/`, layers in `layers/`, tokenizers in `text_tokenizers/`, and the sampler in `generation/`. Only `hf/` knows about Hugging Face's model folders. No other folder may include it. Programs that use the library are in `example/`.
 
 ### Layer hierarchy (bottom-up)
 
@@ -65,6 +65,10 @@ This is a **header-only C++20 library** (`namespace transformers_lite`) for tran
 | `kv_cache.hpp` | `KVCache` — one sequence's keys and values for one attention layer |
 | `init.hpp` | Random and constant weight initialization; `manualSeed` |
 | `types.hpp` | `float32_t`, `float64_t` aliases |
+| `text_tokenizers/` | `BaseTokenizer` and its implementations for Llama 2 and Llama 3. They get a `Vocabulary` and options, and know nothing about files. Uses no tensors |
+| `hf/json.hpp` | `Json`, a small reader for the files of Hugging Face models, not a general JSON library |
+| `generation/generate.hpp` | `Sampler` and `generate()` |
+| `hf/hf_loader.hpp` | `AutoModel::fromPretrained(dir)` and `AutoTokenizer::fromPretrained(dir)`. `Checkpoint` copies weights from `safetensors` files into any `Module` |
 
 ### Key design patterns
 
@@ -80,4 +84,6 @@ This is a **header-only C++20 library** (`namespace transformers_lite`) for tran
 - **Creating layers**: Constructors take sizes and own randomly initialized weights. `Module::loadStateDict(stateDict, weightMapping = {}, strict = true)` copies weights in, like PyTorch's `load_state_dict`. It is written once, on top of each layer's `stateDict()`, which returns views of its weights and adds sub-layers with `addLayerWeights(prefix, ...)`. A new layer derives from `Module<Device, T>`, overrides `stateDict()`, and has a one-line `operator()` that calls `forward`, so that `layer(x)` works. Layers call their sub-layers that way. The mapping goes from the layer's name to the name in the state dict.
 - **`TransformerBlock` forward**: RMSNorm → MultiheadAttention (includes the output projection) → residual add → RMSNorm → FFN (SwiGLU: `silu(w1(x)) * w3(x)`) → residual add.
 - **`Transformer::forward`**: Takes one token, `(seq,)` or `(batch, seq)`; runs `Embedding`, all `TransformerBlock`s, the final `RMSNorm` and the output `Linear`, and returns its output buffer.
+- **Hugging Face's RoPE order**: Hugging Face orders the rows of query and key weights differently from our `rope()`. Loaders must reorder them, see `detail::reorderForRope`.
+- **Unsupported models**: Loaders throw if a model needs something we don't have, such as bias. Never ignore a setting or a weight, because the model would still run but give worse text.
 - OpenMP `#pragma omp parallel for` is used in the `matmul` kernels, `rope` and the multi-head attention loop; silently ignored without OpenMP support.
