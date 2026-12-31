@@ -3,6 +3,7 @@
 #include <array>
 #include <cassert>
 #include <concepts>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -673,6 +674,71 @@ class TensorView {
 };
 
 /**
+ * @brief A range of one dimension, for Tensor::operator[]. Slice(2, 5) is 2:5 in Python, and Slice() is a single colon: everything.
+ */
+struct Slice {
+    static constexpr size_t kEnd = static_cast<size_t>(-1); ///< up to the end of the dimension
+
+    Slice() = default;
+    explicit Slice(size_t startIndex, size_t endIndex = kEnd) : start(startIndex), end(endIndex) {}
+
+    size_t start = 0;
+    size_t end = kEnd; // the first entry that is not included
+};
+
+/**
+ * @brief Copy the elements of one view into the memory of another one of the same shape. Both may be strided.
+ */
+template <class Device, class T>
+void copyElements(const TensorView<T> &source, TensorView<T> &target) {
+    const Shape &from = source.shape();
+    const Shape &to = target.shape();
+    const size_t count = from.size();
+    if (count == 0) {
+        return;
+    }
+    // Copy the longest contiguous runs: everything, one row at a time, or single elements.
+    const size_t last = from.numDims() - 1; // only used for strided views, which have dimensions
+    size_t run = 1;
+    if (from.isContiguous() && to.isContiguous()) {
+        run = count;
+    } else if (from.stride(last) == 1 && to.stride(last) == 1) {
+        run = from[last];
+    }
+    for (size_t i = 0; i < count; i += run) {
+        Device::copy(source.data() + from.flatOffset(i), target.data() + to.flatOffset(i), run);
+    }
+}
+
+/**
+ * @brief Part of a tensor, from Tensor::operator[]. A view, except that assigning to it copies values into the tensor, as in PyTorch.
+ */
+template <class Device, class T>
+class TensorSlice : public TensorView<T> {
+ public:
+    explicit TensorSlice(const TensorView<T> &view) : TensorView<T>(view) {}
+    TensorSlice(const TensorSlice &) = default;
+    ~TensorSlice() = default;
+
+    /**
+     * @brief Copy values into this part of the tensor.
+     *
+     * @param values must not overlap with this part
+     * @throws std::invalid_argument if the shapes differ: there is no broadcasting
+     */
+    TensorSlice &operator=(const TensorView<T> &values) {
+        if (values.shape() != this->shape()) {
+            throw std::invalid_argument("assignment to a slice: both sides must have the same shape");
+        }
+        copyElements<Device, T>(values, *this);
+        return *this;
+    }
+    TensorSlice &operator=(const TensorSlice &values) {
+        return *this = static_cast<const TensorView<T> &>(values);
+    } // NOLINT(bugprone-unhandled-self-assignment)
+};
+
+/**
  * @brief Throw unless every view is contiguous. Kernels read raw pointers and ignore strides, so ops call this first.
  *
  * @param where name of the operation, for the error message
@@ -802,6 +868,33 @@ class Tensor : public TensorView<T> {
      */
     Tensor(Tensor &&other) noexcept : TensorView<T>(other.data(), other.shape()), m_memory(std::move(other.m_memory)) { other.setData(nullptr); }
 
+    using super::operator[]; // x[i], a single element
+
+    /**
+     * @brief Get a part of this tensor: x[{Slice(), Slice(2, 5)}] is x[:, 2:5] in Python.
+     *
+     * The result shares this tensor's memory. Assigning to it changes this tensor: x[{Slice(), Slice(2, 5)}] = y.
+     *
+     * @param slices one for each dimension, starting with the first. Dimensions without one are kept whole
+     * @throws std::out_of_range if a slice does not fit. Python would shorten it instead
+     */
+    [[nodiscard]] auto operator[](std::initializer_list<Slice> slices) const -> TensorSlice<Device, T> {
+        TensorView<T> result(*this);
+        size_t dim = 0;
+        for (const Slice &slice : slices) {
+            if (dim == this->shape().numDims()) {
+                throw std::out_of_range("Tensor: more slices than dimensions");
+            }
+            const size_t end = slice.end == Slice::kEnd ? this->shape()[dim] : slice.end;
+            if (slice.start > end) {
+                throw std::out_of_range("Tensor: a slice ends before it starts");
+            }
+            result = result.narrow(dim, slice.start, end - slice.start);
+            ++dim;
+        }
+        return TensorSlice<Device, T>(result);
+    }
+
     // Not supported: use copyFrom() to copy another tensor, or assign a TensorView to borrow from it.
     Tensor &operator=(const Tensor &other) = delete;
     Tensor &operator=(Tensor &&other) = delete;
@@ -887,23 +980,7 @@ class Tensor : public TensorView<T> {
 
  private:
     /** @brief Copy the elements of a view of the same shape into this contiguous tensor. */
-    void pack(const TensorView<value_type> &source) {
-        const Shape &from = source.shape();
-        const size_t count = from.size();
-        if (count == 0) {
-            return;
-        }
-        // Copy the longest contiguous runs: everything, one row at a time, or single elements.
-        size_t run = 1;
-        if (from.isContiguous()) {
-            run = count;
-        } else if (from.stride(from.numDims() - 1) == 1) {
-            run = from[from.numDims() - 1];
-        }
-        for (size_t i = 0; i < count; i += run) {
-            Device::copy(source.data() + from.flatOffset(i), this->data() + i, run);
-        }
-    }
+    void pack(const TensorView<value_type> &source) { copyElements<Device, T>(source, *this); }
 
     Memory<Device, value_type> m_memory; // a memory buffer owned by the tensor.
 };

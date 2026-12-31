@@ -53,17 +53,6 @@ class Transformer : public Module<Device, DType> {
         }
     }
 
-    /**
-     * @brief Construct a model and copy its weights from a state dict, see loadStateDict().
-     *
-     * @param config transformer hyperparameters
-     * @param stateDict flat map of weight name → tensor view, of any element type
-     */
-    template <ConvertsTo<WeightType<DType>> From = WeightType<DType>>
-    Transformer(const TransformerConfig &config, const transformers_lite::StateDict<From> &stateDict) : Transformer(config) {
-        this->loadStateDict(stateDict);
-    }
-
     /** @brief Views of all weights by name: "token_embedding_table.weight", "layers.N.*" (see TransformerBlock), "rms_final.weight" and "output.weight". Valid
      * while this layer exists. */
     [[nodiscard]] auto stateDict() const -> StateDict override {

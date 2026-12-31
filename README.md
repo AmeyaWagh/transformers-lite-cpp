@@ -262,6 +262,7 @@ Arguments have PyTorch's names and order where there is a counterpart: `embed_di
 | `F.rms_norm(input, (n,), weight, eps=1e-5)` | `rmsNorm(input, weight, 1e-5)` | `tl.rms_norm(input, weight, 1e-5)` |
 | `F.scaled_dot_product_attention(q, k, v, is_causal=True)` | `scaledDotProductAttention(q, k, v, scratch, true)` | `tl.scaled_dot_product_attention(q, k, v, is_causal=True)` |
 | `x.transpose(0, 1)`, `x.narrow(1, 0, 2)`, `x.view(2, 3)` | same, but `x.view(Shape(2, 3))` | same |
+| `x[:, 2:5]`, `x[1:]`, `x[:, 2:5] = y` | `x[{Slice(), Slice(2, 5)}]`, `x[{Slice(1)}]`, `x[{Slice(), Slice(2, 5)}] = y` | `x.narrow(1, 2, 3)` |
 | `x.unflatten(-1, (4, 8))`, `x.flatten(1)` | `x.unflatten(-1, {4, 8})`, `x.flatten(1)`, which never copies | same as in PyTorch, never copies |
 | `nn.Linear(in, out, bias=False)` | `Linear<CPU, float>(in, out)` | `tl.Linear(in, out)` |
 | `nn.RMSNorm(n, eps=1e-5)` | `RMSNorm<CPU, float>(n, 1e-5)` | `tl.RMSNorm(n, 1e-5)` |
@@ -316,6 +317,17 @@ Tensor<CPU, float> u(m.unflatten(0, {1, 2})); // (1, 2, 3)
 Tensor<CPU, float> f(m.flatten());            // (6,)
 Tensor<CPU, float> sum;
 sum = c.contiguous() + c.contiguous();        // ops need contiguous tensors
+```
+
+`[]` with one `Slice` per dimension also returns a view, and assigning to it copies values into the tensor:
+
+```cpp
+std::vector<float> values{1, 2, 3, 4, 5, 6};
+Tensor<CPU, float> m(Shape(2, 3), values);
+Tensor<CPU, float> ones = fullTensor<CPU, float>(Shape(2, 1), 1.0f);
+
+Tensor<CPU, float> columns(m[{Slice(), Slice(1, 3)}]); // m[:, 1:3] in Python
+m[{Slice(), Slice(0, 1)}] = ones;                      // m[:, 0:1] = ones
 ```
 
 Ops throw `std::invalid_argument` when given a view that isn't contiguous. Tensors have at most 8 dimensions. There are two exceptions.

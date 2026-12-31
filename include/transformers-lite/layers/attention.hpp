@@ -115,30 +115,42 @@ class MultiheadAttention : public Module<Device, DType> {
         const Tensor &v = m_wv(value);
 
         if (m_q_norm) {
-            // PyTorch: q = self.q_norm(q.unflatten(-1, (num_heads, head_dim))).flatten(-2)
-            normalizeHeads(q, m_num_heads, *m_q_norm);
+            // PyTorch: q_heads = q.unflatten(-1, (num_heads, head_dim))
+            Tensor q_heads(q.unflatten(-1, {m_num_heads, m_head_dim})); // shares the memory of q
 
-            // PyTorch: k = self.k_norm(k.unflatten(-1, (num_kv_heads, head_dim))).flatten(-2)
-            normalizeHeads(k, m_num_kv_heads, *m_k_norm);
+            // PyTorch: q_normed = self.q_norm(q_heads)
+            const Tensor &q_normed = (*m_q_norm)(q_heads);
+
+            // PyTorch: q_heads[:] = q_normed
+            q_heads[{Slice()}] = q_normed; // changes q
+
+            // PyTorch: k_heads = k.unflatten(-1, (num_kv_heads, head_dim))
+            Tensor k_heads(k.unflatten(-1, {m_num_kv_heads, m_head_dim})); // shares the memory of k
+
+            // PyTorch: k_normed = self.k_norm(k_heads)
+            const Tensor &k_normed = (*m_k_norm)(k_heads);
+
+            // PyTorch: k_heads[:] = k_normed
+            k_heads[{Slice()}] = k_normed; // changes k
         }
 
         // PyTorch has no function for this. In Meta's Llama code: q, k = apply_rotary_emb(q, k, freqs_cis)
         q = rope(q, k, pos, m_frequencies); // changes k as well
 
-        // PyTorch: cache.keys[:, pos : pos + seq] = k
-        copyToCache(k, cache.keys, pos);
+        // PyTorch: cache.keys[:, past:length] = k
+        cache.keys[{Slice(), Slice(past, length)}] = k;
 
-        // PyTorch: cache.values[:, pos : pos + seq] = v
-        copyToCache(v, cache.values, pos);
+        // PyTorch: cache.values[:, past:length] = v
+        cache.values[{Slice(), Slice(past, length)}] = v;
 
         // PyTorch: queries = q.unflatten(-1, (num_heads, head_dim)).transpose(1, 2)
         const Tensor queries(q.unflatten(-1, {m_num_heads, m_head_dim}).transpose(1, 2));
 
         // PyTorch: keys = cache.keys[:, :length].unflatten(-1, (num_kv_heads, head_dim)).transpose(1, 2)
-        const Tensor keys(cache.keys.narrow(1, 0, length).unflatten(-1, {m_num_kv_heads, m_head_dim}).transpose(1, 2));
+        const Tensor keys(cache.keys[{Slice(), Slice(0, length)}].unflatten(-1, {m_num_kv_heads, m_head_dim}).transpose(1, 2));
 
         // PyTorch: values = cache.values[:, :length].unflatten(-1, (num_kv_heads, head_dim)).transpose(1, 2)
-        const Tensor values(cache.values.narrow(1, 0, length).unflatten(-1, {m_num_kv_heads, m_head_dim}).transpose(1, 2));
+        const Tensor values(cache.values[{Slice(), Slice(0, length)}].unflatten(-1, {m_num_kv_heads, m_head_dim}).transpose(1, 2));
 
         // PyTorch: keys = keys.repeat_interleave(num_heads // num_kv_heads, dim=1), and the same for values
         //          mask = torch.ones(seq, length, dtype=torch.bool).tril(past)
@@ -162,8 +174,7 @@ class MultiheadAttention : public Module<Device, DType> {
     [[nodiscard]] auto kvDim() const -> size_t { return m_num_kv_heads * m_head_dim; }
 
  private:
-    // A shape is (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim).
-    static auto batchSize(const Shape &shape) -> size_t { return shape.numDims() == 3 ? shape[0] : 1; }
+    // The shape is (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim).
     static auto seqLen(const Shape &shape) -> size_t { return shape.numDims() == 1 ? 1 : shape[shape.numDims() - 2]; }
 
     /** @brief Add the missing batch and sequence dimensions, and remove them from the result. */
@@ -172,20 +183,6 @@ class MultiheadAttention : public Module<Device, DType> {
         Tensor &result = forward(query.view(batch), key.view(batch), value.view(batch), cache, pos);
         result.setShape(query.shape().packed());
         return result;
-    }
-
-    /** @brief Normalize each head of x (batch, seq, numHeads * head_dim), in place. */
-    void normalizeHeads(Tensor &x, size_t numHeads, const RMSNorm &norm) const {
-        Tensor heads(x.unflatten(-1, {numHeads, m_head_dim})); // the same memory as x
-        heads = rmsNorm(heads, norm.weight(), norm.eps());
-    }
-
-    /** @brief Copy the new keys or values (batch, seq, kv_dim) into the cache, from position pos on. */
-    static void copyToCache(const Tensor &x, Tensor &cached, int pos) {
-        for (size_t b = 0; b < x.shape()[0]; ++b) {
-            const View rows = x.slice(b);
-            Device::copy(rows.data(), cached.slice(b, pos).data(), rows.size());
-        }
     }
 
     /** @brief Make the working buffers fit this call. Only allocates if they grow. */
@@ -207,7 +204,7 @@ class MultiheadAttention : public Module<Device, DType> {
             throw std::invalid_argument(
                 "MultiheadAttention: query, key and value must have the same shape: (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim)");
         }
-        const Shape cache_shape(batchSize(shape), cache.seqLen(), kvDim());
+        const Shape cache_shape(rank == 3 ? shape[0] : 1, cache.seqLen(), kvDim());
         if (cache.keys.shape() != cache_shape || cache.values.shape() != cache_shape) {
             throw std::invalid_argument("MultiheadAttention: the cache was created for another batch size or key/value dimension");
         }

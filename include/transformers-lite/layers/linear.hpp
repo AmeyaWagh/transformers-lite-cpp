@@ -62,9 +62,6 @@ class Linear : public Module<Device, DType> {
     /** @brief Input dimension (number of columns in the weight matrix). */
     [[nodiscard]] auto inFeatures() const -> size_t { return m_weight.shape()[1]; }
 
-    /** @brief Output dimension (number of rows in the weight matrix). */
-    [[nodiscard]] auto outFeatures() const -> size_t { return m_weight.shape()[0]; }
-
  private:
     Weight m_weight; // (out_features, in_features)
     Tensor m_out;    // (..., out_features) — allocated on first forward call

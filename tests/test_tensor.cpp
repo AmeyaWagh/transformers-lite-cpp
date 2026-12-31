@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -302,6 +303,44 @@ TEST(StridedViewTest, Flatten) {
     EXPECT_THROW((void)columns.flatten(1), std::invalid_argument);
     EXPECT_THROW((void)t.transpose(0, 1).flatten(0, 1), std::invalid_argument);
     EXPECT_THROW((void)t.flatten(2, 1), std::out_of_range);
+}
+
+TEST(StridedViewTest, Slices) {
+    auto t = makeCube();                      // (2, 3, 4)
+    const auto v = t[{Slice(), Slice(1, 3)}]; // t[:, 1:3]
+    EXPECT_EQ(v.shape(), Shape(2, 2, 4));
+    EXPECT_EQ(v(1, 0, 3), t(1, 1, 3));
+    EXPECT_EQ((t[{Slice(1), Slice(), Slice(0, 2)}].shape()), Shape(1, 3, 2)); // t[1:, :, :2]
+
+    EXPECT_THROW((void)(t[{Slice(), Slice(1, 4)}]), std::out_of_range);
+    EXPECT_THROW((void)(t[{Slice(2, 1)}]), std::out_of_range);
+    EXPECT_THROW((void)(t[{Slice(), Slice(), Slice(), Slice()}]), std::out_of_range);
+}
+
+TEST(StridedViewTest, AssigningToASliceCopies) {
+    auto t = makeCube(); // (2, 3, 4)
+    const auto before = t.contiguous();
+    std::vector<float> values(8);
+    std::iota(values.begin(), values.end(), 100.0f);
+    const Tensor<CPU, float> source(Shape(2, 1, 4), values);
+
+    t[{Slice(), Slice(1, 2)}] = source; // t[:, 1:2] = source
+    for (size_t i = 0; i < 2; ++i) {
+        for (size_t k = 0; k < 4; ++k) {
+            EXPECT_EQ(t(i, 1, k), source(i, 0, k));
+            EXPECT_EQ(t(i, 0, k), before(i, 0, k));
+            EXPECT_EQ(t(i, 2, k), before(i, 2, k));
+        }
+    }
+
+    t[{Slice(), Slice(0, 1)}] = t[{Slice(), Slice(1, 2)}]; // from another slice
+    EXPECT_EQ(t(1, 0, 3), source(1, 0, 3));
+
+    Tensor<CPU, float> columns(t.transpose(1, 2)); // (2, 4, 3), rows are not contiguous
+    columns[{Slice(), Slice(), Slice(2, 3)}] = source.transpose(1, 2);
+    EXPECT_EQ(t(1, 2, 3), source(1, 0, 3));
+
+    EXPECT_THROW((t[{Slice(), Slice(0, 2)}] = source), std::invalid_argument);
 }
 
 TEST(StridedViewTest, WritesReachTheOriginal) {

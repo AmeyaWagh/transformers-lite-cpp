@@ -44,11 +44,6 @@ class RMSNorm : public Module<Device, DType> {
     }
     Tensor &operator()(const Tensor &input) { return forward(input); }
 
-    /** @brief The weight (normalized_shape,). */
-    [[nodiscard]] auto weight() const -> const Weight & { return m_weight; }
-
-    [[nodiscard]] auto eps() const -> float { return m_eps; }
-
     /** @brief Size of the last dimension. */
     [[nodiscard]] auto normalizedShape() const -> size_t { return m_weight.size(); }
 
