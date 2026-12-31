@@ -23,6 +23,7 @@ With transformers-lite, you:
 - **No dependencies.** It needs only the C++20 standard library, so your model fits into any C++ project. OpenMP is optional, for using several threads.
 - **Reads like PyTorch.** Layers and arguments have PyTorch's names where possible, and the model code shows the PyTorch equivalent above each step. So you can compare it with the original line by line.
 - **Loads Hugging Face models.** `Checkpoint` copies `safetensors` weights into your own layers by name. A missing weight or a wrong shape is an error, because a model with a mistake in it often still runs. [Llama 2, Llama 3 and Qwen3](#run-llama-and-qwen3) are included, with their tokenizers.
+- **No export step.** Train your own model in PyTorch, save its weights, and [load them straight into C++](#5-use-a-model-that-you-trained-yourself). If the results differ, you can compare the two layer by layer, which is hard with an exported graph.
 - **Expressions.** `silu(x)` only describes a calculation. It runs when you assign it, `y = silu(x)`, and writes straight into `y`, without a temporary tensor. That is also why `x = silu(x)` works in place. [Your own ops](#an-op) work in the same way. Write one op per assignment: they can't be nested, as in `y = silu(a + b)`.
 - **Views.** `x[{Slice(), Slice(2, 5)}]`, `transpose`, `unflatten` and others share the tensor's memory instead of copying it. Attention uses this to split its heads and to read the key/value cache.
 - **Reuses memory.** Each layer keeps its output buffer. Once a model has processed its first prompt, generating tokens allocates no memory.
@@ -187,6 +188,88 @@ class LanguageModel : public Module<CPU, float> {
 The library's own [`Transformer`](include/transformers-lite/layers/transformer.hpp) is written in the same way. Good files to read next are [`feedforward.hpp`](include/transformers-lite/layers/feedforward.hpp), [`transformer_block.hpp`](include/transformers-lite/layers/transformer_block.hpp) and [`attention.hpp`](include/transformers-lite/layers/attention.hpp).
 
 If you load attention weights from Hugging Face yourself, note that it orders the rows of `q_proj` and `k_proj` differently. `reorderForRope` in [`hf_loader.hpp`](include/transformers-lite/hf/hf_loader.hpp) explains and converts this. `AutoModel`, in the next section, does it for you.
+
+### 5. Use a model that you trained yourself
+
+The same works for your own PyTorch models, without an export step such as ONNX. Train the model in PyTorch and save its weights:
+
+```python
+import torch
+import torch.nn.functional as F
+from safetensors.torch import save_file
+from torch import nn
+
+class Multiply(nn.Module):  # learns to multiply two numbers
+    def __init__(self):
+        super().__init__()
+        self.up = nn.Linear(2, 32)
+        self.down = nn.Linear(32, 1)
+
+    def forward(self, x):
+        hidden = self.up(x)
+        hidden = F.silu(hidden)
+        return self.down(hidden)
+
+torch.manual_seed(0)
+model = Multiply()
+optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+for _ in range(1000):
+    x = 4 * torch.rand(256, 2)
+    loss = F.mse_loss(model(x), x[:, :1] * x[:, 1:])
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+
+save_file(model.state_dict(), "multiply.safetensors")
+print(model(torch.tensor([[2.0, 3.0]])).item())  # 6.045991897583008, close to 6
+```
+
+Then write the same model in C++ and load them:
+
+```cpp
+#include <iostream>
+
+#include <transformers-lite/hf/hf_loader.hpp>
+
+using namespace transformers_lite;
+
+class Multiply : public Module<CPU, float> {
+    using Tensor = transformers_lite::Tensor<CPU, float>;
+
+ public:
+    Tensor &forward(const Tensor &x) {
+        Tensor &hidden = up(x);
+        hidden = silu(hidden);
+        return down(hidden);
+    }
+
+    StateDict<float> stateDict() const override {
+        StateDict<float> weights;
+        weights.addLayerWeights("up", up.stateDict());
+        weights.addLayerWeights("down", down.stateDict());
+        return weights;
+    }
+
+ private:
+    Linear<CPU, float> up{2, 32, /*bias=*/true}; // PyTorch adds a bias by default
+    Linear<CPU, float> down{32, 1, /*bias=*/true};
+};
+
+int main() {
+    Multiply model;
+    const auto unused = Checkpoint("multiply.safetensors").loadInto(model); // the names are the same, so no mapping
+    if (!unused.empty()) {
+        std::cerr << "The model does not use " << *unused.begin() << "\n"; // for example a forgotten bias
+        return 1;
+    }
+
+    std::vector<float> values{2.0f, 3.0f};
+    const Tensor<CPU, float> x(Shape(1, 2), values);
+    std::cout << model.forward(x)[0] << "\n"; // 6.04599
+}
+```
+
+After more training, save the weights again and restart the program. You only need to change the C++ code if the model itself changes. The training stays in PyTorch: this library has no gradients.
 
 ## Run Llama and Qwen3
 
