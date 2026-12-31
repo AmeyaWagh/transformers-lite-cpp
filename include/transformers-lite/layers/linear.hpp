@@ -50,6 +50,7 @@ class Linear : public Module<Device, DType> {
      * @return reference to the layer-owned output buffer (..., out_features)
      */
     Tensor &forward(const Tensor &input) {
+        // PyTorch: out = F.linear(input, self.weight)
         m_out = linear(input, m_weight);
         return m_out;
     }

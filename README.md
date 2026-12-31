@@ -31,8 +31,10 @@ class LlamaMLP(nn.Module):
         self.down_proj = nn.Linear(hidden_dim, embed_dim, bias=False)
 
     def forward(self, x):
-        hidden = F.silu(self.gate_proj(x))
-        hidden = hidden * self.up_proj(x)
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        hidden = F.silu(gate)
+        hidden = hidden * up
         return self.down_proj(hidden)
 ```
 
@@ -52,8 +54,10 @@ class LlamaMLP : public Module<CPU, float> {
         : gate_proj(embedDim, hiddenDim), up_proj(embedDim, hiddenDim), down_proj(hiddenDim, embedDim) {}
 
     Tensor &forward(const Tensor &x) {
-        hidden = silu(gate_proj(x));
-        hidden = hidden * up_proj(x);
+        const Tensor &gate = gate_proj(x);
+        const Tensor &up = up_proj(x);
+        hidden = silu(gate);
+        hidden = hidden * up;
         return down_proj(hidden);
     }
     Tensor &operator()(const Tensor &x) { return forward(x); }
@@ -127,11 +131,20 @@ class LanguageModel : public Module<CPU, float> {
 
     // tokens: (seq,), pos: position of the first one. Returns the logits, (seq, vocab_size)
     Tensor &forward(const TensorView<int> &tokens, int pos) {
-        Tensor *x = &embed_tokens(tokens);
+        // PyTorch: x = self.embed_tokens(tokens)
+        Tensor *x = &embed_tokens(tokens); // a pointer, because it moves on to the output of each layer
+
+        // PyTorch: for layer, cache in zip(self.layers, caches): x = layer(x, cache, pos)
         for (size_t i = 0; i < layers.size(); ++i) {
             x = &layers[i](*x, caches[i], pos);
         }
-        return lm_head(norm(*x));
+
+        // PyTorch: x = self.norm(x)
+        x = &norm(*x);
+
+        // PyTorch: logits = self.lm_head(x)
+        Tensor &logits = lm_head(*x);
+        return logits;
     }
     Tensor &operator()(const TensorView<int> &tokens, int pos) { return forward(tokens, pos); }
 
@@ -485,8 +498,11 @@ class Adapter(nn.Module):
         self.up = nn.Linear(hidden_dim, embed_dim, bias=False)
 
     def forward(self, x):
-        hidden = F.leaky_relu(self.down(self.norm(x)), 0.1)
-        return x + self.up(hidden)
+        normed = self.norm(x)
+        hidden = self.down(normed)
+        hidden = F.leaky_relu(hidden, 0.1)
+        out = self.up(hidden)
+        return x + out
 ```
 
 Here, derive from `Module`, list the weights in `stateDict()` and write `forward`:
@@ -512,9 +528,11 @@ class Adapter : public Module<Device, T> {
     }
 
     Tensor &forward(const Tensor &x) {
-        Tensor &hidden = m_down(m_norm(x));
+        const Tensor &normed = m_norm(x);
+        Tensor &hidden = m_down(normed);
         hidden = leakyRelu(hidden, T(0.1));
-        m_out = x + m_up(hidden);
+        const Tensor &out = m_up(hidden);
+        m_out = x + out;
         return m_out;
     }
     Tensor &operator()(const Tensor &x) { return forward(x); } // so that adapter(x) works

@@ -98,18 +98,56 @@ class MultiheadAttention : public Module<Device, DType> {
         checkInputs(query, key, value, cache, pos);
         resizeBuffers(query.shape(), cache);
 
-        Tensor &q = m_wq(query);
-        addToCache(q, key, value, cache, pos);
-
         const auto past = static_cast<size_t>(pos);
         const size_t length = past + seqLen(query.shape()); // positions in the cache, including the new ones
-        const Tensor queries(splitHeads(q, m_num_heads));
-        const Tensor keys(splitHeads(cache.keys, m_num_kv_heads).narrow(2, 0, length));
-        const Tensor values(splitHeads(cache.values, m_num_kv_heads).narrow(2, 0, length));
 
-        View out = splitHeads(m_out, m_num_heads); // writing the heads through this view concatenates them in m_out
-        scaledDotProductAttention(queries, keys, values, m_att, /*isCausal=*/true, past).evalInto(out);
-        return m_wo(m_out);
+        // PyTorch: q = self.wq(query)
+        Tensor &q = m_wq(query);
+
+        // PyTorch: k = self.wk(key)
+        Tensor &k = m_wk(key);
+
+        // PyTorch: v = self.wv(value)
+        const Tensor &v = m_wv(value);
+
+        if (m_q_norm) {
+            // PyTorch: q = self.q_norm(q.unflatten(-1, (num_heads, head_dim))).flatten(-2)
+            normalizeHeads(q, *m_q_norm);
+
+            // PyTorch: k = self.k_norm(k.unflatten(-1, (num_kv_heads, head_dim))).flatten(-2)
+            normalizeHeads(k, *m_k_norm);
+        }
+
+        // PyTorch has no function for this. In Meta's Llama code: q, k = apply_rotary_emb(q, k, freqs_cis)
+        q = rope(q, k, pos, m_frequencies); // changes k as well
+
+        // PyTorch: cache.keys[:, pos : pos + seq] = k
+        copyToCache(k, cache.keys, pos);
+
+        // PyTorch: cache.values[:, pos : pos + seq] = v
+        copyToCache(v, cache.values, pos);
+
+        // PyTorch: queries = q.unflatten(-1, (num_heads, head_dim)).transpose(1, 2)
+        const Tensor queries(splitHeads(q, m_num_heads));
+
+        // PyTorch: keys = cache.keys.unflatten(-1, (num_kv_heads, head_dim)).transpose(1, 2)[:, :, :length]
+        const View all_keys = splitHeads(cache.keys, m_num_kv_heads);
+        const Tensor keys(all_keys.narrow(2, 0, length));
+
+        // PyTorch: values = cache.values.unflatten(-1, (num_kv_heads, head_dim)).transpose(1, 2)[:, :, :length]
+        const View all_values = splitHeads(cache.values, m_num_kv_heads);
+        const Tensor values(all_values.narrow(2, 0, length));
+
+        // PyTorch: keys = keys.repeat_interleave(num_heads // num_kv_heads, dim=1), and the same for values
+        //          mask = torch.ones(seq, length, dtype=torch.bool).tril(past)
+        //          heads = F.scaled_dot_product_attention(queries, keys, values, attn_mask=mask)
+        //          out = heads.transpose(1, 2).flatten(2)
+        View heads = splitHeads(m_out, m_num_heads); // the heads are written through this view, which joins them in m_out
+        scaledDotProductAttention(queries, keys, values, m_att, /*isCausal=*/true, past).evalInto(heads);
+
+        // PyTorch: result = self.wo(out)
+        Tensor &result = m_wo(m_out);
+        return result;
     }
     Tensor &operator()(const Tensor &query, const Tensor &key, const Tensor &value, KVCache &cache, int pos) { return forward(query, key, value, cache, pos); }
 
@@ -129,42 +167,19 @@ class MultiheadAttention : public Module<Device, DType> {
         return x.view(Shape(batchSize(x.shape()), seqLen(x.shape()), heads, m_head_dim)).transpose(1, 2);
     }
 
-    /** @brief Normalize each head of q and k if this layer does that, then add their positions with RoPE. Both in place. */
-    void normalizeAndRotate(Tensor &q, Tensor &k, int pos) {
-        if (m_q_norm) {
-            normalizeHeads(q, *m_q_norm);
-            normalizeHeads(k, *m_k_norm);
-        }
-        q = rope(q, k, pos, m_frequencies);
-    }
-
+    /** @brief Normalize each head of x, in place. */
     void normalizeHeads(Tensor &x, const RMSNorm &norm) const {
         Tensor heads(x.view(Shape(x.size() / m_head_dim, m_head_dim))); // the same memory, with one head per row
         heads = rmsNorm(heads, norm.weight(), norm.eps());
     }
 
-    /** @brief Project key and value into the cache from position pos on. Normalizes and rotates the new keys and q. */
-    void addToCache(Tensor &q, const Tensor &key, const Tensor &value, KVCache &cache, int pos) {
-        const size_t batch_size = batchSize(key.shape());
-        if (batch_size == 1) {
-            // The new rows are contiguous in the cache, so compute them in place.
-            const Shape rows = key.shape().withLastDim(kvDim());
-            Tensor k(View(cache.keys.slice(0, pos).data(), rows));
-            Tensor v(View(cache.values.slice(0, pos).data(), rows));
-            k = linear(key, m_wk.weight());
-            v = linear(value, m_wv.weight());
-            normalizeAndRotate(q, k, pos);
-            return;
-        }
-
-        Tensor &k = m_wk(key);
-        const Tensor &v = m_wv(value);
-        normalizeAndRotate(q, k, pos);
+    /** @brief Copy the new keys or values into the cache, from position pos on. */
+    void copyToCache(const Tensor &x, Tensor &cached, int pos) const {
+        const size_t batch_size = batchSize(x.shape());
+        const View sequences = x.view(Shape(batch_size, seqLen(x.shape()), kvDim()));
         for (size_t b = 0; b < batch_size; ++b) {
-            const View k_rows = k.slice(b);
-            const View v_rows = v.slice(b);
-            Device::copy(k_rows.data(), cache.keys.slice(b, pos).data(), k_rows.size());
-            Device::copy(v_rows.data(), cache.values.slice(b, pos).data(), v_rows.size());
+            const View rows = sequences.slice(b);
+            Device::copy(rows.data(), cached.slice(b, pos).data(), rows.size());
         }
     }
 

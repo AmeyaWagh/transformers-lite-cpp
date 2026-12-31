@@ -67,9 +67,23 @@ class TransformerBlock : public Module<Device, DType> {
      * @return reference to the layer-owned residual output buffer, same shape as input
      */
     Tensor &forward(const Tensor &input, KVCache &cache, int pos) {
+        // PyTorch: x = self.attention_norm(input)
         const Tensor &x = m_attention_norm(input);
-        m_out = input + m_attention(x, x, x, cache, pos);
-        m_out = m_out + m_feedforward(m_ffn_norm(m_out));
+
+        // PyTorch: attention = self.attention(x, x, x, cache, pos)
+        const Tensor &attention = m_attention(x, x, x, cache, pos);
+
+        // PyTorch: out = input + attention
+        m_out = input + attention;
+
+        // PyTorch: normed = self.ffn_norm(out)
+        const Tensor &normed = m_ffn_norm(m_out);
+
+        // PyTorch: feedforward = self.feedforward(normed)
+        const Tensor &feedforward = m_feedforward(normed);
+
+        // PyTorch: out = out + feedforward
+        m_out = m_out + feedforward;
         return m_out;
     }
     Tensor &operator()(const Tensor &input, KVCache &cache, int pos) { return forward(input, cache, pos); }

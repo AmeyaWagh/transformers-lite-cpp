@@ -50,6 +50,8 @@ class Embedding : public Module<Device, DType> {
         if (m_out.shape() != shape) {
             m_out.reShape(shape);
         }
+
+        // PyTorch: out = F.embedding(input, self.weight)
         for (size_t i = 0; i < input.size(); ++i) {
             const int index = input[i];
             if (index < 0 || static_cast<size_t>(index) >= numEmbeddings()) {
