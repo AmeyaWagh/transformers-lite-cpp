@@ -85,5 +85,5 @@ This is a **header-only C++20 library** (`namespace transformers_lite`) for tran
 - **`TransformerBlock` forward**: RMSNorm → MultiheadAttention (includes the output projection) → residual add → RMSNorm → FFN (SwiGLU: `silu(w1(x)) * w3(x)`) → residual add.
 - **`Transformer::forward`**: Takes one token, `(seq,)` or `(batch, seq)`; runs `Embedding`, all `TransformerBlock`s, the final `RMSNorm` and the output `Linear`, and returns its output buffer.
 - **Hugging Face's RoPE order**: Hugging Face orders the rows of query and key weights differently from our `rope()`. Loaders must reorder them, see `detail::reorderForRope`.
-- **Unsupported models**: Loaders throw if a model needs something we don't have, such as bias. Never ignore a setting or a weight, because the model would still run but give worse text.
+- **Unsupported models**: Loaders throw if a model needs something we don't have, such as bias in attention. Never ignore a setting or a weight, because the model would still run but give worse text.
 - OpenMP `#pragma omp parallel for` is used in the `matmul` kernels, `rope` and the multi-head attention loop; silently ignored without OpenMP support.

@@ -31,6 +31,8 @@ def test_result_does_not_depend_on_operand_lifetime():
 def test_linear(m, n):
     x, w = randn(n, seed=1), randn(m, n, seed=2)
     assert_close(tl.linear(to_tl(x), to_tl(w)), w.double() @ x.double(), atol=1e-5)
+    bias = randn(m, seed=3)
+    assert_close(tl.linear(to_tl(x), to_tl(w), to_tl(bias)), F.linear(x.double(), w.double(), bias.double()), atol=1e-5)
 
 
 @pytest.mark.parametrize("n", SIZES)
@@ -141,6 +143,7 @@ def attention(query, key, value, **kwargs):
         lambda: tl.matmul(to_tl(randn(2, 3)), to_tl(randn(2, 3, 4))),
         lambda: tl.linear(to_tl(randn()), to_tl(randn(3, 3))),
         lambda: tl.linear(to_tl(randn(3)), to_tl(randn(3))),
+        lambda: tl.linear(to_tl(randn(3)), to_tl(randn(4, 3)), to_tl(randn(3))),
         lambda: tl.rope(to_tl(randn(3, 8)), to_tl(randn(2, 8)), 0, 4),
         lambda: attention((2, 2, 3, 4), (3, 2, 3, 4), (3, 2, 3, 4)),
         lambda: attention((1, 2, 2, 3, 4), (1, 2, 2, 3, 4), (1, 2, 2, 3, 4)),

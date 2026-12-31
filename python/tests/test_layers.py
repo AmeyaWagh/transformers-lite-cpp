@@ -22,6 +22,25 @@ def test_linear():
     assert_close(actual.forward(to_tl(x)), layer.double()(x.double()), atol=1e-5)
 
 
+@pytest.mark.parametrize("module", [tl, tl.bfloat16_weights, tl.float16_weights])
+@pytest.mark.parametrize("leading", [(), (5,), (2, 5)])
+def test_linear_with_bias(module, leading):
+    layer = randomize(nn.Linear(33, 20))
+    dtype = {tl.bfloat16_weights: torch.bfloat16, tl.float16_weights: torch.float16}.get(module, torch.float32)
+    weights = {name: weight.to(dtype).float() for name, weight in weights_of(layer).items()}
+    layer.load_state_dict(weights)
+    actual = load(module.Linear(33, 20, bias=True), weights)
+    x = randn(*leading, 33)
+    assert_close(actual.forward(to_tl(x)), layer.double()(x.double()), atol=1e-5)
+
+
+def test_linear_bias_is_never_ignored():
+    with pytest.raises(ValueError, match="bias"):
+        load(tl.Linear(3, 2), weights_of(nn.Linear(3, 2)))
+    with pytest.raises(ValueError, match="bias"):
+        load(tl.Linear(3, 2, bias=True), weights_of(nn.Linear(3, 2, bias=False)))
+
+
 @pytest.mark.parametrize("embed_dim,hidden_dim", [(8, 16), (16, 40), (33, 17)])
 def test_feedforward(embed_dim, hidden_dim):
     layer = randomize(reference.FeedForward(embed_dim, hidden_dim))

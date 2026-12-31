@@ -167,9 +167,13 @@ FloatTensor pyMatmul(const FloatTensor &input, const FloatTensor &other) {
     return evaluate(matmul(input, other));
 }
 
-FloatTensor pyLinear(const FloatTensor &input, const FloatTensor &weight) {
+FloatTensor pyLinear(const FloatTensor &input, const FloatTensor &weight, const FloatTensor *bias) {
     requireRank("weight", weight, 2);
     requireLastDim("input", input, weight.shape()[1]);
+    if (bias != nullptr) {
+        requireShape("bias", *bias, Shape(weight.shape()[0]));
+        return evaluate(linear(input, weight, *bias));
+    }
     return evaluate(linear(input, weight));
 }
 
@@ -296,7 +300,7 @@ struct PyTransformerCache {
 template <class DType>
 class PyLinear {
  public:
-    PyLinear(int inFeatures, int outFeatures) : m_layer(positive("in_features", inFeatures), positive("out_features", outFeatures)) {}
+    PyLinear(int inFeatures, int outFeatures, bool bias) : m_layer(positive("in_features", inFeatures), positive("out_features", outFeatures), bias) {}
 
     FloatTensor forward(const FloatTensor &input) {
         requireLastDim("input", input, m_layer.inFeatures());
@@ -469,8 +473,8 @@ TransformerConfig makeConfig(int embedDim, int hiddenDim, int numLayers, int num
 template <class DType>
 void bindLayers(py::module_ &m) {
     // Constructors take sizes and initialize random weights; load_state_dict replaces them.
-    py::class_<PyLinear<DType>> linearClass(m, "Linear", "Linear layer without bias.");
-    linearClass.def(py::init<int, int>(), py::arg("in_features"), py::arg("out_features"))
+    py::class_<PyLinear<DType>> linearClass(m, "Linear", "Linear layer. Unlike in PyTorch, bias is off by default.");
+    linearClass.def(py::init<int, int, bool>(), py::arg("in_features"), py::arg("out_features"), py::arg("bias") = false)
         .def_property_readonly("weight", &PyLinear<DType>::weight, "A copy of the weight (out_features, in_features).")
         .def("forward", &PyLinear<DType>::forward, py::arg("input"));
     bindModule<PyLinear<DType>>(linearClass);
@@ -554,7 +558,7 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def("__repr__", [](const FloatTensor &self) { return "Tensor(shape=" + str(self.shape()) + ", dtype=float32)"; });
 
     m.def("matmul", &pyMatmul, py::arg("input"), py::arg("other"), "Matrix product of input (..., n) and other (n, m), as torch.matmul.");
-    m.def("linear", &pyLinear, py::arg("input"), py::arg("weight"), "input (..., in_features) @ weight.T, as F.linear without bias.");
+    m.def("linear", &pyLinear, py::arg("input"), py::arg("weight"), py::arg("bias") = py::none(), "input (..., in_features) @ weight.T + bias, as F.linear.");
     m.def("rms_norm", &pyRmsNorm, py::arg("input"), py::arg("weight"), py::arg("eps") = 1e-5F, "RMS normalization of the last dimension.");
     m.def("silu", [](const FloatTensor &input) { return evaluate(silu(input)); }, py::arg("input"));
     m.def("softmax", &pySoftmax, py::arg("input"));

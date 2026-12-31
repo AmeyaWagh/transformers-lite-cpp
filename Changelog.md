@@ -6,6 +6,7 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 
 ### Added
 
+- Bias for `Linear` and `linear()`, as in PyTorch, but off by default: `Linear<CPU, float>(in, out, /*bias=*/true)`. Also in Python.
 - `[]` with `Slice`, to read or change part of a tensor: `x[{Slice(), Slice(2, 5)}] = y` is `x[:, 2:5] = y` in Python.
 - `unflatten` and `flatten` for tensors, as in PyTorch, except that they never copy. Also in Python.
 - Qwen3 models: `AutoModel`, and `Qwen3Tokenizer`, which `AutoTokenizer` returns. For other models too, `MultiheadAttention`, `TransformerBlock` and `TransformerConfig` have two new settings: the size of each head (`headDim`, `head_dim`), and an `RMSNorm` for queries and keys (`qkNorm`, `qk_norm`). The defaults are Llama's, as before. Also in Python.
