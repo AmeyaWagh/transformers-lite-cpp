@@ -14,6 +14,8 @@ struct TransformerConfig {
     int seq_len = 0;      // maximum sequence length
     RopeConfig rope = {};
     float norm_eps = 1e-5F; // see RMSNorm
+    int head_dim = 0;       // size of each head; 0 means embed_dim / num_heads
+    bool qk_norm = false;   // normalize queries and keys, as Qwen3 does, see MultiheadAttention
 };
 
 } // namespace transformers_lite

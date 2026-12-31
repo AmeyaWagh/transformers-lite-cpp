@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -45,12 +46,13 @@ class BaseTokenizer {
      * Names of special tokens in the text, such as "</s>", are treated like any other text. So what a user types can't
      * end a message or start a new one. (Hugging Face turns them into the special tokens.)
      *
-     * @param addBos start with the token that marks the beginning of a text, which models expect once at the start
+     * @param addBos start with the token that marks the beginning of a text, which models expect once at the start. Without
+     *        effect if the model has no such token
      */
     [[nodiscard]] auto encode(std::string_view text, bool addBos = true) const -> std::vector<int> {
         std::vector<int> tokens;
-        if (addBos) {
-            tokens.push_back(m_bos);
+        if (addBos && m_bos) {
+            tokens.push_back(*m_bos);
         }
         append(tokens, encodeText(text));
         return tokens;
@@ -87,9 +89,6 @@ class BaseTokenizer {
         return encodeChat(user, system, isFirst);
     }
 
-    /** @brief The token that marks the beginning of a text. */
-    [[nodiscard]] auto bosToken() const -> int { return m_bos; }
-
     /** @brief Tokens with which a model ends its text or its reply. The last one ends a reply in a chat. */
     [[nodiscard]] auto stopTokens() const -> const std::vector<int> & { return m_stop_tokens; }
 
@@ -97,12 +96,15 @@ class BaseTokenizer {
 
  protected:
     /**
-     * @param bos         name of the special token that marks the beginning of a text
+     * @param bos         name of the special token that marks the beginning of a text, or "" if the model has none
      * @param stopTokens  names of the special tokens that end a text; those that the model doesn't have are left out
      * @param isChatModel whether the model knows the format of encodeChat()
      */
     BaseTokenizer(const Vocabulary &vocabulary, const std::string &bos, const std::vector<std::string> &stopTokens, bool isChatModel)
-        : m_ids(vocabulary.tokens), m_special_tokens(vocabulary.special_tokens), m_bos(specialToken(bos)), m_is_chat_model(isChatModel) {
+        : m_ids(vocabulary.tokens), m_special_tokens(vocabulary.special_tokens), m_is_chat_model(isChatModel) {
+        if (!bos.empty()) {
+            m_bos = specialToken(bos);
+        }
         for (const auto &[name, id] : vocabulary.tokens) {
             m_names.resize(std::max(m_names.size(), static_cast<size_t>(id) + 1));
             m_names[static_cast<size_t>(id)] = m_special_tokens.contains(name) ? "" : name;
@@ -159,6 +161,23 @@ class BaseTokenizer {
         return tokens;
     }
 
+    /**
+     * @brief Turn a word into tokens, for vocabularies whose tokens are bytes.
+     *
+     * If the whole word is in the vocabulary, that is its token. Otherwise this starts from the bytes of the word, which are
+     * always in the vocabulary, and joins them with mergePairs().
+     */
+    [[nodiscard]] auto encodeWord(const std::string &word) const -> std::vector<int> {
+        if (hasToken(word)) {
+            return {tokenId(word)};
+        }
+        std::vector<int> bytes;
+        for (const char byte : word) {
+            bytes.push_back(tokenId(std::string(1, byte)));
+        }
+        return mergePairs(bytes);
+    }
+
     [[nodiscard]] auto hasToken(const std::string &name) const -> bool { return m_ids.contains(name); }
 
     /** @brief The id of a token. Throws std::runtime_error if there is no such token. */
@@ -209,7 +228,7 @@ class BaseTokenizer {
     std::unordered_map<std::string, int> m_special_tokens; // by name
     std::vector<std::string> m_names;                      // by id
     std::unordered_map<uint64_t, Merge> m_merges;          // by pairKey()
-    int m_bos;
+    std::optional<int> m_bos;
     std::vector<int> m_stop_tokens;
     bool m_is_chat_model;
 };

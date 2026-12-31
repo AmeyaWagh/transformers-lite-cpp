@@ -1,4 +1,4 @@
-// Chat with a Llama 2 or Llama 3 model on your own computer. See example/README.md.
+// Chat with a Llama 2, Llama 3 or Qwen3 model on your own computer. See example/README.md.
 #include <cstdlib>
 #include <exception>
 #include <iostream>
@@ -15,7 +15,7 @@ namespace {
 
 constexpr const char *kUsage = R"(Usage: llama_chat MODEL_DIR [options]
 
-MODEL_DIR is a Llama 2 or Llama 3 chat model downloaded from Hugging Face.
+MODEL_DIR is a Llama 2, Llama 3 or Qwen3 chat model downloaded from Hugging Face.
 
   --system TEXT      instructions for the whole conversation
   --prompt TEXT      answer this message and exit
@@ -77,7 +77,7 @@ void run(const std::string &modelDir, std::map<std::string, std::string> options
     std::cout << "Type a message, or press Ctrl+D to quit.\n";
     std::string message;
     while (std::cout << "\nYou: " << std::flush && std::getline(std::cin, message)) {
-        std::cout << "\nLlama: ";
+        std::cout << "\nModel: ";
         chat.answer(message);
     }
     std::cout << "\n";

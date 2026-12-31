@@ -89,11 +89,13 @@ void requireIndex(const std::string &name, int index, size_t size) {
     }
 }
 
-void requireHeads(int embedDim, int numHeads, int numKvHeads) {
+/** headDim is 0 for embedDim / numHeads. */
+void requireHeads(int embedDim, int numHeads, int numKvHeads, int headDim) {
     require(numHeads > 0 && numKvHeads > 0, "num_heads and num_kv_heads must be positive");
-    require(embedDim % numHeads == 0, "embed_dim must be divisible by num_heads");
     require(numHeads % numKvHeads == 0, "num_heads must be divisible by num_kv_heads");
-    require((embedDim / numHeads) % 2 == 0, "head_dim (embed_dim / num_heads) must be even for RoPE");
+    require(headDim >= 0, "head_dim must not be negative");
+    require(headDim > 0 || embedDim % numHeads == 0, "embed_dim must be divisible by num_heads, unless head_dim is given");
+    require((headDim > 0 ? headDim : embedDim / numHeads) % 2 == 0, "head_dim must be even for RoPE");
 }
 
 // ── Views ─────────────────────────────────────────────────────────────────────
@@ -352,17 +354,18 @@ class PyFeedForward {
     FeedForward<CPU, DType> m_layer;
 };
 
-/** @brief Key/value width per position, after validating the head configuration. */
-size_t checkedKvDim(size_t embedDim, int numHeads, int numKvHeads) {
-    requireHeads(static_cast<int>(embedDim), numHeads, numKvHeads);
-    return embedDim / static_cast<size_t>(numHeads) * static_cast<size_t>(numKvHeads);
+/** @brief Check a head_dim argument, where None and 0 mean embed_dim / num_heads. */
+size_t toHeadDim(std::optional<int> headDim) {
+    return headDim.value_or(0) == 0 ? 0 : positive("head_dim", *headDim);
 }
 
 template <class DType>
 class PyMultiheadAttention {
  public:
-    PyMultiheadAttention(int embedDim, int numHeads, std::optional<int> numKvHeads, const RopeConfig &rope)
-        : m_layer(positive("embed_dim", embedDim), positive("num_heads", numHeads), positive("num_kv_heads", numKvHeads.value_or(numHeads)), rope) {}
+    PyMultiheadAttention(int embedDim, int numHeads, std::optional<int> numKvHeads, const RopeConfig &rope, std::optional<int> headDim, bool qkNorm,
+                         float normEps)
+        : m_layer(positive("embed_dim", embedDim), positive("num_heads", numHeads), positive("num_kv_heads", numKvHeads.value_or(numHeads)), rope,
+                  toHeadDim(headDim), qkNorm, normEps) {}
 
     FloatTensor forward(const FloatTensor &query, const FloatTensor &key, const FloatTensor &value, PyKVCache &cache, int pos) {
         const size_t count = cache.checkInput("query", query, m_layer.embedDim(), m_layer.kvDim());
@@ -379,9 +382,10 @@ class PyMultiheadAttention {
 template <class DType>
 class PyTransformerBlock {
  public:
-    PyTransformerBlock(int embedDim, int numHeads, int numKvHeads, int hiddenDim, const RopeConfig &rope, float normEps)
+    PyTransformerBlock(int embedDim, int numHeads, int numKvHeads, int hiddenDim, const RopeConfig &rope, float normEps, std::optional<int> headDim,
+                       bool qkNorm)
         : m_layer(positive("embed_dim", embedDim), positive("num_heads", numHeads), positive("num_kv_heads", numKvHeads), positive("hidden_dim", hiddenDim),
-                  rope, normEps) {}
+                  rope, normEps, toHeadDim(headDim), qkNorm) {}
 
     FloatTensor forward(const FloatTensor &input, PyKVCache &cache, int pos) {
         const size_t count = cache.checkInput("input", input, m_layer.embedDim(), m_layer.kvDim());
@@ -412,7 +416,8 @@ class PyTransformer {
             return m_position.advance(pos, count, [&]() -> const FloatTensor & { return m_layer.forward(tokens, pos); });
         }
         require(cache->caches.size() == static_cast<size_t>(m_config.num_layers), "cache has a different number of layers than the model");
-        const size_t kv_dim = checkedKvDim(static_cast<size_t>(m_config.embed_dim), m_config.num_heads, m_config.num_kv_heads);
+        const int head_dim = m_config.head_dim > 0 ? m_config.head_dim : m_config.embed_dim / m_config.num_heads;
+        const auto kv_dim = static_cast<size_t>(head_dim * m_config.num_kv_heads);
         const size_t batch_size = rank == 2 ? tokens.shape()[0] : 1;
         requireShape("cache", cache->caches.front().keys, Shape(batch_size, static_cast<size_t>(m_config.seq_len), kv_dim));
         return cache->position.advance(pos, count, [&]() -> const FloatTensor & { return m_layer.forward(tokens, pos, cache->caches); });
@@ -428,11 +433,11 @@ class PyTransformer {
 };
 
 TransformerConfig makeConfig(int embedDim, int hiddenDim, int numLayers, int numHeads, int numKvHeads, int vocabSize, int seqLen, const RopeConfig &rope,
-                             float normEps) {
+                             float normEps, std::optional<int> headDim, bool qkNorm) {
     for (const int value : {embedDim, hiddenDim, numLayers, numHeads, numKvHeads, vocabSize, seqLen}) {
         require(value > 0, "all TransformerConfig values must be positive");
     }
-    requireHeads(embedDim, numHeads, numKvHeads);
+    requireHeads(embedDim, numHeads, numKvHeads, headDim.value_or(0));
     require(normEps >= 0, "norm_eps must not be negative");
     (void)ropeFrequencies<CPU, float>(2, rope); // checks the settings
     return {.embed_dim = embedDim,
@@ -443,7 +448,9 @@ TransformerConfig makeConfig(int embedDim, int hiddenDim, int numLayers, int num
             .vocab_size = vocabSize,
             .seq_len = seqLen,
             .rope = rope,
-            .norm_eps = normEps};
+            .norm_eps = normEps,
+            .head_dim = headDim.value_or(0),
+            .qk_norm = qkNorm};
 }
 
 /** @brief Add the classes for all layers with weights of one type to a module. */
@@ -471,8 +478,9 @@ void bindLayers(py::module_ &m) {
 
     py::class_<PyMultiheadAttention<DType>> pyMultiheadAttention(m, "MultiheadAttention", "Multi-head self-attention with RoPE and a KV cache.");
     pyMultiheadAttention
-        .def(py::init<int, int, std::optional<int>, const RopeConfig &>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads") = py::none(),
-             py::arg("rope") = RopeConfig{})
+        .def(py::init<int, int, std::optional<int>, const RopeConfig &, std::optional<int>, bool, float>(), py::arg("embed_dim"), py::arg("num_heads"),
+             py::arg("num_kv_heads") = py::none(), py::arg("rope") = RopeConfig{}, py::arg("head_dim") = py::none(), py::arg("qk_norm") = false,
+             py::arg("norm_eps") = 1e-5F)
         .def_property_readonly("kv_dim", &PyMultiheadAttention<DType>::kvDim, "Key/value width, for creating a KVCache.")
         .def("forward", &PyMultiheadAttention<DType>::forward, py::arg("query"), py::arg("key"), py::arg("value"), py::arg("cache"), py::arg("pos"),
              "Causal attention for (embed_dim,), (seq, embed_dim) or (batch, seq, embed_dim) starting at position pos. For self-attention, pass the same "
@@ -481,8 +489,9 @@ void bindLayers(py::module_ &m) {
 
     py::class_<PyTransformerBlock<DType>> pyTransformerBlock(m, "TransformerBlock");
     pyTransformerBlock
-        .def(py::init<int, int, int, int, const RopeConfig &, float>(), py::arg("embed_dim"), py::arg("num_heads"), py::arg("num_kv_heads"),
-             py::arg("hidden_dim"), py::arg("rope") = RopeConfig{}, py::arg("norm_eps") = 1e-5F)
+        .def(py::init<int, int, int, int, const RopeConfig &, float, std::optional<int>, bool>(), py::arg("embed_dim"), py::arg("num_heads"),
+             py::arg("num_kv_heads"), py::arg("hidden_dim"), py::arg("rope") = RopeConfig{}, py::arg("norm_eps") = 1e-5F, py::arg("head_dim") = py::none(),
+             py::arg("qk_norm") = false)
         .def_property_readonly("kv_dim", &PyTransformerBlock<DType>::kvDim, "Key/value width, for creating a KVCache.")
         .def("forward", &PyTransformerBlock<DType>::forward, py::arg("input"), py::arg("cache"), py::arg("pos"));
     bindModule<PyTransformerBlock<DType>>(pyTransformerBlock);
@@ -578,7 +587,8 @@ PYBIND11_MODULE(transformers_lite, m) {
 
     py::class_<TransformerConfig>(m, "TransformerConfig")
         .def(py::init(&makeConfig), py::kw_only(), py::arg("embed_dim"), py::arg("hidden_dim"), py::arg("num_layers"), py::arg("num_heads"),
-             py::arg("num_kv_heads"), py::arg("vocab_size"), py::arg("seq_len"), py::arg("rope") = RopeConfig{}, py::arg("norm_eps") = 1e-5F)
+             py::arg("num_kv_heads"), py::arg("vocab_size"), py::arg("seq_len"), py::arg("rope") = RopeConfig{}, py::arg("norm_eps") = 1e-5F,
+             py::arg("head_dim") = py::none(), py::arg("qk_norm") = false)
         .def_readonly("embed_dim", &TransformerConfig::embed_dim)
         .def_readonly("hidden_dim", &TransformerConfig::hidden_dim)
         .def_readonly("num_layers", &TransformerConfig::num_layers)
@@ -587,7 +597,9 @@ PYBIND11_MODULE(transformers_lite, m) {
         .def_readonly("vocab_size", &TransformerConfig::vocab_size)
         .def_readonly("seq_len", &TransformerConfig::seq_len)
         .def_readonly("rope", &TransformerConfig::rope)
-        .def_readonly("norm_eps", &TransformerConfig::norm_eps);
+        .def_readonly("norm_eps", &TransformerConfig::norm_eps)
+        .def_readonly("head_dim", &TransformerConfig::head_dim, "Size of each head; 0 means embed_dim / num_heads.")
+        .def_readonly("qk_norm", &TransformerConfig::qk_norm);
 
     // The layers are in this module with float32 weights, and in a submodule for each other weight type.
     bindLayers<float>(m);

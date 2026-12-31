@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -11,6 +12,7 @@
 #include "kv_cache.hpp"
 #include "linear.hpp"
 #include "module.hpp"
+#include "rms_norm.hpp"
 
 namespace transformers_lite {
 
@@ -31,6 +33,7 @@ class MultiheadAttention : public Module<Device, DType> {
     using View = TensorView<ComputeType<DType>>;
     using KVCache = transformers_lite::KVCache<Device, ComputeType<DType>>;
     using Linear = transformers_lite::Linear<Device, DType>;
+    using RMSNorm = transformers_lite::RMSNorm<Device, DType>;
 
  public:
     /**
@@ -40,23 +43,39 @@ class MultiheadAttention : public Module<Device, DType> {
      * @param numHeads number of query heads
      * @param numKvHeads number of key/value heads; fewer than numHeads gives grouped-query attention
      * @param rope settings of the position embedding
+     * @param headDim size of each head; 0 means embedDim / numHeads
+     * @param qkNorm normalize each head of the queries and keys with an RMSNorm, before RoPE. This keeps the attention scores
+     *        from growing too large in training
+     * @param normEps see RMSNorm, only used with qkNorm
      * @throws std::invalid_argument if the sizes do not divide evenly
      */
-    MultiheadAttention(size_t embedDim, size_t numHeads, size_t numKvHeads, const RopeConfig &rope = {})
-        : m_num_heads(numHeads), m_num_kv_heads(numKvHeads), m_head_dim(checkedHeadDim(embedDim, numHeads, numKvHeads)), m_wq(embedDim, embedDim),
-          m_wk(embedDim, numKvHeads * m_head_dim), m_wv(embedDim, numKvHeads * m_head_dim), m_wo(embedDim, embedDim), m_att(Shape(numHeads, 0)),
-          m_out(Shape(embedDim)), m_frequencies(ropeFrequencies<Device, ComputeType<DType>>(m_head_dim, rope)) {}
+    MultiheadAttention(size_t embedDim, size_t numHeads, size_t numKvHeads, const RopeConfig &rope = {}, size_t headDim = 0, bool qkNorm = false,
+                       float normEps = 1e-5F)
+        : m_num_heads(numHeads), m_num_kv_heads(numKvHeads), m_head_dim(checkedHeadDim(embedDim, numHeads, numKvHeads, headDim)),
+          m_wq(embedDim, numHeads * m_head_dim), m_wk(embedDim, numKvHeads * m_head_dim), m_wv(embedDim, numKvHeads * m_head_dim),
+          m_wo(numHeads * m_head_dim, embedDim), m_att(Shape(numHeads, 0)), m_out(Shape(numHeads * m_head_dim)),
+          m_frequencies(ropeFrequencies<Device, ComputeType<DType>>(m_head_dim, rope)) {
+        if (qkNorm) {
+            m_q_norm.emplace(m_head_dim, normEps);
+            m_k_norm.emplace(m_head_dim, normEps);
+        }
+    }
 
     /** @brief Same, with one key/value head per query head. */
     MultiheadAttention(size_t embedDim, size_t numHeads) : MultiheadAttention(embedDim, numHeads, numHeads) {}
 
-    /** @brief Views of all weights by name: "wq.weight", "wk.weight", "wv.weight" and "wo.weight". Valid while this layer exists. */
+    /** @brief Views of all weights by name: "wq.weight", "wk.weight", "wv.weight" and "wo.weight". With qkNorm also "q_norm.weight" and
+     * "k_norm.weight", which all heads share. Valid while this layer exists. */
     [[nodiscard]] auto stateDict() const -> StateDict override {
         StateDict weights;
         weights.addLayerWeights("wq", m_wq.stateDict());
         weights.addLayerWeights("wk", m_wk.stateDict());
         weights.addLayerWeights("wv", m_wv.stateDict());
         weights.addLayerWeights("wo", m_wo.stateDict());
+        if (m_q_norm) {
+            weights.addLayerWeights("q_norm", m_q_norm->stateDict());
+            weights.addLayerWeights("k_norm", m_k_norm->stateDict());
+        }
         return weights;
     }
 
@@ -110,7 +129,21 @@ class MultiheadAttention : public Module<Device, DType> {
         return x.view(Shape(batchSize(x.shape()), seqLen(x.shape()), heads, m_head_dim)).transpose(1, 2);
     }
 
-    /** @brief Project key and value into the cache from position pos on. Applies RoPE to the new keys and to q. */
+    /** @brief Normalize each head of q and k if this layer does that, then add their positions with RoPE. Both in place. */
+    void normalizeAndRotate(Tensor &q, Tensor &k, int pos) {
+        if (m_q_norm) {
+            normalizeHeads(q, *m_q_norm);
+            normalizeHeads(k, *m_k_norm);
+        }
+        q = rope(q, k, pos, m_frequencies);
+    }
+
+    void normalizeHeads(Tensor &x, const RMSNorm &norm) const {
+        Tensor heads(x.view(Shape(x.size() / m_head_dim, m_head_dim))); // the same memory, with one head per row
+        heads = rmsNorm(heads, norm.weight(), norm.eps());
+    }
+
+    /** @brief Project key and value into the cache from position pos on. Normalizes and rotates the new keys and q. */
     void addToCache(Tensor &q, const Tensor &key, const Tensor &value, KVCache &cache, int pos) {
         const size_t batch_size = batchSize(key.shape());
         if (batch_size == 1) {
@@ -120,13 +153,13 @@ class MultiheadAttention : public Module<Device, DType> {
             Tensor v(View(cache.values.slice(0, pos).data(), rows));
             k = linear(key, m_wk.weight());
             v = linear(value, m_wv.weight());
-            q = rope(q, k, pos, m_frequencies);
+            normalizeAndRotate(q, k, pos);
             return;
         }
 
         Tensor &k = m_wk(key);
         const Tensor &v = m_wv(value);
-        q = rope(q, k, pos, m_frequencies);
+        normalizeAndRotate(q, k, pos);
         for (size_t b = 0; b < batch_size; ++b) {
             const View k_rows = k.slice(b);
             const View v_rows = v.slice(b);
@@ -141,8 +174,9 @@ class MultiheadAttention : public Module<Device, DType> {
         if (m_att.shape()[0] < heads || m_att.shape()[1] < cache.seqLen()) {
             m_att.reShape(Shape(std::max(m_att.shape()[0], heads), std::max(m_att.shape()[1], cache.seqLen())));
         }
-        if (m_out.shape() != queryShape) {
-            m_out.reShape(queryShape);
+        const Shape out_shape = queryShape.withLastDim(m_num_heads * m_head_dim);
+        if (m_out.shape() != out_shape) {
+            m_out.reShape(out_shape);
         }
     }
 
@@ -164,15 +198,18 @@ class MultiheadAttention : public Module<Device, DType> {
         }
     }
 
-    static auto checkedHeadDim(size_t embedDim, size_t numHeads, size_t numKvHeads) -> size_t {
-        if (numHeads == 0 || numKvHeads == 0 || embedDim % numHeads != 0 || numHeads % numKvHeads != 0) {
-            throw std::invalid_argument("MultiheadAttention: embedDim (" + std::to_string(embedDim) + ") must be a multiple of numHeads (" +
-                                        std::to_string(numHeads) + "), and numHeads a multiple of numKvHeads (" + std::to_string(numKvHeads) + ")");
+    static auto checkedHeadDim(size_t embedDim, size_t numHeads, size_t numKvHeads, size_t headDim) -> size_t {
+        if (numHeads == 0 || numKvHeads == 0 || numHeads % numKvHeads != 0) {
+            throw std::invalid_argument("MultiheadAttention: numHeads (" + std::to_string(numHeads) + ") must be a multiple of numKvHeads (" +
+                                        std::to_string(numKvHeads) + ")");
         }
-        const size_t head_dim = embedDim / numHeads;
+        if (headDim == 0 && embedDim % numHeads != 0) {
+            throw std::invalid_argument("MultiheadAttention: embedDim (" + std::to_string(embedDim) + ") must be a multiple of numHeads (" +
+                                        std::to_string(numHeads) + "), unless headDim is given");
+        }
+        const size_t head_dim = headDim == 0 ? embedDim / numHeads : headDim;
         if (head_dim == 0 || head_dim % 2 != 0) {
-            throw std::invalid_argument("MultiheadAttention: head dimension (embedDim / numHeads) must be positive and even for RoPE, got " +
-                                        std::to_string(head_dim));
+            throw std::invalid_argument("MultiheadAttention: head dimension must be positive and even for RoPE, got " + std::to_string(head_dim));
         }
         return head_dim;
     }
@@ -180,12 +217,14 @@ class MultiheadAttention : public Module<Device, DType> {
     size_t m_num_heads;
     size_t m_num_kv_heads;
     size_t m_head_dim;
-    Linear m_wq;          // embed_dim -> num_heads * head_dim
-    Linear m_wk;          // embed_dim -> kv_dim
-    Linear m_wv;          // embed_dim -> kv_dim
-    Linear m_wo;          // num_heads * head_dim -> embed_dim
+    Linear m_wq;                     // embed_dim -> num_heads * head_dim
+    Linear m_wk;                     // embed_dim -> kv_dim
+    Linear m_wv;                     // embed_dim -> kv_dim
+    Linear m_wo;                     // num_heads * head_dim -> embed_dim
+    std::optional<RMSNorm> m_q_norm; // (head_dim,), only with qkNorm
+    std::optional<RMSNorm> m_k_norm;
     Tensor m_att;         // (batch * num_heads, seq_len) of the largest call so far, scratch
-    Tensor m_out;         // same shape as the last query, concatenated heads
+    Tensor m_out;         // (..., num_heads * head_dim) for the last query, concatenated heads
     Tensor m_frequencies; // of the position embedding, (head_dim / 2,)
 };
 
