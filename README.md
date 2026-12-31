@@ -6,7 +6,6 @@
 
 transformers-lite is a header-only C++20 library with PyTorch-like layers. It is made for researchers and tinkerers who want to implement a model themselves and learn how it works.
 
-> [!IMPORTANT]
 > **This is not yet another LLM inference engine.** An engine runs models for you, as fast as possible. This library helps you write a model yourself, and understand every step of it. If you just want to chat with a model, [other projects](#something-else-may-suit-you-better) do that better.
 
 With transformers-lite, you:
