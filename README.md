@@ -14,7 +14,7 @@ This is not another LLM inference engine. An engine runs models for you; this li
 
 Everything is ordinary C++ that you can read, change and step through in a debugger. There is nothing to install or link: the library needs only the C++ standard library, so your model fits into any C++ project.
 
-**Contents:** [Write a model](#write-a-model) · [Run Llama](#run-llama) · [Add it to your project](#add-it-to-your-project) · [Coming from PyTorch](#coming-from-pytorch) · [Tensors](#tensors) · [Layers and models](#layers-and-models) · [Your own ops and layers](#your-own-ops-and-layers) · [Building and speed](#building-and-speed) · [Development](#development)
+**Contents:** [Write a model](#write-a-model) · [Run Llama and Qwen3](#run-llama-and-qwen3) · [Add it to your project](#add-it-to-your-project) · [Coming from PyTorch](#coming-from-pytorch) · [Tensors](#tensors) · [Layers and models](#layers-and-models) · [Your own ops and layers](#your-own-ops-and-layers) · [Building and speed](#building-and-speed) · [Development](#development)
 
 ## Write a model
 
@@ -75,7 +75,7 @@ class LlamaMLP : public Module<CPU, float> {
 
 ### 2. Load its pre-trained weights
 
-`Checkpoint` reads Hugging Face's `safetensors` files. Tell it which weight goes where: on the left the name in your layer, on the right the name in the file. This uses the first layer of Llama 3.2 1B (see [below](#run-llama) for how to download it):
+`Checkpoint` reads Hugging Face's `safetensors` files. Tell it which weight goes where: on the left the name in your layer, on the right the name in the file. This uses the first layer of Llama 3.2 1B (see [below](#run-llama-and-qwen3) for how to download it):
 
 ```cpp
 LlamaMLP mlp(2048, 8192); // the sizes of Llama 3.2 1B
@@ -159,9 +159,9 @@ The library's own [`Transformer`](include/transformers-lite/layers/transformer.h
 
 If you load attention weights from Hugging Face yourself, note that it orders the rows of `q_proj` and `k_proj` differently. `reorderForRope` in [`hf_loader.hpp`](include/transformers-lite/hf/hf_loader.hpp) explains and converts this. `AutoModel`, in the next section, does it for you.
 
-## Run Llama
+## Run Llama and Qwen3
 
-Llama 2 and Llama 3 are included, as complete examples that you can take apart. Download a model from Hugging Face; this copy of Llama 3.2 1B needs no account (2.5 GB):
+Llama 2, Llama 3 and Qwen3 are included, as complete examples that you can take apart. Download a model from Hugging Face; this copy of Llama 3.2 1B needs no account (2.5 GB):
 
 ```bash
 pip install huggingface_hub
@@ -193,12 +193,35 @@ Or chat with it, using the program in [`example/`](example/README.md):
 ```bash
 cmake -S . -B build-release -DBUILD_EXAMPLES=ON -DENABLE_ASAN=OFF
 cmake --build build-release
-./build-release/example/llama_chat ./Llama-3.2-1B-Instruct
+./build-release/example/llm_chat ./Llama-3.2-1B-Instruct
 ```
 
 - The weights keep the type they are stored in, `bfloat16`, `float16` or `float`. Other models, and quantized ones, give an error.
 - `AutoModel` returns logits, like `AutoModelForCausalLM` in Python.
 - To learn how text becomes tokens, read [`llama2_tokenizer.hpp`](include/transformers-lite/text_tokenizers/llama2_tokenizer.hpp). It explains each step with an example.
+
+### From Llama to Qwen3
+
+Qwen3 shows how small the step to another model can be. Its blocks are Llama's, except for two changes in attention: each head has its own size, `head_dim`, and queries and keys go through an `RMSNorm` before RoPE. Both are settings of `TransformerConfig`:
+
+```cpp
+TransformerConfig config{.embed_dim = 1024, .hidden_dim = 3072, .num_layers = 28, .num_heads = 16, .num_kv_heads = 8, .vocab_size = 151936, .seq_len = 4096};
+config.rope.theta = 1000000;
+config.norm_eps = 1e-6f;
+config.head_dim = 128;  // Llama: embed_dim / num_heads, which would be 64 here
+config.qk_norm = true;  // Llama: false
+```
+
+It is also a good example of why to check each step against the original. Hugging Face orders the rows of query and key weights differently, so `AutoModel` reorders them, and the weights of the two new norms need the same. Without that, the model still runs, but it writes nonsense.
+
+To run it, download the weights of Qwen3 0.6B (1.5 GB, no account needed) and chat with the program built above:
+
+```bash
+hf download Qwen/Qwen3-0.6B --include "*.json" --include "*.safetensors" --local-dir ./Qwen3-0.6B
+./build-release/example/llm_chat ./Qwen3-0.6B
+```
+
+In your own code, pass `"./Qwen3-0.6B"` to `AutoModel` and `AutoTokenizer`. The chat format turns off thinking.
 
 **Something else may suit you better:** to just chat with a model, use [Ollama](https://ollama.com). For GPUs, 4-bit weights or large language models, use [llama.cpp](https://github.com/ggml-org/llama.cpp). To run a model in C++ without reading or changing it, export it to [ONNX Runtime](https://onnxruntime.ai).
 
@@ -236,6 +259,7 @@ Arguments have PyTorch's names and order where there is a counterpart: `embed_di
 
 The main differences:
 
+- `MultiheadAttention` can also normalize queries and keys (`qkNorm`) and have heads of any even size (`headDim`), as Qwen3 needs.
 - `MultiheadAttention` is always causal, applies rotary position embeddings (RoPE), and takes a `KVCache` and a position. Its weights are named `wq`, `wk`, `wv` and `wo`.
 - `TransformerBlock` is a Llama-style decoder block: RMSNorm, attention, RMSNorm, then a SwiGLU `FeedForward`, each half with a residual connection. There is no encoder or cross-attention.
 - There are no gradients, bias, dropout or attention masks.

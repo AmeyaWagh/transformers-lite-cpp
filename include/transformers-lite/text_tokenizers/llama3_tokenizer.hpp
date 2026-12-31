@@ -26,7 +26,7 @@ struct Llama3TokenizerOptions {
  *
  *  2. If a whole word is in the vocabulary, that is its token. Here this is so for all words except " llamas".
  *
- *  3. Otherwise start from the bytes of the word, and join them, see mergePairs(). All 256 bytes are in the vocabulary,
+ *  3. Otherwise start from the bytes of the word, and join them, see encodeWord() and mergePairs(). All 256 bytes are in the vocabulary,
  *     so any text can be encoded:
  *
  *         [ ]  [l]  [l]  [a]  [m]  [a]  [s]   →   [ ll]  [amas]
@@ -54,13 +54,13 @@ class Llama3Tokenizer : public BaseTokenizer {
      *
      *  1. The end of a short form: 's 't 're 've 'm 'll 'd
      *  2. Letters, with at most one space or other character in front: "llamas", " llamas", "(llamas"
-     *  3. One to three digits: "123", "45"
+     *  3. Digits, at most maxDigits of them: "123", "45"
      *  4. Other characters, with at most one space in front and any newlines after them: "!", " ...\n"
      *  5. Whitespace up to its last newline. If it has none, all of it except one space, which goes to the next word
      *
      * Llama 3 defines this by a regular expression. std::regex can't run it, as it doesn't know the letters of all languages.
      */
-    [[nodiscard]] static auto splitWords(std::string_view text) -> std::vector<std::string> {
+    [[nodiscard]] static auto splitWords(std::string_view text, size_t maxDigits = 3) -> std::vector<std::string> {
         const std::vector<Utf8Char> characters = decodeUtf8(text);
         std::string types; // one for each character
         for (const Utf8Char &character : characters) {
@@ -69,7 +69,7 @@ class Llama3Tokenizer : public BaseTokenizer {
 
         std::vector<std::string> words;
         for (size_t start = 0; start < types.size();) {
-            const size_t end = findWordEnd(types, start);
+            const size_t end = findWordEnd(types, start, maxDigits);
             std::string word;
             for (; start < end; ++start) {
                 word += characters[start].bytes;
@@ -83,15 +83,7 @@ class Llama3Tokenizer : public BaseTokenizer {
     [[nodiscard]] auto encodeText(std::string_view text) const -> std::vector<int> override {
         std::vector<int> tokens;
         for (const std::string &word : splitWords(text)) {
-            if (hasToken(word)) {
-                tokens.push_back(tokenId(word));
-                continue;
-            }
-            std::vector<int> bytes;
-            for (const char byte : word) {
-                bytes.push_back(tokenId(std::string(1, byte)));
-            }
-            append(tokens, mergePairs(bytes));
+            append(tokens, encodeWord(word));
         }
         return tokens;
     }
@@ -120,7 +112,7 @@ class Llama3Tokenizer : public BaseTokenizer {
         };
 
         if (isFirst) {
-            tokens.push_back(bosToken());
+            tokens.push_back(specialToken("<|begin_of_text|>"));
             if (const std::string message = m_system_prefix + strip(system); !message.empty()) {
                 addMessage("system", message);
             }
@@ -162,7 +154,7 @@ class Llama3Tokenizer : public BaseTokenizer {
     }
 
     /** Where the word that begins at start ends. The numbers are those of splitWords(). */
-    static auto findWordEnd(std::string_view types, size_t start) -> size_t {
+    static auto findWordEnd(std::string_view types, size_t start, size_t maxDigits) -> size_t {
         const auto isAt = [&](size_t i, std::string_view set) { return i < types.size() && set.find(types[i]) != std::string_view::npos; };
         const auto skip = [&](size_t i, std::string_view set) { return std::min(types.find_first_not_of(set, i), types.size()); };
 
@@ -176,7 +168,7 @@ class Llama3Tokenizer : public BaseTokenizer {
             return skip(letters, kLetters);
         }
         if (isAt(start, kDigits)) { // 3
-            return std::min(skip(start, kDigits), start + 3);
+            return std::min(skip(start, kDigits), start + maxDigits);
         }
         const size_t others = isAt(start, " ") ? start + 1 : start; // 4
         if (isAt(others, kOthers)) {

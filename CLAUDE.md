@@ -65,7 +65,7 @@ This is a **header-only C++20 library** (`namespace transformers_lite`) for tran
 | `kv_cache.hpp` | `KVCache` — one sequence's keys and values for one attention layer |
 | `init.hpp` | Random and constant weight initialization; `manualSeed` |
 | `types.hpp` | `float32_t`, `float64_t` aliases |
-| `text_tokenizers/` | `BaseTokenizer` and its implementations for Llama 2 and Llama 3. They get a `Vocabulary` and options, and know nothing about files. Uses no tensors |
+| `text_tokenizers/` | `BaseTokenizer` and its implementations for Llama 2, Llama 3 and Qwen3. They get a `Vocabulary` and options, and know nothing about files. Uses no tensors |
 | `hf/json.hpp` | `Json`, a small reader for the files of Hugging Face models, not a general JSON library |
 | `generation/generate.hpp` | `Sampler` and `generate()` |
 | `hf/hf_loader.hpp` | `AutoModel::fromPretrained(dir)` and `AutoTokenizer::fromPretrained(dir)`. `Checkpoint` copies weights from `safetensors` files into any `Module` |

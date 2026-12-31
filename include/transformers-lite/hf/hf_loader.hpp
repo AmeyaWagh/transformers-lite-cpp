@@ -29,6 +29,7 @@
 #include "../text_tokenizers/base_tokenizer.hpp"
 #include "../text_tokenizers/llama2_tokenizer.hpp"
 #include "../text_tokenizers/llama3_tokenizer.hpp"
+#include "../text_tokenizers/qwen3_tokenizer.hpp"
 #include "../text_tokenizers/unicode.hpp"
 #include "json.hpp"
 
@@ -169,7 +170,7 @@ class Checkpoint {
 
 namespace detail {
 
-[[nodiscard]] inline auto llamaRopeConfig(const Json &config) -> RopeConfig {
+[[nodiscard]] inline auto readRopeConfig(const Json &config) -> RopeConfig {
     // transformers 5 writes everything into "rope_parameters", older versions into "rope_theta" and "rope_scaling"
     const Json &parameters = config.find("rope_parameters");
     const Json &scaling = parameters.isNull() ? config.find("rope_scaling") : parameters;
@@ -192,29 +193,27 @@ namespace detail {
 }
 
 /** @brief Throw if the model uses something that Transformer doesn't have, instead of running it wrongly. */
-inline void requireSupportedLlama(const Json &config) {
+inline void requireSupported(const Json &config) {
     const auto require = [](bool isSupported, const std::string &what) {
         if (!isSupported) {
             throw std::runtime_error("config.json: " + what + " is not supported");
         }
     };
-    require(config.find("model_type").is("llama"), "a model_type other than llama");
+    require(config.find("model_type").is("llama") || config.find("model_type").is("qwen3"), "a model_type other than llama and qwen3");
     require(config.find("hidden_act").isNull() || config.find("hidden_act").is("silu"), "a hidden_act other than silu");
     require(!config.find("attention_bias").isTrue() && !config.find("mlp_bias").isTrue(), "bias");
     require(config.find("quantization_config").isNull(), "quantization");
-    const Json &head_dim = config.find("head_dim");
-    require(head_dim.isNull() || head_dim.asInt() * config["num_attention_heads"].asInt() == config["hidden_size"].asInt(),
-            "a head_dim other than hidden_size / num_attention_heads");
+    require(!config.find("use_sliding_window").isTrue(), "use_sliding_window");
 }
 
 /** @brief For each weight of Transformer, its name in a Hugging Face checkpoint. */
-[[nodiscard]] inline auto llamaWeightMapping(int numLayers, bool isTied) -> WeightMapping {
+[[nodiscard]] inline auto weightMapping(const TransformerConfig &config, bool isTied) -> WeightMapping {
     WeightMapping mapping{
         {"token_embedding_table.weight", "model.embed_tokens.weight"},
         {"rms_final.weight", "model.norm.weight"},
         {"output.weight", isTied ? "model.embed_tokens.weight" : "lm_head.weight"},
     };
-    for (int i = 0; i < numLayers; ++i) {
+    for (int i = 0; i < config.num_layers; ++i) {
         const std::string ours = "layers." + std::to_string(i) + ".";
         const std::string theirs = "model.layers." + std::to_string(i) + ".";
         for (const auto &[to, from] : std::vector<std::pair<std::string, std::string>>{
@@ -230,12 +229,16 @@ inline void requireSupportedLlama(const Json &config) {
              }) {
             mapping.emplace(ours + to + ".weight", theirs + from + ".weight");
         }
+        if (config.qk_norm) {
+            mapping.emplace(ours + "attention.q_norm.weight", theirs + "self_attn.q_norm.weight");
+            mapping.emplace(ours + "attention.k_norm.weight", theirs + "self_attn.k_norm.weight");
+        }
     }
     return mapping;
 }
 
 /**
- * @brief Put the rows of a query or key weight in the order that our rope() needs.
+ * @brief Put the rows of a query or key weight, or the values of their norms, in the order that our rope() needs.
  *
  * RoPE rotates pairs of values. Ours are next to each other in a head: (0, 1), (2, 3) and so on. Hugging Face pairs the
  * first half of the head with the second, so its rows are ordered 0, 2, 4, ... 1, 3, 5, ...
@@ -243,7 +246,7 @@ inline void requireSupportedLlama(const Json &config) {
 template <class Device, class T>
 void reorderForRope(TensorView<T> weight, size_t headDim) {
     const Tensor<Device, T> theirs = Tensor<Device, T>(weight).contiguous();
-    const size_t cols = weight.shape()[1];
+    const size_t cols = weight.size() / weight.shape()[0]; // 1 for a norm
     for (size_t row = 0; row < weight.shape()[0]; ++row) {
         const size_t in_head = row % headDim;
         const size_t from = row - in_head + (in_head / 2) + (in_head % 2 * (headDim / 2));
@@ -251,8 +254,8 @@ void reorderForRope(TensorView<T> weight, size_t headDim) {
     }
 }
 
-/** @brief The sizes and settings of a Llama model, from its config.json. */
-[[nodiscard]] inline auto llamaConfig(const Json &json, int maxSeqLen) -> TransformerConfig {
+/** @brief The sizes and settings of a model, from its config.json. */
+[[nodiscard]] inline auto readConfig(const Json &json, int maxSeqLen) -> TransformerConfig {
     const auto intOr = [&](const char *key, int fallback) { return json.find(key).isNull() ? fallback : json.find(key).asInt(); };
 
     TransformerConfig config;
@@ -263,17 +266,19 @@ void reorderForRope(TensorView<T> weight, size_t headDim) {
     config.num_kv_heads = intOr("num_key_value_heads", config.num_heads);
     config.vocab_size = json["vocab_size"].asInt();
     config.seq_len = std::min(intOr("max_position_embeddings", 2048), maxSeqLen);
-    config.rope = llamaRopeConfig(json);
-    config.norm_eps = json.find("rms_norm_eps").isNull() ? 1e-6F : json["rms_norm_eps"].asFloat(); // the default of Hugging Face's LlamaConfig
+    config.rope = readRopeConfig(json);
+    config.norm_eps = json.find("rms_norm_eps").isNull() ? 1e-6F : json["rms_norm_eps"].asFloat(); // the default of Hugging Face
+    config.qk_norm = json.find("model_type").is("qwen3");
+    config.head_dim = config.qk_norm ? intOr("head_dim", 128) : intOr("head_dim", 0); // 128 is the default of Hugging Face's Qwen3Config
     return config;
 }
 
-/** @brief Load a Llama model, with its weights stored as DType says. */
+/** @brief Load a model, with its weights stored as DType says. */
 template <class Device, class DType>
-[[nodiscard]] auto loadLlama(const std::filesystem::path &dir, int maxSeqLen) -> Transformer<Device, DType> {
+[[nodiscard]] auto loadTransformer(const std::filesystem::path &dir, int maxSeqLen) -> Transformer<Device, DType> {
     const Json json = readJson(dir / "config.json");
-    requireSupportedLlama(json);
-    const TransformerConfig config = llamaConfig(json, maxSeqLen);
+    requireSupported(json);
+    const TransformerConfig config = readConfig(json, maxSeqLen);
     const bool is_tied = json.find("tie_word_embeddings").isTrue(); // the output layer uses the embedding weights
 
     Transformer<Device, DType> model = [&] {
@@ -281,20 +286,24 @@ template <class Device, class DType>
         return Transformer<Device, DType>(config);
     }();
     const Checkpoint checkpoint(dir);
-    const auto unused = checkpoint.loadInto(model, llamaWeightMapping(config.num_layers, is_tied));
+    const auto unused = checkpoint.loadInto(model, weightMapping(config, is_tied));
     for (const std::string &name : unused) {
         // Some checkpoints also store the output weights they share, or the RoPE frequencies, which we calculate.
         if (!(is_tied && name == "lm_head.weight") && !name.ends_with("rotary_emb.inv_freq")) {
-            throw std::runtime_error("this model has a weight that Llama models don't have: " + name);
+            throw std::runtime_error("this model has a weight that we don't know: " + name);
         }
     }
 
-    const auto head_dim = static_cast<size_t>(config.embed_dim / config.num_heads);
+    const auto head_dim = static_cast<size_t>(config.head_dim > 0 ? config.head_dim : config.embed_dim / config.num_heads);
     const auto weights = model.stateDict();
     for (int i = 0; i < config.num_layers; ++i) {
         const std::string attention = "layers." + std::to_string(i) + ".attention.";
         reorderForRope<Device>(weights.at(attention + "wq.weight"), head_dim);
         reorderForRope<Device>(weights.at(attention + "wk.weight"), head_dim);
+        if (config.qk_norm) { // one value for each row of a head
+            reorderForRope<Device>(weights.at(attention + "q_norm.weight"), head_dim);
+            reorderForRope<Device>(weights.at(attention + "k_norm.weight"), head_dim);
+        }
     }
     return model;
 }
@@ -328,7 +337,9 @@ template <class Device, class DType>
         }
     }
     for (const Json &token : root["added_tokens"].asArray()) {
-        vocabulary.special_tokens.emplace(token["content"].asString(), token["id"].asInt());
+        // Some, such as Qwen3's "<think>", are part of the text that the model writes.
+        auto &tokens = token["special"].isTrue() ? vocabulary.special_tokens : vocabulary.tokens;
+        tokens.emplace(token["content"].asString(), token["id"].asInt());
     }
     return vocabulary;
 }
@@ -353,6 +364,21 @@ template <class Device, class DType>
         bytes += found->second;
     }
     return bytes;
+}
+
+/** @brief Same as readVocabulary(), for files whose tokens are written by byteLevelToBytes()'s rules. */
+[[nodiscard]] inline auto readByteVocabulary(const Json &root) -> Vocabulary {
+    Vocabulary vocabulary = readVocabulary(root);
+    std::unordered_map<std::string, int> tokens;
+    for (const auto &[token, id] : vocabulary.tokens) {
+        tokens.emplace(byteLevelToBytes(token), id);
+    }
+    vocabulary.tokens = std::move(tokens);
+    for (auto &[left, right] : vocabulary.merges) {
+        left = byteLevelToBytes(left);
+        right = byteLevelToBytes(right);
+    }
+    return vocabulary;
 }
 
 // Files saved by transformers before version 5 prepare the text for Llama 2 in "normalizer", and always add a space in front.
@@ -385,10 +411,23 @@ template <class Device, class DType>
 inline constexpr std::string_view kLlama3SplitPattern =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
-[[nodiscard]] inline auto isLlama3Tokenizer(const Json &root) -> bool {
+/** @brief The same for Qwen3, with maxDigits = 1. */
+inline constexpr std::string_view kQwen3SplitPattern =
+    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
+/** @brief Whether a tokenizer.json splits text by this pattern, and has tokens that are bytes. */
+[[nodiscard]] inline auto splitsWordsBy(std::string_view pattern, const Json &root) -> bool {
     const Json &steps = root.find("pre_tokenizer").find("pretokenizers");
-    return root.find("model").find("type").is("BPE") && root.find("normalizer").isNull() && steps.isArray() && steps.asArray().size() == 2 &&
-           steps.asArray()[0].find("pattern").find("Regex").is(kLlama3SplitPattern) && steps.asArray()[1].find("type").is("ByteLevel");
+    return root.find("model").find("type").is("BPE") && steps.isArray() && steps.asArray().size() == 2 &&
+           steps.asArray()[0].find("pattern").find("Regex").is(pattern) && steps.asArray()[1].find("type").is("ByteLevel");
+}
+
+[[nodiscard]] inline auto isLlama3Tokenizer(const Json &root) -> bool {
+    return splitsWordsBy(kLlama3SplitPattern, root) && root.find("normalizer").isNull();
+}
+
+[[nodiscard]] inline auto isQwen3Tokenizer(const Json &root) -> bool {
+    return splitsWordsBy(kQwen3SplitPattern, root) && root.find("normalizer").find("type").is("NFC"); // see Qwen3Tokenizer
 }
 
 /** @brief For example "29 Dec 2026". */
@@ -411,29 +450,25 @@ inline constexpr std::string_view kLlama3SplitPattern =
 }
 
 [[nodiscard]] inline auto loadLlama3Tokenizer(const Json &root, const std::string &chatTemplate) -> std::unique_ptr<BaseTokenizer> {
-    Vocabulary vocabulary = readVocabulary(root);
-    std::unordered_map<std::string, int> tokens;
-    for (const auto &[token, id] : vocabulary.tokens) {
-        tokens.emplace(byteLevelToBytes(token), id);
-    }
-    vocabulary.tokens = std::move(tokens);
-    for (auto &[left, right] : vocabulary.merges) {
-        left = byteLevelToBytes(left);
-        right = byteLevelToBytes(right);
-    }
     Llama3TokenizerOptions options;
     options.is_chat_model = chatTemplate.find("<|start_header_id|>") != std::string::npos;
     const std::string knowledge_date = "Cutting Knowledge Date: December 2023"; // from Llama 3.1 on
     if (chatTemplate.find(knowledge_date) != std::string::npos) {
         options.system_prefix = knowledge_date + "\nToday Date: " + today() + "\n\n";
     }
-    return std::make_unique<Llama3Tokenizer>(vocabulary, options);
+    return std::make_unique<Llama3Tokenizer>(readByteVocabulary(root), options);
+}
+
+[[nodiscard]] inline auto loadQwen3Tokenizer(const Json &root, const std::string &chatTemplate) -> std::unique_ptr<BaseTokenizer> {
+    // Qwen2.5 has the same tokens, but another chat format. It can't turn off thinking.
+    const bool is_chat_model = chatTemplate.find("<|im_start|>") != std::string::npos && chatTemplate.find("enable_thinking") != std::string::npos;
+    return std::make_unique<Qwen3Tokenizer>(readByteVocabulary(root), is_chat_model);
 }
 
 } // namespace detail
 
 /**
- * @brief Loads models from Hugging Face, like AutoModel in Python. Supports Llama 2 and Llama 3.
+ * @brief Loads models from Hugging Face, like AutoModel in Python. Supports Llama 2, Llama 3 and Qwen3.
  *
  *     auto model = AutoModel::fromPretrained("path/to/Llama-3.2-1B-Instruct");
  *     const auto tokenizer = AutoTokenizer::fromPretrained("path/to/Llama-3.2-1B-Instruct");
@@ -456,12 +491,12 @@ class AutoModel {
     [[nodiscard]] static auto fromPretrained(const std::filesystem::path &dir, int maxSeqLen = 4096) -> AutoModel {
         const Checkpoint checkpoint(dir);
         if (checkpoint.allStoredAs("BF16")) {
-            return AutoModel(detail::loadLlama<CPU, BFloat16Weights>(dir, maxSeqLen));
+            return AutoModel(detail::loadTransformer<CPU, BFloat16Weights>(dir, maxSeqLen));
         }
         if (checkpoint.allStoredAs("F16")) {
-            return AutoModel(detail::loadLlama<CPU, Float16Weights>(dir, maxSeqLen));
+            return AutoModel(detail::loadTransformer<CPU, Float16Weights>(dir, maxSeqLen));
         }
-        return AutoModel(detail::loadLlama<CPU, float>(dir, maxSeqLen));
+        return AutoModel(detail::loadTransformer<CPU, float>(dir, maxSeqLen));
     }
 
     /** @brief Run the model on the next tokens, see Transformer::forward. Returns the logits. */
@@ -482,7 +517,7 @@ class AutoModel {
     AnyTransformer m_model;
 };
 
-/** @brief Loads tokenizers from Hugging Face, like AutoTokenizer in Python. Supports those of Llama 2 and Llama 3. */
+/** @brief Loads tokenizers from Hugging Face, like AutoTokenizer in Python. Supports those of Llama 2, Llama 3 and Qwen3. */
 class AutoTokenizer {
  public:
     /**
@@ -500,7 +535,10 @@ class AutoTokenizer {
         if (detail::isLlama3Tokenizer(root)) {
             return detail::loadLlama3Tokenizer(root, chat_template);
         }
-        throw std::runtime_error((dir / "tokenizer.json").string() + ": only the tokenizers of Llama 2 and Llama 3 are supported");
+        if (detail::isQwen3Tokenizer(root)) {
+            return detail::loadQwen3Tokenizer(root, chat_template);
+        }
+        throw std::runtime_error((dir / "tokenizer.json").string() + ": only the tokenizers of Llama 2, Llama 3 and Qwen3 are supported");
     }
 };
 

@@ -45,15 +45,19 @@ def apply_rope(x, positions, rope=None):
 
 
 class Attention(nn.Module):
-    def __init__(self, embed_dim, num_heads, num_kv_heads, rope=None):
+    def __init__(self, embed_dim, num_heads, num_kv_heads, rope=None, norm_eps=EPS, head_dim=None, qk_norm=False):
         super().__init__()
         self.rope = rope
-        self.num_heads, self.num_kv_heads, self.head_dim = num_heads, num_kv_heads, embed_dim // num_heads
+        self.num_heads, self.num_kv_heads, self.head_dim = num_heads, num_kv_heads, head_dim or embed_dim // num_heads
         kv_dim = num_kv_heads * self.head_dim
-        self.wq = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.wq = nn.Linear(embed_dim, num_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(embed_dim, kv_dim, bias=False)
         self.wv = nn.Linear(embed_dim, kv_dim, bias=False)
-        self.wo = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.wo = nn.Linear(num_heads * self.head_dim, embed_dim, bias=False)
+        if qk_norm:
+            self.q_norm = nn.RMSNorm(self.head_dim, eps=norm_eps)
+            self.k_norm = nn.RMSNorm(self.head_dim, eps=norm_eps)
+        self.qk_norm = qk_norm
 
     def forward(self, x):
         """x is (seq, embed_dim) or (batch, seq, embed_dim)."""
@@ -62,8 +66,10 @@ class Attention(nn.Module):
         def heads(projected, n):
             return projected.unflatten(-1, (n, self.head_dim)).transpose(-3, -2)
 
-        q = apply_rope(heads(self.wq(x), self.num_heads), positions, self.rope)
-        k = apply_rope(heads(self.wk(x), self.num_kv_heads), positions, self.rope)
+        q, k = heads(self.wq(x), self.num_heads), heads(self.wk(x), self.num_kv_heads)
+        if self.qk_norm:
+            q, k = self.q_norm(q), self.k_norm(k)
+        q, k = apply_rope(q, positions, self.rope), apply_rope(k, positions, self.rope)
         v = heads(self.wv(x), self.num_kv_heads)
         repeats = self.num_heads // self.num_kv_heads
         k, v = k.repeat_interleave(repeats, -3), v.repeat_interleave(repeats, -3)
@@ -82,9 +88,9 @@ class FeedForward(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, embed_dim, hidden_dim, num_heads, num_kv_heads, rope=None, norm_eps=EPS):
+    def __init__(self, embed_dim, hidden_dim, num_heads, num_kv_heads, rope=None, norm_eps=EPS, **attention):
         super().__init__()
-        self.attention = Attention(embed_dim, num_heads, num_kv_heads, rope)
+        self.attention = Attention(embed_dim, num_heads, num_kv_heads, rope, norm_eps, **attention)
         self.feedforward = FeedForward(embed_dim, hidden_dim)
         self.attention_norm = nn.RMSNorm(embed_dim, eps=norm_eps)
         self.ffn_norm = nn.RMSNorm(embed_dim, eps=norm_eps)
@@ -95,10 +101,12 @@ class TransformerBlock(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, embed_dim, hidden_dim, num_layers, num_heads, num_kv_heads, vocab_size, seq_len, rope=None, norm_eps=EPS):
+    def __init__(self, embed_dim, hidden_dim, num_layers, num_heads, num_kv_heads, vocab_size, seq_len, rope=None, norm_eps=EPS, **attention):
         super().__init__()
         self.token_embedding_table = nn.Embedding(vocab_size, embed_dim)
-        self.layers = nn.ModuleList(TransformerBlock(embed_dim, hidden_dim, num_heads, num_kv_heads, rope, norm_eps) for _ in range(num_layers))
+        self.layers = nn.ModuleList(
+            TransformerBlock(embed_dim, hidden_dim, num_heads, num_kv_heads, rope, norm_eps, **attention) for _ in range(num_layers)
+        )
         self.rms_final = nn.RMSNorm(embed_dim, eps=norm_eps)
         self.output = nn.Linear(embed_dim, vocab_size, bias=False)
 

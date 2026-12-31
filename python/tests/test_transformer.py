@@ -53,6 +53,24 @@ def test_llama3_rope_and_norm_eps(module):
     assert abs(default.forward(tokens, 0).numpy() - expected.detach().numpy()).max() > 1e-2
 
 
+@pytest.mark.parametrize("module", [tl, tl.bfloat16_weights])
+@pytest.mark.parametrize("batch_size", [1, 3])
+@pytest.mark.parametrize("head_dim,qk_norm", [(None, True), (24, False), (24, True), (4, True)])
+def test_head_dim_and_qk_norm(module, batch_size, head_dim, qk_norm):
+    """As in Qwen3, where the heads together can be wider or narrower than embed_dim."""
+    config = make_config(embed_dim=32, num_heads=4, num_kv_heads=2) | dict(head_dim=head_dim, qk_norm=qk_norm, norm_eps=1e-3)
+    model = randomize(reference.Transformer(**config))
+    weights = {name: weight.bfloat16().float() for name, weight in weights_of(model).items()}
+    model.load_state_dict(weights)
+    actual = load(module.Transformer(tl.TransformerConfig(**config)), weights)
+    tokens = torch.stack([random_tokens(seed) for seed in range(batch_size)])
+    expected = model.double()(tokens)
+    cache = actual.make_cache(batch_size)
+    assert_close(actual.forward(tokens[:, :30], 0, cache), expected[:, :30], atol=1e-4)
+    for pos in range(30, SEQ_LEN):
+        assert_close(actual.forward(tokens[:, pos : pos + 1], pos, cache), expected[:, pos : pos + 1], atol=1e-4)
+
+
 def test_restarting_at_position_zero():
     actual, model = make_model()
     check_sequence(actual, model, random_tokens(seed=1))
@@ -107,7 +125,7 @@ def test_skipping_positions():
         actual.forward(0, 2)
 
 
-@pytest.mark.parametrize("change", [{"embed_dim": 0}, {"num_heads": 3}, {"num_kv_heads": 3}, {"embed_dim": 6}, {"seq_len": -1}, {"norm_eps": -1.0}, {"rope": tl.RopeConfig(theta=-1.0)}])
+@pytest.mark.parametrize("change", [{"embed_dim": 0}, {"num_heads": 3}, {"num_kv_heads": 3}, {"embed_dim": 6}, {"seq_len": -1}, {"head_dim": 5}, {"head_dim": -2}, {"norm_eps": -1.0}, {"rope": tl.RopeConfig(theta=-1.0)}])
 def test_invalid_config(change):
     with pytest.raises(ValueError):
         tl.TransformerConfig(**{**make_config(), **change})

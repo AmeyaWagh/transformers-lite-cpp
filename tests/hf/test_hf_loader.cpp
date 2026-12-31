@@ -47,19 +47,28 @@ TEST(Checkpoint, LoadsIntoALayer) {
     std::filesystem::remove(path);
 }
 
-TEST(Llama, ReadsConfig) {
+TEST(AutoModel, ReadsConfig) {
     const std::string sizes = R"("hidden_size": 16, "intermediate_size": 24, "num_hidden_layers": 2, "num_attention_heads": 2, "vocab_size": 48)";
     const Json json = parseJson(R"({"model_type": "llama", "rope_theta": 5000.0, )" + sizes + "}");
-    EXPECT_NO_THROW(detail::requireSupportedLlama(json));
-    const TransformerConfig config = detail::llamaConfig(json, 128);
+    EXPECT_NO_THROW(detail::requireSupported(json));
+    const TransformerConfig config = detail::readConfig(json, 128);
     EXPECT_EQ(config.embed_dim, 16);
     EXPECT_EQ(config.num_layers, 2);
     EXPECT_EQ(config.seq_len, 128);
     EXPECT_EQ(config.rope.theta, 5000);
-    EXPECT_THROW(detail::requireSupportedLlama(parseJson(R"({"model_type": "qwen3"})")), std::runtime_error);
+    EXPECT_THROW(detail::requireSupported(parseJson(R"({"model_type": "gemma"})")), std::runtime_error);
 }
 
-TEST(Llama, ReordersRowsForRope) {
+TEST(AutoModel, ReadsQwen3Config) {
+    const Json json = parseJson(R"({"model_type": "qwen3", "head_dim": 128, "hidden_size": 1024, "intermediate_size": 3072, "num_hidden_layers": 28,
+                                    "num_attention_heads": 16, "num_key_value_heads": 8, "vocab_size": 151936})");
+    EXPECT_NO_THROW(detail::requireSupported(json));
+    const TransformerConfig config = detail::readConfig(json, 128);
+    EXPECT_EQ(config.head_dim, 128);
+    EXPECT_TRUE(config.qk_norm);
+}
+
+TEST(AutoModel, ReordersRowsForRope) {
     Tensor<CPU, float> weight(Shape(4, 1));
     for (size_t row = 0; row < 4; ++row) {
         weight(row, 0) = static_cast<float>(row);

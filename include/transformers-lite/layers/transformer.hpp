@@ -49,7 +49,7 @@ class Transformer : public Module<Device, DType> {
         m_layers.reserve(toSize(config.num_layers));
         for (int l = 0; l < config.num_layers; ++l) {
             m_layers.emplace_back(toSize(config.embed_dim), toSize(config.num_heads), toSize(config.num_kv_heads), toSize(config.hidden_dim), config.rope,
-                                  config.norm_eps);
+                                  config.norm_eps, config.head_dim == 0 ? 0 : toSize(config.head_dim), config.qk_norm);
         }
     }
 

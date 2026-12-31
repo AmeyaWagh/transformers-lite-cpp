@@ -3,6 +3,7 @@
 #include <string>
 #include <transformers-lite/text_tokenizers/llama2_tokenizer.hpp>
 #include <transformers-lite/text_tokenizers/llama3_tokenizer.hpp>
+#include <transformers-lite/text_tokenizers/qwen3_tokenizer.hpp>
 #include <vector>
 
 using namespace transformers_lite;
@@ -26,7 +27,7 @@ TEST(Llama2Tokenizer, EncodesAndDecodes) {
 
 namespace {
 /** Just the 256 bytes, each with its own value as id. */
-auto llama3Vocabulary() -> Vocabulary {
+auto byteVocabulary() -> Vocabulary {
     Vocabulary vocabulary;
     for (int byte = 0; byte < 256; ++byte) {
         vocabulary.tokens.emplace(std::string(1, static_cast<char>(byte)), byte);
@@ -37,7 +38,7 @@ auto llama3Vocabulary() -> Vocabulary {
 } // namespace
 
 TEST(Llama3Tokenizer, EarlierMergesComeFirst) {
-    Vocabulary vocabulary = llama3Vocabulary();
+    Vocabulary vocabulary = byteVocabulary();
     vocabulary.tokens.insert({{"bc", 256}, {"ab", 257}, {"abc", 258}});
     vocabulary.merges = {{"b", "c"}, {"a", "b"}, {"a", "bc"}};
     const Llama3Tokenizer tokenizer(vocabulary);
@@ -45,7 +46,7 @@ TEST(Llama3Tokenizer, EarlierMergesComeFirst) {
 }
 
 TEST(Llama3Tokenizer, EncodesAndDecodes) {
-    Vocabulary vocabulary = llama3Vocabulary();
+    Vocabulary vocabulary = byteVocabulary();
     vocabulary.tokens.insert({{"hi", 256}, {" hi", 257}});
     vocabulary.merges = {{"h", "i"}, {" ", "hi"}};
     vocabulary.special_tokens = {{"<|begin_of_text|>", 258}, {"<|start_header_id|>", 259}, {"<|end_header_id|>", 260}, {"<|eot_id|>", 261}};
@@ -60,4 +61,17 @@ TEST(Llama3Tokenizer, EncodesAndDecodes) {
 TEST(Llama3Tokenizer, SplitsTextIntoWords) {
     const std::vector<std::string> expected{"I", "'m", " here", ",", " in", " ", "202", "4", "!\n", " ", " ok"};
     EXPECT_EQ(Llama3Tokenizer::splitWords("I'm here, in 2024!\n  ok"), expected);
+}
+
+TEST(Qwen3Tokenizer, EncodesAndDecodes) {
+    Vocabulary vocabulary = byteVocabulary();
+    vocabulary.tokens.insert({{"hi", 256}, {"12", 257}, {"<think>", 258}, {"</think>", 259}});
+    vocabulary.merges = {{"h", "i"}, {"1", "2"}};
+    vocabulary.special_tokens = {{"<|endoftext|>", 1000}, {"<|im_start|>", 1001}, {"<|im_end|>", 1002}};
+    const Qwen3Tokenizer tokenizer(vocabulary, /*isChatModel=*/true);
+
+    const auto tokens = tokenizer.encode("hi12");
+    EXPECT_EQ(tokens, (std::vector<int>{256, '1', '2'})); // no token for the beginning, and digits are not joined
+    EXPECT_EQ(tokenizer.decode(tokens), "hi12");
+    EXPECT_EQ(tokenizer.decode(tokenizer.encodeChatTurn("hi", "", true)), "user\nhi\nassistant\n<think>\n\n</think>\n\n");
 }
