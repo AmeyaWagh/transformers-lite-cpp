@@ -44,6 +44,15 @@ def test_rms_norm(n, scale, eps):
     assert_close(tl.rms_norm(to_tl(x), to_tl(w), eps), expected, atol=1e-6, rtol=1e-5)
 
 
+@pytest.mark.parametrize("shape", [(1,), (16,), (33,), (3, 33), (2, 3, 33)])
+@pytest.mark.parametrize("eps", [EPS, 1e-6])
+def test_layer_norm(shape, eps):
+    n = shape[-1]
+    x, w, b = randn(*shape, seed=1), randn(n, seed=2), randn(n, seed=3)
+    expected = F.layer_norm(x.double(), (n,), w.double(), b.double(), eps=eps)
+    assert_close(tl.layer_norm(to_tl(x), to_tl(w), to_tl(b), eps), expected, atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.parametrize("shape", [(), (1,), (16,), (33,), (4, 5)])
 def test_silu(shape):
     x = randn(*shape) * 5
@@ -148,6 +157,8 @@ def attention(query, key, value, **kwargs):
         lambda: attention((2, 2, 3, 4), (3, 2, 3, 4), (3, 2, 3, 4)),
         lambda: attention((1, 2, 2, 3, 4), (1, 2, 2, 3, 4), (1, 2, 2, 3, 4)),
         lambda: tl.rms_norm(to_tl(randn(3)), to_tl(randn(4))),
+        lambda: tl.layer_norm(to_tl(randn(3)), to_tl(randn(4)), to_tl(randn(4))),
+        lambda: tl.layer_norm(to_tl(randn(4)), to_tl(randn(4)), to_tl(randn(3))),
         lambda: tl.softmax(to_tl(randn(2, 2))),
         lambda: tl.rope(to_tl(randn(6)), to_tl(randn(6)), 0, 3),
         lambda: tl.rope(to_tl(randn(8)), to_tl(randn(8)), -1, 4),

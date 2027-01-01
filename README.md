@@ -372,6 +372,7 @@ Arguments have PyTorch's names and order where there is a counterpart: `embed_di
 | `F.linear(input, weight, bias)` | `linear(input, weight, bias)`, `bias` is optional | `tl.linear(input, weight, bias)` |
 | `F.silu(input)` | `silu(input)` | `tl.silu(input)` |
 | `F.rms_norm(input, (n,), weight, eps=1e-5)` | `rmsNorm(input, weight, 1e-5)` | `tl.rms_norm(input, weight, 1e-5)` |
+| `F.layer_norm(input, (n,), weight, bias, eps=1e-5)` | `layerNorm(input, weight, bias, 1e-5)` | `tl.layer_norm(input, weight, bias, 1e-5)` |
 | `F.scaled_dot_product_attention(q, k, v, is_causal=True)` | `scaledDotProductAttention(q, k, v, scratch, true)` | `tl.scaled_dot_product_attention(q, k, v, is_causal=True)` |
 | `x.transpose(0, 1)`, `x.narrow(1, 0, 2)`, `x.view(2, 3)` | same, but `x.view(Shape(2, 3))` | same |
 | `x[:, 2:5]`, `x[1:]`, `x[:, 2:5] = y` | `x[{Slice(), Slice(2, 5)}]`, `x[{Slice(1)}]`, `x[{Slice(), Slice(2, 5)}] = y` | `x.narrow(1, 2, 3)` |
@@ -379,6 +380,7 @@ Arguments have PyTorch's names and order where there is a counterpart: `embed_di
 | `nn.Linear(in, out)` | `Linear<CPU, float>(in, out, true)` | `tl.Linear(in, out, bias=True)` |
 | `nn.Linear(in, out, bias=False)` | `Linear<CPU, float>(in, out)` | `tl.Linear(in, out)` |
 | `nn.RMSNorm(n, eps=1e-5)` | `RMSNorm<CPU, float>(n, 1e-5)` | `tl.RMSNorm(n, 1e-5)` |
+| `nn.LayerNorm(n, eps=1e-5)` | `LayerNorm<CPU, float>(n, 1e-5)` | `tl.LayerNorm(n, 1e-5)` |
 | `nn.Embedding(num, dim)` | `Embedding<CPU, float>(num, dim)` | `tl.Embedding(num, dim)` |
 | `layer(x)` or `layer.forward(x)` | same | same |
 | `nn.MultiheadAttention(embed_dim, num_heads, bias=False, batch_first=True)` | `MultiheadAttention<CPU, float>(embedDim, numHeads)` | `tl.MultiheadAttention(embed_dim, num_heads)` |
@@ -835,4 +837,4 @@ model.forward(7, 3, cache)            # logits (100,) for position 3
 
 `tl.bfloat16_weights` and `tl.float16_weights` contain the same layers with weights stored in those types, for example `tl.bfloat16_weights.Transformer(config)`.
 
-The module also exposes the ops, `RMSNorm`, `Embedding`, `FeedForward`, `MultiheadAttention`, `TransformerBlock` and `KVCache`. See `python/tests` for comparisons against PyTorch.
+The module also exposes the ops, `RMSNorm`, `LayerNorm`, `Embedding`, `FeedForward`, `MultiheadAttention`, `TransformerBlock` and `KVCache`. See `python/tests` for comparisons against PyTorch.

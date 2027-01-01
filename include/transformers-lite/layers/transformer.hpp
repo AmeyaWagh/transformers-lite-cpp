@@ -9,6 +9,7 @@
 #include "../core/tensor.hpp"
 #include "embedding.hpp"
 #include "kv_cache.hpp"
+#include "layer_norm.hpp"
 #include "linear.hpp"
 #include "module.hpp"
 #include "rms_norm.hpp"

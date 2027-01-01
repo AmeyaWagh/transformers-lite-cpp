@@ -62,6 +62,25 @@ struct Ops<CPU, T> : CPUKernels<T> {
         Kernels::mul(out, out, weight, len);
     }
 
+    /** @brief Layer normalization of one row: (src - mean) / sqrt(var + eps) * weight + bias. */
+    static void layerNorm(T *out, const T *src, const T *weight, const T *bias, size_t len, T eps) {
+        double sum = 0.0;
+        for (size_t i = 0; i < len; ++i) {
+            sum += static_cast<double>(src[i]);
+        }
+        const double mean = sum / static_cast<double>(len);
+        double var_sum = 0.0;
+        for (size_t i = 0; i < len; ++i) {
+            const double diff = static_cast<double>(src[i]) - mean;
+            var_sum += diff * diff;
+        }
+        const double inv_std = 1.0 / std::sqrt((var_sum / static_cast<double>(len)) + static_cast<double>(eps));
+        for (size_t i = 0; i < len; ++i) {
+            const double normalized = (static_cast<double>(src[i]) - mean) * inv_std;
+            out[i] = static_cast<T>((normalized * static_cast<double>(weight[i])) + static_cast<double>(bias[i]));
+        }
+    }
+
     /** @brief SiLU: out[i] = src[i] / (1 + exp(-src[i])), split across threads if there are many elements. */
     static void silu(T *out, const T *src, size_t len) {
         // Starting threads takes a microsecond or two. One thread computes about 8 chunks in that time with AVX2 or AVX-512.

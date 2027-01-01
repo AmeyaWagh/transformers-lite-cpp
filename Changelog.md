@@ -4,6 +4,10 @@ The version number is set in `CMakeLists.txt`, and the Python package uses the s
 
 ## Unreleased
 
+### Added
+
+- `LayerNorm` layer and `layerNorm(input, weight, bias, eps)` op, matching `torch.nn.LayerNorm` over the last dimension. Also in Python (`tl.LayerNorm`, `tl.layer_norm`) and the benchmark.
+
 ## 0.2.0 (2026-12-31)
 
 The first tagged release. It runs Llama 2, Llama 3 and Qwen3 models from Hugging Face, and its layers look and behave more like PyTorch's.

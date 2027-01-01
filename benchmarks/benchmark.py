@@ -211,6 +211,7 @@ def run_pytorch(c, names, dump, threads):
         raise SystemExit(f"The C++ and PyTorch models disagree: logits differ by up to {error}")
 
     dtype = getattr(torch, c.weights)
+    norm_bias = torch.zeros(c.embed_dim, dtype=dtype)
     row, rows, hidden, weight, bias, other, norm = (x.to(dtype) for x in (row, rows, hidden, weight, bias, other, norm))
     query, key, value = (x.to(dtype) for x in (query, key, value))
     feedforward, model = feedforward.to(dtype), model.to(dtype)
@@ -219,6 +220,7 @@ def run_pytorch(c, names, dump, threads):
         "add": lambda: rows + rows,
         "silu": lambda: F.silu(hidden),
         "rms_norm": lambda: F.rms_norm(rows, (c.embed_dim,), norm, 1e-5),
+        "layer_norm": lambda: F.layer_norm(rows, (c.embed_dim,), norm, norm_bias, 1e-5),
         "linear, 1 row": lambda: F.linear(row, weight),
         "linear, 1 row, bias": lambda: F.linear(row, weight, bias),
         "linear": lambda: F.linear(rows, weight),
