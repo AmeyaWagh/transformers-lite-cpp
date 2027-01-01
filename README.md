@@ -16,6 +16,12 @@ With transformers-lite, you:
 2. **Load** its pre-trained weights from Hugging Face, by name.
 3. **Check** it against the original, layer by layer.
 
+![The forward function of a Llama layer in PyTorch and in C++ with transformers-lite, side by side. The steps are the same, and both give the same numbers.](.github/images/pytorch-vs-cpp.png)
+
+You can also build the [example program](#run-llama-and-qwen3) and run a model locally. This is Qwen3 0.6B on a CPU (Ryzen 9 7950X), at its real speed:
+
+![llm_chat in a terminal: Qwen3 explains in one sentence what a tensor is, and then gives a short example](.github/images/llm_chat.gif)
+
 **Contents:** [Features](#features) · [Write a model](#write-a-model) · [Run Llama and Qwen3](#run-llama-and-qwen3) · [Add it to your project](#add-it-to-your-project) · [Coming from PyTorch](#coming-from-pytorch) · [Tensors](#tensors) · [Layers and models](#layers-and-models) · [Your own ops and layers](#your-own-ops-and-layers) · [Building and speed](#building-and-speed) · [Contributing](#contributing) · [Development](#development)
 
 ## Features
@@ -782,6 +788,14 @@ cd build && ctest --output-on-failure
 ```
 
 `test_transformer` is skipped unless Python 3 with `numpy` is available.
+
+These tests use small random models. To compare Qwen3 0.6B and Llama 3.2 1B with Hugging Face, including a reply of `llm_chat`, run the tests below. They need [uv](https://docs.astral.sh/uv/), and download about 4 GB to `~/.cache/transformers-cpp/tests` the first time:
+
+```bash
+uv run --group pretrained pytest -m pretrained
+```
+
+If you use the pre-commit hooks (`.githooks/install.sh`), these tests run before each commit that changes the library, `llm_chat` or the tests themselves. To commit without them, use `SKIP=pretrained-models git commit`. The CI doesn't run them.
 
 ### Python bindings
 

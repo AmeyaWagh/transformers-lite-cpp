@@ -15,6 +15,7 @@ dependencies = ["numpy"]
 
 [dependency-groups]
 dev = ["pytest", "torch"]
+pretrained = ["transformers"] # for python/tests/test_pretrained.py
 
 [tool.scikit-build]
 minimum-version = "0.11"
@@ -55,3 +56,5 @@ torch = { index = "pytorch-cpu" }
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]
+markers = ["pretrained: downloads real models and compares them with Hugging Face"]
+addopts = "-m 'not pretrained'" # run them with: pytest -m pretrained
