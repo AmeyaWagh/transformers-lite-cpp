@@ -183,6 +183,13 @@ FloatTensor pyRmsNorm(const FloatTensor &input, const FloatTensor &weight, float
     return evaluate(rmsNorm(input, weight, eps));
 }
 
+FloatTensor pyLayerNorm(const FloatTensor &input, const FloatTensor &weight, const FloatTensor &bias, float eps) {
+    requireRank("weight", weight, 1);
+    requireShape("bias", bias, weight.shape());
+    requireLastDim("input", input, weight.size());
+    return evaluate(layerNorm(input, weight, bias, eps));
+}
+
 FloatTensor pySoftmax(const FloatTensor &input) {
     requireRank("input", input, 1);
     FloatTensor out(input);
@@ -327,6 +334,19 @@ class PyRMSNorm {
     }
 
     RMSNorm<CPU, DType> m_layer;
+};
+
+template <class DType>
+class PyLayerNorm {
+ public:
+    PyLayerNorm(int normalizedShape, float eps) : m_layer(positive("normalized_shape", normalizedShape), eps) {}
+
+    FloatTensor forward(const FloatTensor &input) {
+        requireLastDim("input", input, m_layer.normalizedShape());
+        return {m_layer.forward(input)};
+    }
+
+    LayerNorm<CPU, DType> m_layer;
 };
 
 /** @brief Convert an int, or an array or CPU torch tensor of integers, checking that all are in [0, limit). */
@@ -483,6 +503,10 @@ void bindLayers(py::module_ &m) {
     pyRMSNorm.def(py::init<int, float>(), py::arg("normalized_shape"), py::arg("eps") = 1e-5F).def("forward", &PyRMSNorm<DType>::forward, py::arg("input"));
     bindModule<PyRMSNorm<DType>>(pyRMSNorm);
 
+    py::class_<PyLayerNorm<DType>> pyLayerNorm(m, "LayerNorm", "Layer normalization of the last dimension.");
+    pyLayerNorm.def(py::init<int, float>(), py::arg("normalized_shape"), py::arg("eps") = 1e-5F).def("forward", &PyLayerNorm<DType>::forward, py::arg("input"));
+    bindModule<PyLayerNorm<DType>>(pyLayerNorm);
+
     py::class_<PyEmbedding<DType>> pyEmbedding(m, "Embedding", "Lookup table with one vector per token.");
     pyEmbedding.def(py::init<int, int>(), py::arg("num_embeddings"), py::arg("embedding_dim"))
         .def("forward", &PyEmbedding<DType>::forward, py::arg("input"), "Return the vectors (..., embedding_dim) of integers of any shape.");
@@ -560,6 +584,8 @@ PYBIND11_MODULE(transformers_lite, m) {
     m.def("matmul", &pyMatmul, py::arg("input"), py::arg("other"), "Matrix product of input (..., n) and other (n, m), as torch.matmul.");
     m.def("linear", &pyLinear, py::arg("input"), py::arg("weight"), py::arg("bias") = py::none(), "input (..., in_features) @ weight.T + bias, as F.linear.");
     m.def("rms_norm", &pyRmsNorm, py::arg("input"), py::arg("weight"), py::arg("eps") = 1e-5F, "RMS normalization of the last dimension.");
+    m.def("layer_norm", &pyLayerNorm, py::arg("input"), py::arg("weight"), py::arg("bias"), py::arg("eps") = 1e-5F,
+          "Layer normalization of the last dimension.");
     m.def("silu", [](const FloatTensor &input) { return evaluate(silu(input)); }, py::arg("input"));
     m.def("softmax", &pySoftmax, py::arg("input"));
     // before the functions and layers that have a RopeConfig as default argument

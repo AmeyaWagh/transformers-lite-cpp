@@ -88,6 +88,38 @@ struct RMSNormExpr {
     }
 };
 
+// ── LayerNormExpr ─────────────────────────────────────────────────────────────
+
+template <class Device, typename T, typename W>
+struct LayerNormExpr {
+    TensorView<T> x;      // (..., n)
+    TensorView<W> weight; // (n,)
+    TensorView<W> bias;   // (n,)
+    T eps;
+
+    [[nodiscard]] Shape outputShape() const { return x.shape(); }
+
+    void evalInto(TensorView<T> &out) const {
+        if constexpr (std::is_same_v<W, T>) {
+            normalizeRows(out, weight, bias);
+        } else { // convert the weights once instead of for every row
+            Tensor<Device, T> converted_weight(weight.shape());
+            Tensor<Device, T> converted_bias(bias.shape());
+            Device::copy(weight.data(), converted_weight.data(), weight.size());
+            Device::copy(bias.data(), converted_bias.data(), bias.size());
+            normalizeRows(out, converted_weight, converted_bias);
+        }
+    }
+
+ private:
+    void normalizeRows(TensorView<T> &out, const TensorView<T> &scale, const TensorView<T> &shift) const {
+        const size_t len = scale.size();
+        for (size_t offset = 0; offset < x.size(); offset += len) {
+            Ops<Device, T>::layerNorm(out.data() + offset, x.data() + offset, scale.data(), shift.data(), len, eps);
+        }
+    }
+};
+
 // ── ElementwiseExpr ───────────────────────────────────────────────────────────
 
 /** @brief a and b combined element by element. Kernel is the function that does it, e.g. Ops<Device, T>::add. */
@@ -227,6 +259,19 @@ template <class Device, typename T, ConvertsTo<T> W>
     requireContiguous("rmsNorm", input);
     requireContiguous("rmsNorm", weight);
     return {TensorView<T>{input}, TensorView<W>{weight}, eps};
+}
+
+/** @brief Layer normalization of each row of input (..., n), scaled by weight (n,) and shifted by bias (n,). */
+template <class Device, typename T, ConvertsTo<T> W>
+[[nodiscard]] auto layerNorm(const Tensor<Device, T> &input, const Tensor<Device, W> &weight, const Tensor<Device, W> &bias,
+                             std::type_identity_t<T> eps = static_cast<T>(1e-5)) -> LayerNormExpr<Device, T, W> {
+    if (weight.shape().numDims() != 1 || bias.shape() != weight.shape() || input.shape().isScalar() || rowSize(input.shape()) != weight.size()) {
+        throw std::invalid_argument("layerNorm: input must be (..., n), weight (n,), and bias (n,)");
+    }
+    requireContiguous("layerNorm", input);
+    requireContiguous("layerNorm", weight);
+    requireContiguous("layerNorm", bias);
+    return {TensorView<T>{input}, TensorView<W>{weight}, TensorView<W>{bias}, eps};
 }
 
 template <class Device, typename T>

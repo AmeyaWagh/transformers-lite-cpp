@@ -538,6 +538,86 @@ TEST(WeightTypes, RmsNormIsIdenticalToFloatWeights) {
     expectSameRmsNormAsFloatWeights<float16>();
 }
 
+TEST(LayerNormCPU, MatchesExpectedFor1D2D3D) {
+    const float eps = 1e-5F;
+    const auto w = makeTensor({1.0F, 2.0F, -1.0F, 0.5F});
+    const auto b = makeTensor({0.1F, -0.2F, 0.3F, 0.0F});
+
+    const auto checkRows = [&](const Tensor<CPU, float> &input) {
+        Tensor<CPU, float> out;
+        out = layerNorm(input, w, b, eps);
+        ASSERT_EQ(out.shape(), input.shape());
+        const size_t n = w.size();
+        for (size_t offset = 0; offset < input.size(); offset += n) {
+            double mean = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                mean += input.data()[offset + i];
+            }
+            mean /= static_cast<double>(n);
+            double var = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                const double diff = input.data()[offset + i] - mean;
+                var += diff * diff;
+            }
+            var /= static_cast<double>(n);
+            const double inv_std = 1.0 / std::sqrt(var + eps);
+            for (size_t i = 0; i < n; ++i) {
+                const double expected = ((input.data()[offset + i] - mean) * inv_std * w.data()[i]) + b.data()[i];
+                EXPECT_NEAR(out.data()[offset + i], expected, 1e-5F) << "offset=" << offset << " i=" << i;
+            }
+        }
+    };
+
+    checkRows(makeTensor({1.0F, 2.0F, 3.0F, 4.0F}));
+    std::vector<float> vals2d = {1.0F, 3.0F, 5.0F, 7.0F, -2.0F, 0.0F, 2.0F, 4.0F};
+    checkRows(Tensor<CPU, float>(Shape(2, 4), vals2d));
+    std::vector<float> vals3d = {0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 4.0F, 4.0F, 4.0F, -1.0F, -3.0F, 5.0F, 7.0F, 0.5F, -0.5F, 1.5F, -1.5F};
+    checkRows(Tensor<CPU, float>(Shape(2, 2, 4), vals3d));
+}
+
+template <class Weight>
+static void expectSameLayerNormAsFloatWeights() {
+    std::vector<float> input_vals = {1.0F, 2.0F, 3.0F, 4.0F, -1.0F, 0.5F, 2.0F, 3.5F};
+    const Tensor<CPU, float> input(Shape(2, 4), input_vals);
+    const auto w_float = makeTensor({1.0F, 0.5F, -1.5F, 2.0F});
+    const auto b_float = makeTensor({0.25F, -0.5F, 0.75F, -0.1F});
+    Tensor<CPU, Weight> w_low(Shape(4));
+    Tensor<CPU, Weight> b_low(Shape(4));
+    Tensor<CPU, float> w_rounded(Shape(4));
+    Tensor<CPU, float> b_rounded(Shape(4));
+    CPU::copy(w_float.data(), w_low.data(), 4);
+    CPU::copy(b_float.data(), b_low.data(), 4);
+    CPU::copy(w_low.data(), w_rounded.data(), 4);
+    CPU::copy(b_low.data(), b_rounded.data(), 4);
+    Tensor<CPU, float> actual;
+    Tensor<CPU, float> expected;
+    actual = layerNorm(input, w_low, b_low);
+    expected = layerNorm(input, w_rounded, b_rounded);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(actual[i], expected[i]) << i;
+    }
+}
+
+TEST(WeightTypes, LayerNormIsIdenticalToFloatWeights) {
+    expectSameLayerNormAsFloatWeights<bfloat16>();
+    expectSameLayerNormAsFloatWeights<float16>();
+}
+
+TEST(LayerNormCPU, ConstantLargeOffsetNormalizesToBias) {
+    constexpr size_t n = 43;
+    std::vector<float> vals(n, 1e8F);
+    std::vector<float> w_vals(n, 1.0F);
+    std::vector<float> b_vals(n, 0.25F);
+    const Tensor<CPU, float> input(Shape(n), vals);
+    const Tensor<CPU, float> w(Shape(n), w_vals);
+    const Tensor<CPU, float> b(Shape(n), b_vals);
+    Tensor<CPU, float> out;
+    out = layerNorm(input, w, b);
+    for (size_t i = 0; i < n; ++i) {
+        EXPECT_NEAR(out[i], 0.25F, 1e-6F) << "i=" << i;
+    }
+}
+
 TEST(RopeFrequencies, MatchHuggingFaceForLlama32) {
     // From transformers' ROPE_INIT_FUNCTIONS["llama3"] with the config of Llama 3.2 1B
     const std::vector<float> expected = {1.0F,

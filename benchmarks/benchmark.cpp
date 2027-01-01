@@ -178,10 +178,12 @@ int main(int argc, char **argv) {
     const Tensor<CPU, Weight> weight = normalTensor<CPU, Weight>(Shape(hidden_dim, embed_dim));
     const Tensor<CPU, Weight> bias = normalTensor<CPU, Weight>(Shape(hidden_dim));
     const Tensor<CPU, Weight> norm = normalTensor<CPU, Weight>(Shape(embed_dim));
+    const Tensor<CPU, Weight> norm_bias = normalTensor<CPU, Weight>(Shape(embed_dim));
     FloatTensor out;
     measure("add", [&] { out = rows + rows; });
     measure("silu", [&] { out = silu(hidden); });
     measure("rms_norm", [&] { out = rmsNorm(rows, norm); });
+    measure("layer_norm", [&] { out = layerNorm(rows, norm, norm_bias); });
     measure("linear, 1 row", [&] { out = linear(row, weight); });
     measure("linear, 1 row, bias", [&] { out = linear(row, weight, bias); });
     measure("linear", [&] { out = linear(rows, weight); });

@@ -342,6 +342,17 @@ def test_rms_norm_layer(shape, eps):
     assert_close(layer(to_tl(x)), expected(x), atol=1e-5)
 
 
+@pytest.mark.parametrize("shape", [(8,), (3, 8), (2, 3, 8)])
+@pytest.mark.parametrize("eps", [1e-5, 0.1])
+def test_layer_norm_layer(shape, eps):
+    x, weight, bias = randn(*shape, seed=1), randn(8, seed=2), randn(8, seed=3)
+    layer, expected = tl.LayerNorm(8, eps), torch.nn.LayerNorm(8, eps=eps)
+    assert_close(layer(to_tl(x)), expected(x), atol=1e-5)  # weights start at 1, bias at 0 in both
+    for each in (layer, expected):
+        each.load_state_dict({"weight": weight, "bias": bias})
+    assert_close(layer(to_tl(x)), expected(x), atol=1e-5)
+
+
 @pytest.mark.parametrize("ids", [3, [0], [3, 0, 9, 3], [[1, 2, 3], [4, 5, 6]], [[[1], [2]]]])
 def test_embedding(ids):
     layer, expected = tl.Embedding(10, 4), torch.nn.Embedding(10, 4)
