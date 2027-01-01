@@ -14,3 +14,12 @@ repos:
         language: script
         files: \.(cpp|hpp|cc|cxx|hxx|h)$
         require_serial: true
+
+      # Downloads about 4 GB the first time. To commit without it: SKIP=pretrained-models git commit
+      - id: pretrained-models
+        name: compare real models with Hugging Face
+        entry: uv run --group pretrained pytest -m pretrained
+        language: system
+        files: ^(include/|example/llm_chat\.cpp|python/tests/.*pretrained)
+        pass_filenames: false
+        require_serial: true
