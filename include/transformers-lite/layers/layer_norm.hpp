@@ -23,8 +23,8 @@ class LayerNorm : public Module<Device, DType> {
  public:
     /** @brief Construct a layer whose weights are all 1 and biases are all 0. normalizedShape is the size of the last dimension. */
     explicit LayerNorm(size_t normalizedShape, float eps = 1e-5F)
-        : m_weight(fullTensor<Device, WeightType<DType>>(Shape(normalizedShape), 1)),
-          m_bias(fullTensor<Device, WeightType<DType>>(Shape(normalizedShape), 0)), m_eps(eps) {}
+        : m_weight(fullTensor<Device, WeightType<DType>>(Shape(normalizedShape), 1)), m_bias(fullTensor<Device, WeightType<DType>>(Shape(normalizedShape), 0)),
+          m_eps(eps) {}
 
     /** @brief Views of all weights by name: "weight" and "bias", each (normalized_shape,). Valid while this layer exists. */
     [[nodiscard]] auto stateDict() const -> StateDict override {

@@ -571,8 +571,7 @@ TEST(LayerNormCPU, MatchesExpectedFor1D2D3D) {
     checkRows(makeTensor({1.0F, 2.0F, 3.0F, 4.0F}));
     std::vector<float> vals2d = {1.0F, 3.0F, 5.0F, 7.0F, -2.0F, 0.0F, 2.0F, 4.0F};
     checkRows(Tensor<CPU, float>(Shape(2, 4), vals2d));
-    std::vector<float> vals3d = {0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 4.0F, 4.0F, 4.0F,
-                                 -1.0F, -3.0F, 5.0F, 7.0F, 0.5F, -0.5F, 1.5F, -1.5F};
+    std::vector<float> vals3d = {0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 4.0F, 4.0F, 4.0F, -1.0F, -3.0F, 5.0F, 7.0F, 0.5F, -0.5F, 1.5F, -1.5F};
     checkRows(Tensor<CPU, float>(Shape(2, 2, 4), vals3d));
 }
 
